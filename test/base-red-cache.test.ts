@@ -9,7 +9,7 @@ import { baseRedNote, probeMarker, probeMergeBase, recordedProbes, type Implemen
 import { Journal } from "../src/journal.ts";
 import { openDb } from "../src/store/db.ts";
 import { seedLegacyRoots } from "../src/store/legacy-roots.ts";
-import { baseConfigLines, createCanonicalRepo, GIT_ENV } from "./support.ts";
+import { baseConfigLines, createCanonicalRepo, gitIn, GIT_ENV } from "./support.ts";
 
 const HUD = "probe-hud.mjs";
 const WEAPON = "probe-weapon.mjs";
@@ -72,6 +72,32 @@ describe("twice-confirmed base-red cache (node #151)", () => {
   ctx.journal.close();
   rmSync(dir, { recursive: true, force: true });
  });
+
+ for (const excluded of [false, true]) {
+  test.skipIf(!Bun.which("git-lfs"))(`merge-base LFS checkout with excluded assets ${excluded}`, async () => {
+   const git = gitIn(ctx.canonical);
+   await git(["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+   writeFileSync(join(ctx.canonical, ".gitattributes"), "*.ogg filter=lfs diff=lfs merge=lfs -text\n");
+   writeFileSync(join(ctx.canonical, "sample.ogg"), "audio bytes");
+   await git(["add", ".gitattributes", "sample.ogg"]);
+   await git(["commit", "-m", "track sample"]);
+   sha = await git(["rev-parse", "HEAD"]);
+   await git(["update-ref", "refs/remotes/origin/main", sha]);
+   if (excluded) await git(["config", "lfs.fetchexclude", "*.ogg"]);
+   let ran = false;
+   ctx.shellRun = async (_command, opts) => {
+    ran = true;
+    return readFileSync(join(opts.cwd!, "sample.ogg"), "utf8") === "audio bytes" ? pass : failed();
+   };
+   if (excluded) {
+    await expect(compare()).rejects.toMatchObject({ outcome: { kind: "infrastructure" } });
+    expect(ran).toBe(false);
+   } else {
+    expect(await compare()).toMatchObject({ passed: [HUD], red: [] });
+   }
+   expect(ctx.journal.getHealth(key())).toBeNull();
+  });
+ }
 
  test("two equal base assertion sets are cached; same worktree, no second quiet-host wait", async () => {
   answers = [failed(["draws", "mounts"]), failed(["mounts", "draws"])];

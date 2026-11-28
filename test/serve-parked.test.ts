@@ -158,6 +158,12 @@ describe("node #54 — the reason class, by ranger's own rules", () => {
   expect(reason).toMatchObject({ class: "probes failed", probes: ["probe-hold.mjs", "probe-sky.mjs"] });
  });
 
+ test("a truncated failing summary names the failed probe on the parked card", () => {
+  const outcome = ["browser probes failed twice at e6d712e0 on PR #1335 (exit -1)",
+   "probe failure class: assertion", "failing: probe-station-waltz.mjs (assert): system 18 " + "x".repeat(400)].join("\n").slice(0, 400);
+  expect(classifyReason(row({ outcome }), [], null, 5).detail).toBe("failed: probe-station-waltz.mjs");
+ });
+
  test("probes failed: a cut outcome takes the names from this run's retry, not an earlier run's", () => {
   const reason = classifyReason(ROW_684, EVENTS_684, null, 5);
   expect(reason.class).toBe("probes failed");
