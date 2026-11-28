@@ -1016,6 +1016,7 @@ async function treeDeclaresLfs(worktree: string, source: string): Promise<boolea
 export async function prepareProbeAssets(worktree: string): Promise<void> {
  try {
   if (!(await treeDeclaresLfs(worktree, "HEAD"))) return;
+  await refuseLfsConfig(worktree, "HEAD", "pull");
   const pull = await safeGit(["lfs", "pull", "origin"], { cwd: worktree, timeoutMs: 600_000 });
   if (pull.code !== 0) throw new Error(`git lfs pull exited ${pull.code}: ${pull.stderr.trim()}`);
   const files = await safeGit(["lfs", "ls-files", "--long"], { cwd: worktree });
@@ -1028,7 +1029,7 @@ export async function prepareProbeAssets(worktree: string): Promise<void> {
  }
 }
 
-async function refuseLfsConfig(worktree: string, source: string): Promise<void> {
+async function refuseLfsConfig(worktree: string, source: string, operation: "pull" | "push"): Promise<void> {
  const committed = [":.lfsconfig", "HEAD:.lfsconfig", `${source}:.lfsconfig`];
  const found = existsSync(join(worktree, ".lfsconfig"))
   ? [".lfsconfig"]
@@ -1039,7 +1040,7 @@ async function refuseLfsConfig(worktree: string, source: string): Promise<void> 
    ).filter((spec) => spec !== null);
  if (found.length > 0) {
   throw new GitSafetyError(
-   `refusing the LFS push of ${source}: a .lfsconfig (${found.join(", ")}) can set the LFS endpoint the credential goes to, and the git state hash never covers it`,
+   `refusing the LFS ${operation} of ${source}: a .lfsconfig (${found.join(", ")}) can set the LFS endpoint the credential goes to, and the git state hash never covers it`,
   );
  }
 }
@@ -1068,7 +1069,7 @@ export async function vettedPush(opts: {
  const source = opts.source ?? "HEAD";
  await assertCheckoutOf(opts.worktree, opts.canonical);
  if (await treeDeclaresLfs(opts.worktree, source)) {
-  await refuseLfsConfig(opts.worktree, source);
+  await refuseLfsConfig(opts.worktree, source, "push");
   const lfs = await safeGit(
    ["lfs", "push", "origin", source],
    { cwd: opts.worktree, credential: opts.credential, canonical: opts.canonical, timeoutMs: 600_000 },

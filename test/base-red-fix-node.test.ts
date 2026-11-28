@@ -7,7 +7,7 @@ import * as exec from "../src/exec.ts";
 import { runCmd, type RunResult } from "../src/exec.ts";
 import { fixNodeLockFile, FixNodeLockBusy, withFixNodeLock } from "../src/fix-node-lock.ts";
 import { GraphAddOnceAmbiguous, GraphAddUnattached, graphAdd, graphLink, GraphWriteError, somaProse, type AddSpec } from "../src/graph-write.ts";
-import { baseRedFixKey, fileBaseRedFixNodes, FIX_NODE_FILING_CONCURRENCY, probeMergeBase, type FixNodeGraph, type ImplementContext } from "../src/implement.ts";
+import { baseRedChecksKey, baseRedFixKey, fileBaseRedFixNodes, FIX_NODE_FILING_CONCURRENCY, probeMergeBase, type FixNodeGraph, type ImplementContext } from "../src/implement.ts";
 import { Journal } from "../src/journal.ts";
 import { openDb } from "../src/store/db.ts";
 import { seedLegacyRoots } from "../src/store/legacy-roots.ts";
@@ -148,7 +148,7 @@ describe("fix-the-base node for a confirmed base-red probe (node #152)", () => {
  });
 
  test("a cache hit without the map's record files the node", async () => {
-  ctx.journal.setHealth(`base-red-checks-v2.acme/widgets.${sha}.${HUD}`, JSON.stringify(["draws"]));
+  ctx.journal.setHealth(baseRedChecksKey("acme/widgets", sha, HUD), JSON.stringify(["draws"]));
   answers = [];
   expect(await confirmAndFile(failed(["draws"]))).toMatchObject({ cached: [HUD], confirmed: [] });
   expect(added).toHaveLength(1);
@@ -205,7 +205,7 @@ describe("fix-the-base node for a confirmed base-red probe (node #152)", () => {
   addFails = new GraphWriteError("soma graph add below 1 (acme/widgets) failed (exit 1): boom");
   const base = await confirmAndFile();
   expect(base).toMatchObject({ red: [HUD], confirmed: [HUD], unconfirmed: [] });
-  expect(ctx.journal.getHealth(`base-red-checks-v2.acme/widgets.${sha}.${HUD}`)).toBe('["draws","mounts"]');
+  expect(ctx.journal.getHealth(baseRedChecksKey("acme/widgets", sha, HUD))).toBe('["draws","mounts"]');
   expect(ctx.journal.getHealth(baseRedFixKey(ctx.map, HUD))).toBeNull();
   expect(events().some((d) => d.includes(`fix-the-base filing for ${HUD} at ${sha.slice(0, 8)} failed (retried the next time it is found red at a merge base)`) && d.includes("boom"))).toBe(true);
   addFails = null;

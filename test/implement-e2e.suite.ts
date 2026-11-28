@@ -24,7 +24,7 @@ import { runCmd } from "../src/exec.ts";
 import * as graphWrite from "../src/graph-write.ts";
 import type { IssueComment, ChangeRequest } from "../src/forge.ts";
 import type { CheckRun } from "../src/github.ts";
-import { BASE_RERUNS, baseMergeMarker, bunTestChain, coverageInPlay, failedTests, failuresAllNamed, failuresNotAtBase, mostFailing, testsReceipt, recordedBaseMerges, recordedReviews, reviewMarker, type ForgePort } from "../src/implement.ts";
+import { BASE_RERUNS, baseRedChecksKey, baseMergeMarker, bunTestChain, coverageInPlay, failedTests, failuresAllNamed, failuresNotAtBase, mostFailing, testsReceipt, recordedBaseMerges, recordedReviews, reviewMarker, type ForgePort } from "../src/implement.ts";
 import { Database } from "bun:sqlite";
 import { openJournal, type Journal } from "../src/journal.ts";
 import { ReviewError, type ReviewVerdict } from "../src/review.ts";
@@ -2507,7 +2507,7 @@ describe("implement lane (node #23)", () => {
   expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
   const probe = (r.github.comments.get(1) ?? []).find((c) => c.body.includes("ranger:probes"));
   expect(probe?.body).toContain("result=pass selected=2 mode=semantic base-red=probe-hud.mjs -->");
-  expect(r.journal.getHealth(`base-red-checks-v2.acme/widgets.${sha}.probe-hud.mjs`)).not.toBeNull();
+  expect(r.journal.getHealth(baseRedChecksKey("acme/widgets", sha, "probe-hud.mjs"))).not.toBeNull();
   expect(r.journal.getHealth("base-red-fix.acme/widgets#1.probe-hud.mjs")).toBeNull();
   const events = r.journal.listEvents("acme/widgets", 200).map((e) => e.detail ?? "");
   expect(events.some((d) => d.includes("fix-the-base filing for probe-hud.mjs") && d.includes("graph add refused"))).toBe(true);
@@ -2532,7 +2532,7 @@ describe("implement lane (node #23)", () => {
    cleanup.push(r.dir);
    await seedProbeOnBase(r);
    const sha = await r.github.sha("main");
-   r.journal.setHealth(`base-red-checks-v2.acme/widgets.${sha}.probe-hud.mjs`, JSON.stringify(["the hud draws"]));
+   r.journal.setHealth(baseRedChecksKey("acme/widgets", sha, "probe-hud.mjs"), JSON.stringify(["the hud draws"]));
    if (filedHere) r.journal.setHealth("base-red-fix.acme/widgets#1.probe-hud.mjs", JSON.stringify({ node: "98", sha }));
    const added: { parent: string; spec: { body?: string } }[] = [];
    r.ctx.fixNode = {
@@ -2559,7 +2559,7 @@ describe("implement lane (node #23)", () => {
   cleanup.push(r.dir);
   await seedProbeOnBase(r);
   const sha = await r.github.sha("main");
-  r.journal.setHealth(`base-red-checks-v2.acme/widgets.${sha}.probe-hud.mjs`, JSON.stringify(["the hud draws"]));
+  r.journal.setHealth(baseRedChecksKey("acme/widgets", sha, "probe-hud.mjs"), JSON.stringify(["the hud draws"]));
   const calls = watchBaseRuns(r);
   expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
   expect(calls.filter((c) => c.cwd.includes("ranger-probe-base-"))).toEqual([]);
@@ -2591,7 +2591,7 @@ describe("implement lane (node #23)", () => {
    };
    expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
    expect(baseRuns).toBe(2);
-   expect(r.journal.getHealth(`base-red-checks-v2.acme/widgets.${sha}.probe-hud.mjs`)).toBeNull();
+   expect(r.journal.getHealth(baseRedChecksKey("acme/widgets", sha, "probe-hud.mjs"))).toBeNull();
    const observation = `Base confirmation at ${sha.slice(0, 8)} ${confirmation.code === 0 ? "passed" : "exited 1 without repeating identical assertion failures"}: probe-hud.mjs`;
    const events = r.journal.listEvents("acme/widgets", 200).map((e) => e.detail ?? "");
    expect(events.some((d) => d.includes(observation))).toBe(true);
@@ -2618,7 +2618,7 @@ describe("implement lane (node #23)", () => {
   cleanup.push(r.dir);
   await seedProbeOnBase(r, ["probe-hud.mjs", "probe-weapon.mjs"]);
   const sha = await r.github.sha("main");
-  r.journal.setHealth(`base-red-checks-v2.acme/widgets.${sha}.probe-hud.mjs`, JSON.stringify(["the hud draws"]));
+  r.journal.setHealth(baseRedChecksKey("acme/widgets", sha, "probe-hud.mjs"), JSON.stringify(["the hud draws"]));
   r.ctx.shellRun = async (command, opts) => {
    if (opts.cwd?.includes("ranger-probe-base-")) return { code: -1, stdout: "", stderr: "timeout" };
    if (command.startsWith("fake-probe")) return {
@@ -2642,7 +2642,7 @@ describe("implement lane (node #23)", () => {
   expect(record).toContain("result=fail");
   expect(record).toContain(`base-red-cache-sha=${sha} base-red-cache=probe-hud.mjs`);
   expect(r.github.prs.get(1)?.draft).toBe(true);
-  expect(r.journal.getHealth(`base-red-checks-v2.acme/widgets.${sha}.probe-weapon.mjs`)).toBeNull();
+  expect(r.journal.getHealth(baseRedChecksKey("acme/widgets", sha, "probe-weapon.mjs"))).toBeNull();
  }, 60_000);
 
  const probeFixRig = async (probeMode: string) => {

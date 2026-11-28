@@ -814,7 +814,7 @@ function fileNames(stdout: string): Set<string> {
  return new Set(stdout.split("\n").filter(Boolean).map((p) => p.slice(p.lastIndexOf("/") + 1)));
 }
 
-function baseRedChecksKey(repo: string, sha: string, probe: string): string {
+export function baseRedChecksKey(repo: string, sha: string, probe: string): string {
  return `base-red-checks-v2.${repo}.${sha}.${probe}`;
 }
 

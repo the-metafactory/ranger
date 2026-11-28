@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { runCmd, type RunResult } from "../src/exec.ts";
 import * as gitOps from "../src/git-ops.ts";
-import { baseRedNote, probeMarker, probeMergeBase, recordedProbes, type ImplementContext } from "../src/implement.ts";
+import { baseRedChecksKey, baseRedNote, probeMarker, probeMergeBase, recordedProbes, type ImplementContext } from "../src/implement.ts";
 import { Journal } from "../src/journal.ts";
 import { openDb } from "../src/store/db.ts";
 import { seedLegacyRoots } from "../src/store/legacy-roots.ts";
@@ -29,7 +29,7 @@ describe("twice-confirmed base-red cache (node #151)", () => {
  let answers: RunResult[];
  let hostReads: number;
  let gitSpy: ReturnType<typeof spyOn<typeof gitOps, "safeGit">>;
- const key = (probe = HUD, repo = "acme/widgets", base = sha) => `base-red-checks-v2.${repo}.${base}.${probe}`;
+ const key = (probe = HUD, repo = "acme/widgets", base = sha) => baseRedChecksKey(repo, base, probe);
  const compare = (head = failed()) => probeMergeBase(ctx, [HUD], head.stdout);
 
  beforeEach(async () => {
@@ -73,13 +73,14 @@ describe("twice-confirmed base-red cache (node #151)", () => {
   rmSync(dir, { recursive: true, force: true });
  });
 
- for (const asset of ["available", "excluded", "unavailable"] as const) {
+ for (const asset of ["available", "excluded", "unavailable", "redirected"] as const) {
   test.skipIf(!Bun.which("git-lfs"))(`merge-base LFS checkout with ${asset} assets`, async () => {
    const git = gitIn(ctx.canonical);
    await git(["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
    writeFileSync(join(ctx.canonical, ".gitattributes"), "*.ogg filter=lfs diff=lfs merge=lfs -text\n");
    writeFileSync(join(ctx.canonical, "sample.ogg"), "audio bytes");
-   await git(["add", ".gitattributes", "sample.ogg"]);
+   if (asset === "redirected") writeFileSync(join(ctx.canonical, ".lfsconfig"), "[lfs]\n");
+   await git(["add", "-A"]);
    await git(["commit", "-m", "track sample"]);
    sha = await git(["rev-parse", "HEAD"]);
    await git(["update-ref", "refs/remotes/origin/main", sha]);
