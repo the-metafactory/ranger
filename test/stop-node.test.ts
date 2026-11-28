@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
@@ -45,6 +45,10 @@ beforeEach(() => {
  writeFileSync(script, [
   `if (process.env.CHILD_IGNORE_TERM === "1") process.on("SIGTERM", () => {});`,
   `else process.on("SIGTERM", () => process.exit(0));`,
+  `if (process.env.TOOL_PATH) {`,
+  ` const child = Bun.spawn(process.env.TOOL_WORKTREE ? [process.execPath, import.meta.filename, process.env.TOOL_WORKTREE] : ["/bin/sleep", "120"], { env: { ...process.env, TOOL_PATH: "" }, stdio: ["ignore","ignore","ignore"], detached: true });`,
+  ` await Bun.write(process.env.TOOL_PATH, String(child.pid));`,
+  `}`,
   `setInterval(() => {}, 1000);`,
   `console.log("ready");`,
  ].join("\n"));
@@ -102,11 +106,12 @@ const stopCli = async (nodeId: string, generation: string, map = KEY) => {
  return { code: result.code, json: JSON.parse(result.stdout) as StopResult, stderr: result.stderr };
 };
 
+const proc = (pid: number, command: string, ppid = 1, pgid = pid, started = "first") =>
+ ({ pid, ppid, pgid, started, command });
+const runCommand = `bun cli.ts run-node 453 --map ${KEY}`;
 const livePorts = (overrides: Partial<StopPorts>): StopPorts => ({
- inspect: async () => ({ kind: "alive", command: `bun cli.ts run-node 453 --map ${KEY}` }),
- groupCommands: async () => [],
+ snapshot: async () => [proc(4242, runCommand)],
  signal: () => true,
- signalGroup: () => true,
  sleep: () => new Promise((resolve) => setTimeout(resolve, 1)),
  ...overrides,
 });
@@ -135,6 +140,38 @@ describe("ranger stop-node", () => {
   const kinds = journal.listEvents(REPO).filter((e) => e.nodeId === "453").map((e) => e.kind);
   expect(kinds).toContain("stop-requested");
   expect(kinds).toContain("stopped");
+ });
+
+ test("stops a detached command whose supervisor exits on TERM", async () => {
+  const toolFile = join(dir, "tool.pid");
+  const sup = await supervisor("453", { TOOL_PATH: toolFile });
+  const tool = Number(readFileSync(toolFile, "utf8"));
+  try {
+   const generation = seed("453", { pid: sup });
+   const { code, json } = await stopCli("453", String(generation));
+   expect(code).toBe(0);
+   expect(json.state).toBe("stopped");
+   expect(await gone(tool)).toBe(true);
+  } finally {
+   if (pidAlive(tool)) process.kill(tool, "SIGKILL");
+  }
+ });
+
+ test("the CLI removes a detached worktree tool and reports its unverified worker group", async () => {
+  const toolFile = join(dir, "tool.pid");
+  const worktree = join(dir, "worktree-453");
+  const worker = await disposable(["pi"], { TOOL_PATH: toolFile, TOOL_WORKTREE: worktree });
+  const tool = Number(readFileSync(toolFile, "utf8"));
+  try {
+   const generation = seed("453", { workerPgid: worker, worktree });
+   const { code, json } = await stopCli("453", String(generation));
+   expect(code).toBe(1);
+   expect(json).toMatchObject({ state: "unknown", workerGroup: "foreign" });
+   expect(await gone(tool)).toBe(true);
+   expect(pidAlive(worker)).toBe(true);
+  } finally {
+   if (pidAlive(tool)) process.kill(tool, "SIGKILL");
+  }
  });
 
  test("a repeated stop is idempotent and signals nothing; sweep and the other restart paths leave the node stopped", async () => {
@@ -195,7 +232,7 @@ describe("ranger stop-node", () => {
 
  test("an explicit operator resume restarts a settled stop, and refuses while the stop is unsettled", async () => {
   const generation = seed("453", { pid: 2_000_000_000, workerPgid: 2_000_000_001 });
-  const stuck = livePorts({});
+  const stuck = livePorts({ snapshot: async () => [proc(2_000_000_000, runCommand)] });
   const stopping = await stopNode({ config, journal, ports: stuck, graceMs: 20, killGraceMs: 20, pollMs: 1 }, { nodeId: "453", map: KEY, generation });
   expect(stopping.state).toBe("stopping");
   const spawned: string[] = [];
@@ -262,7 +299,7 @@ describe("ranger stop-node", () => {
 
   const { json } = await stopCli("453", String(generation));
 
-  expect(json).toMatchObject({ state: "stopped", supervisor: "foreign" });
+  expect(json).toMatchObject({ state: "unknown", supervisor: "foreign" });
   expect(pidAlive(stranger)).toBe(true);
  });
 
@@ -286,14 +323,14 @@ describe("ranger stop-node", () => {
   expect(result).toMatchObject({ ok: false, state: "stopping", supervisor: "alive" });
   expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
   expect(journal.getWorker("453", REPO)).toMatchObject({ status: "stop-requested", pid: 4242 });
-  const replay = await stopNode({ config, journal, ports: livePorts({ inspect: async () => ({ kind: "gone" }) }) }, { nodeId: "453", map: KEY, generation });
+  const replay = await stopNode({ config, journal, ports: livePorts({ snapshot: async () => [] }) }, { nodeId: "453", map: KEY, generation });
   expect(replay).toMatchObject({ ok: true, state: "stopped", supervisor: "gone" });
  });
 
  test("a process that cannot be identified is not signalled and the result is unknown", async () => {
   const generation = seed("453", { pid: 4242 });
   const signals: string[] = [];
-  const ports = livePorts({ inspect: async () => ({ kind: "unknown" }), signal: (_pid, signal) => { signals.push(signal); return true; } });
+  const ports = livePorts({ snapshot: async () => ({ error: "ps failed" }), signal: (_pid, signal) => { signals.push(signal); return true; } });
 
   const result = await stopNode({ config, journal, ports, graceMs: 20, pollMs: 1 }, { nodeId: "453", map: KEY, generation });
 
@@ -306,13 +343,13 @@ describe("ranger stop-node", () => {
   const generation = seed("453", { workerPgid: 5151 });
   const groupSignals: number[] = [];
   const ports = livePorts({
-   groupCommands: async () => ["/usr/bin/some-other-tool"],
-   signalGroup: (pgid) => { groupSignals.push(pgid); return true; },
+   snapshot: async () => [proc(5151, "/usr/bin/some-other-tool")],
+   signal: (pgid) => { groupSignals.push(pgid); return true; },
   });
 
   const result = await stopNode({ config, journal, ports }, { nodeId: "453", map: KEY, generation });
 
-  expect(result).toMatchObject({ state: "stopped", workerGroup: "foreign" });
+  expect(result).toMatchObject({ state: "unknown", workerGroup: "foreign" });
   expect(groupSignals).toEqual([]);
  });
 
@@ -323,15 +360,17 @@ describe("ranger stop-node", () => {
   const groupSignals: string[] = [];
   let groupAlive = true;
   const ports = livePorts({
-   inspect: async () => ({ kind: "alive", command: "/usr/bin/some-other-tool" }),
-   groupCommands: async () => (groupAlive ? [`worker ${worktree}`] : []),
-   signal: (_pid, signal) => { signals.push(signal); return true; },
-   signalGroup: (_pgid, signal) => { groupSignals.push(signal); groupAlive = false; return true; },
+   snapshot: async () => [proc(4242, "unrelated"), ...(groupAlive ? [proc(5151, `worker ${worktree}`)] : [])],
+   signal: (pid, signal) => {
+    if (pid === 5151) { groupSignals.push(signal); groupAlive = false; }
+    else signals.push(signal);
+    return true;
+   },
   });
 
   const result = await stopNode({ config, journal, ports, graceMs: 50, pollMs: 1 }, { nodeId: "453", map: KEY, generation });
 
-  expect(result).toMatchObject({ state: "stopped", supervisor: "foreign", workerGroup: "terminated" });
+  expect(result).toMatchObject({ state: "unknown", supervisor: "foreign", workerGroup: "terminated" });
   expect(signals).toEqual([]);
   expect(groupSignals).toEqual(["SIGTERM"]);
  });
@@ -342,16 +381,55 @@ describe("ranger stop-node", () => {
   const groupSignals: string[] = [];
   let supervisorAlive = true;
   const ports = livePorts({
-   inspect: async () => (supervisorAlive ? { kind: "alive", command: `bun cli.ts run-node 453 --map ${KEY}` } : { kind: "gone" }),
-   groupCommands: async () => ["/usr/bin/some-other-tool"],
-   signal: (_pid, signal) => { signals.push(signal); supervisorAlive = false; return true; },
-   signalGroup: (_pgid, signal) => { groupSignals.push(signal); return true; },
+   snapshot: async () => [proc(5151, "unrelated"), ...(supervisorAlive ? [proc(4242, runCommand)] : [])],
+   signal: (pid, signal) => {
+    if (pid === 4242) { signals.push(signal); supervisorAlive = false; }
+    else groupSignals.push(signal);
+    return true;
+   },
   });
 
   const result = await stopNode({ config, journal, ports, graceMs: 50, pollMs: 1 }, { nodeId: "453", map: KEY, generation });
 
-  expect(result).toMatchObject({ state: "stopped", supervisor: "terminated", workerGroup: "foreign" });
+  expect(result).toMatchObject({ state: "unknown", supervisor: "terminated", workerGroup: "foreign" });
   expect(signals).toEqual(["SIGTERM"]);
   expect(groupSignals).toEqual([]);
  });
+ test("stops a matching tool subtree outside an unidentified worker group", async () => {
+  const worktree = join(dir, "worktree-453");
+  const generation = seed("453", { workerPgid: 5151, worktree });
+  let rows = [proc(5151, "pi"), proc(5152, `bash -c cd ${worktree} && test`, 5151), proc(5153, "timeout", 5152),
+   proc(5154, `worker ${worktree}0`, 5151)];
+  const signals: number[] = [];
+  const ports = livePorts({
+   snapshot: async () => rows,
+   signal: (pid) => { signals.push(pid); rows = rows.filter(p => p.pid !== pid); return true; },
+  });
+  const result = await stopNode({ config, journal, ports }, { nodeId: "453", map: KEY, generation });
+  expect(result).toMatchObject({ ok: false, state: "unknown", workerGroup: "foreign" });
+  expect(result.reason).toContain("5151");
+  expect(signals).toEqual([5152, 5153]);
+ });
+
+ test("replay tracks an orphan by its start time and leaves a reused PID alone", async () => {
+  const generation = seed("453", { pid: 4242 });
+  const request = { nodeId: "453", map: KEY, generation };
+  let rows = [proc(4242, runCommand), proc(4243, "sleep", 4242)];
+  const signals: number[] = [];
+  const ports = livePorts({
+   snapshot: async () => rows,
+   signal: pid => { signals.push(pid); rows = [proc(4243, "sleep")]; return true; },
+  });
+  const ctx = { config, journal, ports, graceMs: 1, killGraceMs: 1, pollMs: 1 };
+  for (let attempt = 0; attempt < 2; attempt++) {
+   const result = await stopNode(ctx, request);
+   expect(result.state).toBe("stopping");
+   expect(result.reason).toContain("4243");
+  }
+  expect(signals.filter(pid => pid === 4243)).toHaveLength(4);
+  rows = [proc(4243, "other", 1, 4243, "later")];
+  expect((await stopNode(ctx, request)).state).toBe("stopped");
+  expect(signals.filter(pid => pid === 4243)).toHaveLength(4);
+ });
+
 });

@@ -22,6 +22,7 @@ import {
  type SubstrateName,
  vetoes,
  workers,
+ workerStopTargets,
 } from "./store/schema.ts";
 import type { RangerConfig } from "./config.ts";
 import { expandHome } from "./config.ts";
@@ -580,9 +581,26 @@ export class Journal {
     ))
     .returning({ nodeId: workers.nodeId }).all();
    if (rows.length === 0) return false;
+   this.clearStopTargets(nodeId, repo);
    this.recordEvent("stop-requested", { nodeId, repo, detail: outcome });
    return true;
   });
+ }
+
+ private clearStopTargets(nodeId: string, repo: string): void {
+  this.db.delete(workerStopTargets).where(and(eq(workerStopTargets.repo, repo), eq(workerStopTargets.nodeId, nodeId))).run();
+ }
+
+ stopTargets(row: WorkerRow) {
+  const { repo, nodeId, generation } = row;
+  const where = and(eq(workerStopTargets.repo, repo), eq(workerStopTargets.nodeId, nodeId), eq(workerStopTargets.generation, generation));
+  return {
+   read: () => this.db.select().from(workerStopTargets).where(where).get()?.targets ?? [],
+   save: (targets: typeof workerStopTargets.$inferSelect.targets) => {
+    this.db.insert(workerStopTargets).values({ repo, nodeId, generation, targets })
+     .onConflictDoUpdate({ target: [workerStopTargets.repo, workerStopTargets.nodeId], set: { generation, targets } }).run();
+   },
+  };
  }
 
  settleStop(nodeId: string, repo: string, generation: number, detail: string): boolean {
@@ -595,6 +613,7 @@ export class Journal {
     ))
     .returning({ nodeId: workers.nodeId }).all();
    if (rows.length === 0) return false;
+   this.clearStopTargets(nodeId, repo);
    this.recordEvent("stopped", { nodeId, repo, detail });
    return true;
   });

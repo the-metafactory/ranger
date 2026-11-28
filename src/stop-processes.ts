@@ -1,0 +1,106 @@
+import { runCmd, signalProcess } from "./exec.ts";
+import type { WorkerRow } from "./journal.ts";
+import { descendantsOf } from "./process-tree.ts";
+
+export type ProcessStop = "none" | "gone" | "terminated" | "killed" | "foreign" | "alive" | "unverified";
+export interface ProcessIdentity { pid: number; started: string }
+export interface StopProcess extends ProcessIdentity { ppid: number; pgid: number; command: string }
+
+export interface StopPorts {
+ snapshot(): Promise<StopProcess[] | { error: string }>;
+ signal(pid: number, signal: NodeJS.Signals): boolean;
+ sleep(ms: number): Promise<void>;
+}
+
+export const realStopPorts: StopPorts = {
+ snapshot: async () => {
+  try {
+   const result = await runCmd("ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="], {
+    timeoutMs: 10_000, env: { ...process.env, LC_ALL: "C" },
+   });
+   if (result.code !== 0 || !result.stdout.trim()) return { error: "ps returned no usable process table" };
+   const rows: StopProcess[] = [];
+   for (const line of result.stdout.trimEnd().split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/.exec(line);
+    if (!match) return { error: "ps returned an unreadable process row" };
+    if (!match[4].startsWith("Z") && Number(match[1]) > 1) {
+     rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), started: match[5], command: match[6] });
+    }
+   }
+   return rows;
+  } catch (error) { return { error: String(error) }; }
+ },
+ signal: signalProcess,
+ sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export function isRunNodeCommand(command: string, nodeId: string, key: string): boolean {
+ return new RegExp(`(^|\\s)run-node ${escapeRegExp(nodeId)} --map ${escapeRegExp(key)}(\\s|$)`).test(command);
+}
+
+function findTargets(rows: StopProcess[], row: WorkerRow, key: string, known: Map<number, string>, worktree: RegExp | null) {
+ const sup = rows.find(p => p.pid === row.pid);
+ const group = rows.filter(p => p.pgid === row.workerPgid && p.pgid > 1);
+ const current = (p: StopProcess) => !known.has(p.pid) || known.get(p.pid) === p.started;
+ const candidates = rows.filter(current);
+ const roots = new Set(candidates.filter(p => known.get(p.pid) === p.started).map(p => p.pid));
+ if (sup && current(sup) && isRunNodeCommand(sup.command, row.nodeId, key)) roots.add(sup.pid);
+ const workerTree = descendantsOf(candidates, new Set(group.filter(current).map(p => p.pid)));
+ for (const p of workerTree) if (worktree?.test(p.command)) roots.add(p.pid);
+ const verified = descendantsOf(candidates, roots);
+ if (group.some(p => verified.has(p))) {
+  for (const p of group) if (current(p)) roots.add(p.pid);
+ }
+ const live = [...descendantsOf(candidates, roots)];
+ return { live, sup, group };
+}
+
+function standing(previous: ProcessStop, present: boolean, identified: boolean, settled: ProcessStop): ProcessStop {
+ if (present) return identified ? "alive" : "foreign";
+ return previous === "alive" ? settled : previous === "foreign" ? "gone" : previous;
+}
+
+export async function terminateProcesses(
+ row: WorkerRow, key: string, ports: StopPorts, timing: { graceMs: number; killGraceMs: number; pollMs: number },
+ saved: ProcessIdentity[], remember: (targets: ProcessIdentity[]) => void, owned: () => void,
+) {
+ if (row.pid === null && row.workerPgid === null && !saved.length) {
+  return { supervisor: "gone" as const, workerGroup: "gone" as const, remaining: [], error: null };
+ }
+ const known = new Map(saved.map(p => [p.pid, p.started]));
+ const sent = new Map<number, NodeJS.Signals>();
+ let supervisor: ProcessStop = "gone";
+ let workerGroup: ProcessStop = "gone";
+ let signal: NodeJS.Signals = "SIGTERM";
+ let deadline = Date.now() + timing.graceMs;
+ const worktree = row.worktree ? new RegExp(`(?:^|[\\s="'])${escapeRegExp(row.worktree)}(?=$|[\\s/"'])`) : null;
+ for (;;) {
+  const rows = await ports.snapshot();
+  owned();
+  if ("error" in rows) return { supervisor: "unverified" as const, workerGroup: "unverified" as const, remaining: [...known.keys()], error: rows.error };
+  const { live, sup, group } = findTargets(rows, row, key, known, worktree);
+  const ids = new Set(live.map(p => p.pid));
+  const settled = signal === "SIGTERM" ? "terminated" : "killed";
+  supervisor = standing(supervisor, !!sup, !!sup && ids.has(sup.pid), settled);
+  workerGroup = standing(workerGroup, group.length > 0, group.every(p => ids.has(p.pid)), settled);
+  if (live.some(p => !known.has(p.pid))) {
+   for (const p of live) known.set(p.pid, p.started);
+   remember([...known].map(([pid, started]) => ({ pid, started })));
+  }
+  const result = { supervisor, workerGroup, remaining: [...ids], error: null };
+  if (!live.length) return result;
+  if (Date.now() >= deadline && sent.size > 0) {
+   if (signal === "SIGKILL") return result;
+   signal = "SIGKILL";
+   deadline = Date.now() + timing.killGraceMs;
+  }
+  for (const p of live) {
+   if (sent.get(p.pid) === signal) continue;
+   ports.signal(p.pid, signal);
+   sent.set(p.pid, signal);
+  }
+  await ports.sleep(timing.pollMs);
+ }
+}
