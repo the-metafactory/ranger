@@ -1,9 +1,9 @@
 import { runCmd, signalProcess } from "./exec.ts";
-import type { WorkerRow } from "./journal.ts";
+import type { Journal, WorkerRow } from "./journal.ts";
+import type { ProcessIdentity } from "./store/schema.ts";
 import { descendantsOf } from "./process-tree.ts";
 
 export type ProcessStop = "none" | "gone" | "terminated" | "killed" | "foreign" | "alive" | "unverified";
-export interface ProcessIdentity { pid: number; started: string }
 export interface StopProcess extends ProcessIdentity { ppid: number; pgid: number; command: string }
 
 export interface StopPorts {
@@ -41,17 +41,18 @@ export function isRunNodeCommand(command: string, nodeId: string, key: string): 
 }
 
 function findTargets(rows: StopProcess[], row: WorkerRow, key: string, known: Map<number, string>, worktree: RegExp | null) {
- const sup = rows.find(p => p.pid === row.pid);
- const group = rows.filter(p => p.pgid === row.workerPgid && p.pgid > 1);
  const current = (p: StopProcess) => !known.has(p.pid) || known.get(p.pid) === p.started;
  const candidates = rows.filter(current);
+ const sup = candidates.find(p => p.pid === row.pid);
+ const reusedGroup = rows.some(p => p.pid === row.workerPgid && !current(p));
+ const group = reusedGroup ? [] : candidates.filter(p => p.pgid === row.workerPgid && p.pgid > 1);
  const roots = new Set(candidates.filter(p => known.get(p.pid) === p.started).map(p => p.pid));
- if (sup && current(sup) && isRunNodeCommand(sup.command, row.nodeId, key)) roots.add(sup.pid);
- const workerTree = descendantsOf(candidates, new Set(group.filter(current).map(p => p.pid)));
+ if (sup && isRunNodeCommand(sup.command, row.nodeId, key)) roots.add(sup.pid);
+ const workerTree = descendantsOf(candidates, new Set(group.map(p => p.pid)));
  for (const p of workerTree) if (worktree?.test(p.command)) roots.add(p.pid);
  const verified = descendantsOf(candidates, roots);
  if (group.some(p => verified.has(p))) {
-  for (const p of group) if (current(p)) roots.add(p.pid);
+  for (const p of group) roots.add(p.pid);
  }
  const live = [...descendantsOf(candidates, roots)];
  return { live, sup, group };
@@ -62,10 +63,17 @@ function standing(previous: ProcessStop, present: boolean, identified: boolean, 
  return previous === "alive" ? settled : previous === "foreign" ? "gone" : previous;
 }
 
-export async function terminateProcesses(
- row: WorkerRow, key: string, ports: StopPorts, timing: { graceMs: number; killGraceMs: number; pollMs: number },
- saved: ProcessIdentity[], remember: (targets: ProcessIdentity[]) => void, owned: () => void,
-) {
+interface StopOptions {
+ row: WorkerRow;
+ key: string;
+ ports: StopPorts;
+ timing: { graceMs: number; killGraceMs: number; pollMs: number };
+ targets: ReturnType<Journal["stopTargets"]>;
+ owned: () => void;
+}
+
+export async function terminateProcesses({ row, key, ports, timing, targets, owned }: StopOptions) {
+ const saved = targets.read();
  if (row.pid === null && row.workerPgid === null && !saved.length) {
   return { supervisor: "gone" as const, workerGroup: "gone" as const, remaining: [], error: null };
  }
@@ -77,6 +85,7 @@ export async function terminateProcesses(
  let deadline = Date.now() + timing.graceMs;
  const worktree = row.worktree ? new RegExp(`(?:^|[\\s="'])${escapeRegExp(row.worktree)}(?=$|[\\s/"'])`) : null;
  for (;;) {
+  const start = Date.now();
   const rows = await ports.snapshot();
   owned();
   if ("error" in rows) return { supervisor: "unverified" as const, workerGroup: "unverified" as const, remaining: [...known.keys()], error: rows.error };
@@ -87,7 +96,7 @@ export async function terminateProcesses(
   workerGroup = standing(workerGroup, group.length > 0, group.every(p => ids.has(p.pid)), settled);
   if (live.some(p => !known.has(p.pid))) {
    for (const p of live) known.set(p.pid, p.started);
-   remember([...known].map(([pid, started]) => ({ pid, started })));
+   targets.save([...known].map(([pid, started]) => ({ pid, started })));
   }
   const result = { supervisor, workerGroup, remaining: [...ids], error: null };
   if (!live.length) return result;
@@ -101,6 +110,6 @@ export async function terminateProcesses(
    ports.signal(p.pid, signal);
    sent.set(p.pid, signal);
   }
-  await ports.sleep(timing.pollMs);
+  await ports.sleep(Math.min(Math.max(0, deadline - Date.now()), Math.max(timing.pollMs, Date.now() - start)));
  }
 }

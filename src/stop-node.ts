@@ -115,7 +115,7 @@ export async function stopNode(ctx: StopContext, request: StopRequest): Promise<
 
    const settled = replay && row.pid === null && row.workerPgid === null;
    const targets = journal.stopTargets(row);
-   const { supervisor, workerGroup, remaining, error } = await terminateProcesses(row, key, ports, timing, targets.read(), targets.save, owned);
+   const { supervisor, workerGroup, remaining, error } = await terminateProcesses({ row, key, ports, timing, targets, owned });
    const processes = { supervisor, workerGroup };
    const final = { ...seen, status: "stop-requested", ...processes };
    if (error !== null) return answer("unknown", `${error} while inspecting supervisor ${row.pid} and group ${row.workerPgid}; tracked PIDs: ${remaining.join(", ")}`, final);

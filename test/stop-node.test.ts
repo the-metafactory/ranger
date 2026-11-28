@@ -411,6 +411,23 @@ describe("ranger stop-node", () => {
   expect(signals).toEqual([5152, 5153]);
  });
 
+ test("a replay settles after confirmed reuse of the supervisor and group leader PIDs", async () => {
+  const worktree = join(dir, "worktree-453");
+  const generation = seed("453", { pid: 4242, workerPgid: 5151, worktree });
+  const request = { nodeId: "453", map: KEY, generation };
+  let rows = [proc(4242, runCommand), proc(5151, `worker ${worktree}`)];
+  const signals: number[] = [];
+  const ports = livePorts({ snapshot: async () => rows, signal: pid => { signals.push(pid); return true; } });
+  const ctx = { config, journal, ports, graceMs: 1, killGraceMs: 1, pollMs: 1 };
+  expect((await stopNode(ctx, request)).state).toBe("stopping");
+  signals.length = 0;
+  rows = [proc(4242, runCommand, 1, 4242, "later"), proc(5151, "other", 1, 5151, "later"),
+   proc(5152, `worker ${worktree}`, 5151, 5151)];
+  expect((await stopNode(ctx, request)).state).toBe("stopped");
+  expect(signals).toEqual([]);
+  expect(journal.getWorker("453", REPO)).toMatchObject({ pid: null, workerPgid: null });
+ });
+
  test("replay tracks an orphan by its start time and leaves a reused PID alone", async () => {
   const generation = seed("453", { pid: 4242 });
   const request = { nodeId: "453", map: KEY, generation };
