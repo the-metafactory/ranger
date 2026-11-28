@@ -1,3 +1,4 @@
+import { OperationFailure } from "./operation-outcome.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -1010,6 +1011,21 @@ async function treeDeclaresLfs(worktree: string, source: string): Promise<boolea
   throw new GitSafetyError(`LFS check of ${source} failed: ${found.stderr.trim()}`);
  }
  return found.code === 0;
+}
+
+export async function prepareProbeAssets(worktree: string): Promise<void> {
+ try {
+  if (!(await treeDeclaresLfs(worktree, "HEAD"))) return;
+  const pull = await safeGit(["lfs", "pull", "origin"], { cwd: worktree, timeoutMs: 600_000 });
+  if (pull.code !== 0) throw new Error(`git lfs pull exited ${pull.code}: ${pull.stderr.trim()}`);
+  const files = await safeGit(["lfs", "ls-files", "--long"], { cwd: worktree });
+  if (files.code !== 0) throw new Error(`git lfs ls-files exited ${files.code}: ${files.stderr.trim()}`);
+  const pointer = /^[0-9a-f]{64} - (.+)$/m.exec(files.stdout);
+  if (pointer !== null) throw new Error(`${pointer[1]} is still an LFS pointer`);
+ } catch (error) {
+  throw new OperationFailure({ kind: "infrastructure", operation: "probe-lfs", evidence: `probe asset preparation failed: ${error instanceof Error ? error.message : String(error)}`,
+   action: "restore Git LFS access and hydrate the probe checkout" });
+ }
 }
 
 async function refuseLfsConfig(worktree: string, source: string): Promise<void> {

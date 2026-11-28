@@ -29,7 +29,7 @@ describe("twice-confirmed base-red cache (node #151)", () => {
  let answers: RunResult[];
  let hostReads: number;
  let gitSpy: ReturnType<typeof spyOn<typeof gitOps, "safeGit">>;
- const key = (probe = HUD, repo = "acme/widgets", base = sha) => `base-red-checks.${repo}.${base}.${probe}`;
+ const key = (probe = HUD, repo = "acme/widgets", base = sha) => `base-red-checks-v2.${repo}.${base}.${probe}`;
  const compare = (head = failed()) => probeMergeBase(ctx, [HUD], head.stdout);
 
  beforeEach(async () => {
@@ -73,8 +73,8 @@ describe("twice-confirmed base-red cache (node #151)", () => {
   rmSync(dir, { recursive: true, force: true });
  });
 
- for (const excluded of [false, true]) {
-  test.skipIf(!Bun.which("git-lfs"))(`merge-base LFS checkout with excluded assets ${excluded}`, async () => {
+ for (const asset of ["available", "excluded", "unavailable"] as const) {
+  test.skipIf(!Bun.which("git-lfs"))(`merge-base LFS checkout with ${asset} assets`, async () => {
    const git = gitIn(ctx.canonical);
    await git(["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
    writeFileSync(join(ctx.canonical, ".gitattributes"), "*.ogg filter=lfs diff=lfs merge=lfs -text\n");
@@ -83,13 +83,15 @@ describe("twice-confirmed base-red cache (node #151)", () => {
    await git(["commit", "-m", "track sample"]);
    sha = await git(["rev-parse", "HEAD"]);
    await git(["update-ref", "refs/remotes/origin/main", sha]);
-   if (excluded) await git(["config", "lfs.fetchexclude", "*.ogg"]);
+   ctx.journal.setHealth(`base-red-checks.${ctx.map.repo}.${sha}.${HUD}`, JSON.stringify(["draws"]));
+   if (asset === "unavailable") rmSync(join(ctx.canonical, ".git", "lfs", "objects"), { recursive: true });
+   if (asset === "excluded") await git(["config", "lfs.fetchexclude", "*.ogg"]);
    let ran = false;
    ctx.shellRun = async (_command, opts) => {
     ran = true;
     return readFileSync(join(opts.cwd!, "sample.ogg"), "utf8") === "audio bytes" ? pass : failed();
    };
-   if (excluded) {
+   if (asset !== "available") {
     await expect(compare()).rejects.toMatchObject({ outcome: { kind: "infrastructure" } });
     expect(ran).toBe(false);
    } else {
