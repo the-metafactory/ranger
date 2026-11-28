@@ -238,6 +238,7 @@ ${BEHIND_BASE_RULE}
   closing keywords followed by an issue reference ("closes #N", "fixes #N",
   "resolves #N"): a squash merge would auto-close the node and skip its close gate.
   Refer to the node as "node #N" instead. The supervisor refuses to push otherwise.
+- Run \`git lfs pull\` in the worktree when tests or measurements need LFS assets.
 - Never write git config (\`git config\` without \`--get\`, \`git lfs install\`, hooks): a
   worktree shares its config with every other node's, and the supervisor parks them
   all on a change. Your commit identity is already set in the environment; plain

@@ -5,11 +5,11 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { runCmd, type RunResult } from "../src/exec.ts";
 import * as gitOps from "../src/git-ops.ts";
-import { baseRedNote, probeMarker, probeMergeBase, recordedProbes, type ImplementContext } from "../src/implement.ts";
+import { baseRedChecksKey, baseRedNote, probeMarker, probeMergeBase, recordedProbes, type ImplementContext } from "../src/implement.ts";
 import { Journal } from "../src/journal.ts";
 import { openDb } from "../src/store/db.ts";
 import { seedLegacyRoots } from "../src/store/legacy-roots.ts";
-import { baseConfigLines, createCanonicalRepo, GIT_ENV } from "./support.ts";
+import { baseConfigLines, createCanonicalRepo, gitIn, GIT_ENV } from "./support.ts";
 
 const HUD = "probe-hud.mjs";
 const WEAPON = "probe-weapon.mjs";
@@ -29,7 +29,7 @@ describe("twice-confirmed base-red cache (node #151)", () => {
  let answers: RunResult[];
  let hostReads: number;
  let gitSpy: ReturnType<typeof spyOn<typeof gitOps, "safeGit">>;
- const key = (probe = HUD, repo = "acme/widgets", base = sha) => `base-red-checks.${repo}.${base}.${probe}`;
+ const key = (probe = HUD, repo = "acme/widgets", base = sha) => baseRedChecksKey(repo, base, probe);
  const compare = (head = failed()) => probeMergeBase(ctx, [HUD], head.stdout);
 
  beforeEach(async () => {
@@ -72,6 +72,35 @@ describe("twice-confirmed base-red cache (node #151)", () => {
   ctx.journal.close();
   rmSync(dir, { recursive: true, force: true });
  });
+
+ for (const asset of ["available", "excluded", "unavailable", "redirected"] as const) {
+  test.skipIf(!Bun.which("git-lfs"))(`merge-base LFS checkout with ${asset} assets`, async () => {
+   const git = gitIn(ctx.canonical);
+   await git(["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+   writeFileSync(join(ctx.canonical, ".gitattributes"), "*.ogg filter=lfs diff=lfs merge=lfs -text\n");
+   writeFileSync(join(ctx.canonical, "sample.ogg"), "audio bytes");
+   if (asset === "redirected") writeFileSync(join(ctx.canonical, ".lfsconfig"), "[lfs]\n");
+   await git(["add", "-A"]);
+   await git(["commit", "-m", "track sample"]);
+   sha = await git(["rev-parse", "HEAD"]);
+   await git(["update-ref", "refs/remotes/origin/main", sha]);
+   ctx.journal.setHealth(`base-red-checks.${ctx.map.repo}.${sha}.${HUD}`, JSON.stringify(["draws"]));
+   if (asset === "unavailable") rmSync(join(ctx.canonical, ".git", "lfs", "objects"), { recursive: true });
+   if (asset === "excluded") await git(["config", "lfs.fetchexclude", "*.ogg"]);
+   let ran = false;
+   ctx.shellRun = async (_command, opts) => {
+    ran = true;
+    return readFileSync(join(opts.cwd!, "sample.ogg"), "utf8") === "audio bytes" ? pass : failed();
+   };
+   if (asset !== "available") {
+    await expect(compare()).rejects.toMatchObject({ outcome: { kind: "infrastructure" } });
+    expect(ran).toBe(false);
+   } else {
+    expect(await compare()).toMatchObject({ passed: [HUD], red: [] });
+   }
+   expect(ctx.journal.getHealth(key())).toBeNull();
+  });
+ }
 
  test("two equal base assertion sets are cached; same worktree, no second quiet-host wait", async () => {
   answers = [failed(["draws", "mounts"]), failed(["mounts", "draws"])];

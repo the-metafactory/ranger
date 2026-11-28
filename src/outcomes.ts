@@ -52,6 +52,16 @@ export function parseFailedProbes(stdout: string): string[] {
  return names.length > 0 && names.every((n) => PROBE_FILE.test(n)) ? names : [];
 }
 
+export function parkedProbeNames(outcome: string): string[] {
+ const failed = parseFailedProbes(outcome);
+ if (failed.length > 0) return failed;
+ const summary = /^failing: (.+)$/m.exec(outcome)?.[1];
+ return (summary?.split(" · ") ?? []).flatMap(entry => {
+  const name = /^(\S+) \(/.exec(entry)?.[1];
+  return name && PROBE_FILE.test(name) ? [name] : [];
+ });
+}
+
 const PROBE_HEADER = /^(ok|FAIL|warn) +([\w.-]+\.m?js) \([^)]*\)(?: exit=(?:-?\d+|killed:[\w]+) (\w+))?/;
 
 /** How a failed probe failed, as the runner's header and the probe's own output say. */

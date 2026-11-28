@@ -35,6 +35,7 @@ import {
  hasCommit,
  headSha,
  isAncestor,
+ prepareProbeAssets,
  safeGit,
  vettedPush,
 } from "./git-ops.ts";
@@ -594,6 +595,7 @@ async function probeFinalHead(
  }
  const command = probeCommandFor(map.commands.probe as string, nodeId);
  const timeoutMs = map.commands.probeTimeoutMin * 60_000;
+ await prepareProbeAssets(worktree);
  await awaitQuietHost(ctx, "probe run 1");
  const logFailuresBefore = logFailureCount(ctx);
  let result = await runShell(command, worktree, ctx, { label: "probe run 1", timeoutMs, priority: "probe" });
@@ -812,8 +814,8 @@ function fileNames(stdout: string): Set<string> {
  return new Set(stdout.split("\n").filter(Boolean).map((p) => p.slice(p.lastIndexOf("/") + 1)));
 }
 
-function baseRedChecksKey(repo: string, sha: string, probe: string): string {
- return `base-red-checks.${repo}.${sha}.${probe}`;
+export function baseRedChecksKey(repo: string, sha: string, probe: string): string {
+ return `base-red-checks-v2.${repo}.${sha}.${probe}`;
 }
 
 /** Malformed values are misses; only nonempty check-name arrays are trusted. */
@@ -921,6 +923,7 @@ export async function probeMergeBase(
  try {
   const add = await safeGit(["worktree", "add", "--detach", dir, sha], { cwd: worktree, timeoutMs: 120_000 });
   if (add.code !== 0) return known;
+  await prepareProbeAssets(dir);
   if (map.commands.install !== undefined) {
    const install = await runShell(map.commands.install, dir, ctx, { label: `merge base ${sha.slice(0, 8)}: install`, timeoutMs: INSTALL_TIMEOUT_MS });
    if (install.code !== 0) return known;

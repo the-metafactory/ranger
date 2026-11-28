@@ -1,3 +1,4 @@
+import { OperationFailure } from "./operation-outcome.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -1012,7 +1013,23 @@ async function treeDeclaresLfs(worktree: string, source: string): Promise<boolea
  return found.code === 0;
 }
 
-async function refuseLfsConfig(worktree: string, source: string): Promise<void> {
+export async function prepareProbeAssets(worktree: string): Promise<void> {
+ try {
+  if (!(await treeDeclaresLfs(worktree, "HEAD"))) return;
+  await refuseLfsConfig(worktree, "HEAD", "pull");
+  const pull = await safeGit(["lfs", "pull", "origin"], { cwd: worktree, timeoutMs: 600_000 });
+  if (pull.code !== 0) throw new Error(`git lfs pull exited ${pull.code}: ${pull.stderr.trim()}`);
+  const files = await safeGit(["lfs", "ls-files", "--long"], { cwd: worktree });
+  if (files.code !== 0) throw new Error(`git lfs ls-files exited ${files.code}: ${files.stderr.trim()}`);
+  const pointer = /^[0-9a-f]{64} - (.+)$/m.exec(files.stdout);
+  if (pointer !== null) throw new Error(`${pointer[1]} is still an LFS pointer`);
+ } catch (error) {
+  throw new OperationFailure({ kind: "infrastructure", operation: "probe-lfs", evidence: `probe asset preparation failed: ${error instanceof Error ? error.message : String(error)}`,
+   action: "restore Git LFS access and hydrate the probe checkout" });
+ }
+}
+
+async function refuseLfsConfig(worktree: string, source: string, operation: "pull" | "push"): Promise<void> {
  const committed = [":.lfsconfig", "HEAD:.lfsconfig", `${source}:.lfsconfig`];
  const found = existsSync(join(worktree, ".lfsconfig"))
   ? [".lfsconfig"]
@@ -1023,7 +1040,7 @@ async function refuseLfsConfig(worktree: string, source: string): Promise<void> 
    ).filter((spec) => spec !== null);
  if (found.length > 0) {
   throw new GitSafetyError(
-   `refusing the LFS push of ${source}: a .lfsconfig (${found.join(", ")}) can set the LFS endpoint the credential goes to, and the git state hash never covers it`,
+   `refusing the LFS ${operation} of ${source}: a .lfsconfig (${found.join(", ")}) can set the LFS endpoint the credential goes to, and the git state hash never covers it`,
   );
  }
 }
@@ -1052,7 +1069,7 @@ export async function vettedPush(opts: {
  const source = opts.source ?? "HEAD";
  await assertCheckoutOf(opts.worktree, opts.canonical);
  if (await treeDeclaresLfs(opts.worktree, source)) {
-  await refuseLfsConfig(opts.worktree, source);
+  await refuseLfsConfig(opts.worktree, source, "push");
   const lfs = await safeGit(
    ["lfs", "push", "origin", source],
    { cwd: opts.worktree, credential: opts.credential, canonical: opts.canonical, timeoutMs: 600_000 },

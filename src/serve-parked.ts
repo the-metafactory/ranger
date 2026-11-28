@@ -37,7 +37,7 @@ import {
  HOST_LOAD_OUTCOME,
  NEEDS_EYE_LABEL,
  parseBlockedOutcome,
- parseFailedProbes,
+ parkedProbeNames,
  PROBE_FILE,
  POLICY_BLOCKED_OUTCOME,
  PROBES_FAILED_OUTCOME,
@@ -188,7 +188,7 @@ export function classifyReason(
   };
  }
  if (PROBES_FAILED_OUTCOME.test(outcome) || /^merge gate failed \(probes\)/.test(outcome)) {
-  const probes = parseFailedProbes(outcome);
+  const probes = parkedProbeNames(outcome);
   if (probes.length > 0) return { class: "probes failed", detail: `failed: ${probes.join(", ")}`, probes };
   // The outcome named none (a cut or a timed-out retry): the first run's
   // failures are what the retry selected, not proof of how the retry ended.
