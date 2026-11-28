@@ -74,6 +74,15 @@ export const workers = sqliteTable("workers", {
  proposalCommentId: text("proposal_comment_id"),
 }, (table) => [primaryKey({ columns: [table.repo, table.nodeId] })]);
 
+export interface ProcessIdentity { pid: number; started: string }
+
+export const workerStopTargets = sqliteTable("worker_stop_targets", {
+ repo: text("repo").notNull(),
+ nodeId: text("node_id").notNull(),
+ generation: integer("generation").notNull(),
+ targets: text("targets", { mode: "json" }).notNull().$type<ProcessIdentity[]>(),
+}, table => [primaryKey({ columns: [table.repo, table.nodeId] })]);
+
 export const resumeQueue = sqliteTable("resume_queue", {
  id: integer("id").primaryKey({ autoIncrement: true }),
  repo: text("repo").notNull(),

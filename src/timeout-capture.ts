@@ -1,3 +1,4 @@
+import { descendantsOf, parseProcessRow } from "./process-tree.ts";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,21 +24,17 @@ export interface ProcessRow {
 }
 
 function parseRow(line: string): ProcessRow | null {
- const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s/.exec(line);
- if (match === null) return null;
- return { pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), stat: match[4], line: line.trim() };
+ const row = parseProcessRow(line);
+ if (!row) return null;
+ const { pid, ppid, pgid, stat } = row;
+ return { pid, ppid, pgid, stat, line: line.trim() };
 }
 
 /** A process group's rows from a `ps` listing, plus every descendant: a child that left the group can be the one holding the run open. */
 export function processTree(listing: string, pgid: number): ProcessRow[] {
  const rows = listing.split("\n").map(parseRow).filter((row) => row !== null);
  const kept = new Set(rows.filter((row) => row.pgid === pgid).map((row) => row.pid));
- let size = 0;
- while (kept.size !== size) {
-  size = kept.size;
-  for (const row of rows) if (kept.has(row.ppid)) kept.add(row.pid);
- }
- return rows.filter((row) => kept.has(row.pid));
+ return [...descendantsOf(rows, kept)];
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));

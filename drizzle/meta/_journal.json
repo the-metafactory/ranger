@@ -239,6 +239,13 @@
       "when": 1792368000000,
       "tag": "0033_job-params",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1792454400000,
+      "tag": "0034_stop-targets",
+      "breakpoints": true
     }
   ]
 }
