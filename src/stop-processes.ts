@@ -1,7 +1,7 @@
 import { runCmd, signalProcess } from "./exec.ts";
 import type { Journal, WorkerRow } from "./journal.ts";
 import type { ProcessIdentity } from "./store/schema.ts";
-import { descendantsOf } from "./process-tree.ts";
+import { descendantsOf, parseProcessRow } from "./process-tree.ts";
 
 export type ProcessStop = "none" | "gone" | "terminated" | "killed" | "foreign" | "alive" | "unverified";
 export interface StopProcess extends ProcessIdentity { ppid: number; pgid: number; command: string }
@@ -21,10 +21,11 @@ export const realStopPorts: StopPorts = {
    if (result.code !== 0 || !result.stdout.trim()) return { error: "ps returned no usable process table" };
    const rows: StopProcess[] = [];
    for (const line of result.stdout.trimEnd().split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/.exec(line);
-    if (!match) return { error: "ps returned an unreadable process row" };
-    if (!match[4].startsWith("Z") && Number(match[1]) > 1) {
-     rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), started: match[5], command: match[6] });
+    const row = parseProcessRow(line);
+    const match = row && /^(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/.exec(row.rest);
+    if (!row || !match) return { error: "ps returned an unreadable process row" };
+    if (!row.stat.startsWith("Z") && row.pid > 1) {
+     rows.push({ pid: row.pid, ppid: row.ppid, pgid: row.pgid, started: match[1], command: match[2] });
     }
    }
    return rows;
@@ -60,7 +61,7 @@ function findTargets(rows: StopProcess[], row: WorkerRow, key: string, known: Ma
 
 function standing(previous: ProcessStop, present: boolean, identified: boolean, settled: ProcessStop): ProcessStop {
  if (present) return identified ? "alive" : "foreign";
- return previous === "alive" ? settled : previous === "foreign" ? "gone" : previous;
+ return previous === "alive" ? settled : previous === "foreign" || previous === "unverified" ? "gone" : previous;
 }
 
 interface StopOptions {
@@ -70,6 +71,20 @@ interface StopOptions {
  timing: { graceMs: number; killGraceMs: number; pollMs: number };
  targets: ReturnType<Journal["stopTargets"]>;
  owned: () => void;
+}
+
+function persistNewTargets(live: StopProcess[], known: Map<number, string>, targets: StopOptions["targets"]) {
+ if (live.every(p => known.has(p.pid))) return;
+ for (const p of live) known.set(p.pid, p.started);
+ targets.save([...known].map(([pid, started]) => ({ pid, started })));
+}
+
+function signalLive(live: StopProcess[], sent: Map<number, NodeJS.Signals>, signal: NodeJS.Signals, ports: StopPorts) {
+ for (const p of live) {
+  if (sent.get(p.pid) === signal) continue;
+  ports.signal(p.pid, signal);
+  sent.set(p.pid, signal);
+ }
 }
 
 export async function terminateProcesses({ row, key, ports, timing, targets, owned }: StopOptions) {
@@ -93,11 +108,9 @@ export async function terminateProcesses({ row, key, ports, timing, targets, own
   const ids = new Set(live.map(p => p.pid));
   const settled = signal === "SIGTERM" ? "terminated" : "killed";
   supervisor = standing(supervisor, !!sup, !!sup && ids.has(sup.pid), settled);
+  if (supervisor === "foreign" && !sup?.command.trim()) supervisor = "unverified";
   workerGroup = standing(workerGroup, group.length > 0, group.every(p => ids.has(p.pid)), settled);
-  if (live.some(p => !known.has(p.pid))) {
-   for (const p of live) known.set(p.pid, p.started);
-   targets.save([...known].map(([pid, started]) => ({ pid, started })));
-  }
+  persistNewTargets(live, known, targets);
   const result = { supervisor, workerGroup, remaining: [...ids], error: null };
   if (!live.length) return result;
   if (Date.now() >= deadline && sent.size > 0) {
@@ -105,11 +118,7 @@ export async function terminateProcesses({ row, key, ports, timing, targets, own
    signal = "SIGKILL";
    deadline = Date.now() + timing.killGraceMs;
   }
-  for (const p of live) {
-   if (sent.get(p.pid) === signal) continue;
-   ports.signal(p.pid, signal);
-   sent.set(p.pid, signal);
-  }
+  signalLive(live, sent, signal, ports);
   await ports.sleep(Math.min(Math.max(0, deadline - Date.now()), Math.max(timing.pollMs, Date.now() - start)));
  }
 }

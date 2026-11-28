@@ -120,8 +120,8 @@ export async function stopNode(ctx: StopContext, request: StopRequest): Promise<
    const final = { ...seen, status: "stop-requested", ...processes };
    if (error !== null) return answer("unknown", `${error} while inspecting supervisor ${row.pid} and group ${row.workerPgid}; tracked PIDs: ${remaining.join(", ")}`, final);
    if (remaining.length) return answer("stopping", `processes still alive after the bounded wait: ${remaining.join(", ")}`, final);
-   const foreign = [supervisor === "foreign" && `supervisor PID ${row.pid}`, workerGroup === "foreign" && `worker group ${row.workerPgid}`].filter(Boolean);
-   if (foreign.length) return answer("unknown", `could not verify ownership of ${foreign.join(" and ")}`, final);
+   const uncertain = [supervisor === "unverified" && `supervisor PID ${row.pid}`, workerGroup === "foreign" && `worker group ${row.workerPgid}`].filter(Boolean);
+   if (uncertain.length) return answer("unknown", `could not verify ownership of ${uncertain.join(" and ")}`, final);
    owned();
    journal.settleStop(request.nodeId, map.repo, request.generation,
     `supervisor ${processes.supervisor}, worker group ${processes.workerGroup}`);

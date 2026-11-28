@@ -157,7 +157,7 @@ describe("ranger stop-node", () => {
   }
  });
 
- test("the CLI removes a detached worktree tool and reports its unverified worker group", async () => {
+ test("the CLI removes a detached worktree tool and reports its foreign worker group", async () => {
   const toolFile = join(dir, "tool.pid");
   const worktree = join(dir, "worktree-453");
   const worker = await disposable(["pi"], { TOOL_PATH: toolFile, TOOL_WORKTREE: worktree });
@@ -299,7 +299,7 @@ describe("ranger stop-node", () => {
 
   const { json } = await stopCli("453", String(generation));
 
-  expect(json).toMatchObject({ state: "unknown", supervisor: "foreign" });
+  expect(json).toMatchObject({ state: "stopped", supervisor: "foreign" });
   expect(pidAlive(stranger)).toBe(true);
  });
 
@@ -339,6 +339,16 @@ describe("ranger stop-node", () => {
   expect(journal.getWorker("453", REPO)).toMatchObject({ status: "stop-requested", pid: 4242 });
  });
 
+ test("an unreadable supervisor command leaves the stop unsettled", async () => {
+  const generation = seed("453", { pid: 4242 });
+  const ports = livePorts({
+   snapshot: async () => [proc(4242, "")],
+   signal: () => { throw new Error("unexpected signal"); },
+  });
+  const result = await stopNode({ config, journal, ports }, { nodeId: "453", map: KEY, generation });
+  expect(result).toMatchObject({ state: "unknown", supervisor: "unverified" });
+ });
+
  test("a worker group whose commands do not name the worktree is foreign and left alone", async () => {
   const generation = seed("453", { workerPgid: 5151 });
   const groupSignals: number[] = [];
@@ -370,7 +380,7 @@ describe("ranger stop-node", () => {
 
   const result = await stopNode({ config, journal, ports, graceMs: 50, pollMs: 1 }, { nodeId: "453", map: KEY, generation });
 
-  expect(result).toMatchObject({ state: "unknown", supervisor: "foreign", workerGroup: "terminated" });
+  expect(result).toMatchObject({ state: "stopped", supervisor: "foreign", workerGroup: "terminated" });
   expect(signals).toEqual([]);
   expect(groupSignals).toEqual(["SIGTERM"]);
  });
