@@ -1,4 +1,4 @@
-import { attestCheckpointReplay } from "./node-progress.ts";
+import { attestCheckpointReplay, parkedReplayRange, replayDispatchKey, replayQueueKey } from "./node-progress.ts";
 import { hasMergeConflict } from "./forge.ts";
 import { conflictResume } from "./resume-priority.ts";
 import { quietHostGate, queuedResumeStale, queueSpawnGate, whenFreeQueues, queueEntryGate, queueHoldReason } from "./resume-gates.ts";
@@ -138,8 +138,14 @@ export async function startResumeNode(
   ...(options.queued !== undefined && conflictResume(options.queued) ? { status: "running" as const, patch: { phase: "review" as const, outcome: null, mergeMessageId: null } } : {}),
   preflight: () => workerPreflight(row, map, { ...ctx, nodeSelector: resolveNodeSelector(ctx) }),
   onSpawnFailure: error => { spawnError = error; },
-  spawn: generation => spawner({ nodeId, repo: map.repo, root: map.root, generation,
-   cliEntry: join(import.meta.dir, "cli.ts"), configPath: ctx.configPath }),
+  spawn: generation => {
+   if (options.queued?.reason === "checkpoint-replay") {
+    const range = journal.getHealth(replayQueueKey(map.repo, nodeId));
+    if (range === null) throw new Error("queued checkpoint replay lost its range");
+    journal.setHealth(replayDispatchKey(map.repo, nodeId), `${generation}:${range}`);
+   }
+   return spawner({ nodeId, repo: map.repo, root: map.root, generation, cliEntry: join(import.meta.dir, "cli.ts"), configPath: ctx.configPath });
+  },
  });
  owned();
  if (pid === null) {
@@ -289,13 +295,17 @@ export async function processResumeQueue(
    const node = await graphNode(entry.repo, entry.nodeId, state.graphToken ?? { token: state.token, source: WRITE_TOKEN_SOURCE },
     { timeoutMs: GRAPH_CALL_TIMEOUT_MS });
    if (node.status === "closed") { drop("node is closed"); continue; }
-   if (conflictResume(entry)) {
+   if (conflictResume(entry) || entry.reason === "checkpoint-replay") {
+    if (entry.reason === "checkpoint-replay" && node.blockedBy.some(b => b.status !== "closed")) continue;
     const reason = node.blockedBy.some(b => b.status !== "closed") ? "node has an open blocker"
      : node.assignees.some(a => a.toLowerCase() !== state.botIdentity?.toLowerCase()) ? "node has another active claim"
      : map.walk !== "full" ? "conflict repair requires walk: full"
      : map.skip.includes(entry.nodeId) || (map.nodes !== undefined && !map.nodes.includes(entry.nodeId)) ? "node is excluded by map policy"
      : journal.hasVeto(entry.nodeId, entry.repo) ? "node is vetoed" : null;
-    if (reason !== null) { defer(reason); continue; }
+    if (reason !== null) {
+     if (entry.reason === "checkpoint-replay") drop(reason); else defer(reason);
+     continue;
+    }
    }
    if (row.prNumber !== null) {
     const pr = await ctx.github.getPr(entry.repo, row.prNumber, state.token);
@@ -309,7 +319,13 @@ export async function processResumeQueue(
      else drop("PR no longer conflicts");
      continue;
     }
-    if (await unchangedHeadPark(row, pr.headSha, journal)) {
+    if (entry.reason === "checkpoint-replay") {
+     const range = parkedReplayRange(journal, row, pr);
+     if (range === null || range !== journal.getHealth(replayQueueKey(entry.repo, entry.nodeId))) {
+      drop("parked checkpoint or PR head changed");
+      continue;
+     }
+    } else if (await unchangedHeadPark(row, pr.headSha, journal)) {
      owned();
      journal.recordEvent("sweep", { nodeId: entry.nodeId, repo: entry.repo,
       detail: `queued resume #${entry.nodeId} waits: the worktree and PR head are unchanged since the head reconciliation park` });

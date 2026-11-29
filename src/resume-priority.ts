@@ -1,6 +1,6 @@
 export const CONFLICT_RESUME_REASONS = ["merge-conflict", "merge-conflict-resume", "merge-conflict-host-load"] as const;
 
-export const RESUME_REASONS = ["host-load", ...CONFLICT_RESUME_REASONS] as const;
+export const RESUME_REASONS = ["host-load", "checkpoint-replay", ...CONFLICT_RESUME_REASONS] as const;
 
 export type ConflictResumeReason = (typeof CONFLICT_RESUME_REASONS)[number];
 

@@ -150,7 +150,16 @@ export type RebaseOutcome =
  /** The forge could not rebase (a conflict, a refusal); `reason` is its message. */
  | { status: "not-mergeable"; reason: string };
 
+export interface OperatorPushRange {
+ repo: string;
+ branch: string;
+ from: string;
+ to: string;
+ operator: string;
+}
+
 export interface ForgePort<ReadCredential = string, WriteCredential = string> extends ForgeReadPort<ReadCredential> {
+ operatorPushRefusal?(range: OperatorPushRange, token: ReadCredential): Promise<string | null>;
  createDraftPr(repo: string, pr: { head: string; base: string; title: string; body: string }, token: WriteCredential): Promise<ChangeRequest>;
  updatePrBody(repo: string, n: number, body: string, token: WriteCredential): Promise<void>;
  markReady(repo: string, pr: ChangeRequest, token: WriteCredential): Promise<void>;

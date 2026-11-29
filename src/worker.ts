@@ -1091,7 +1091,7 @@ async function runResearch(
   fence("record research base");
   journal.updateWorker(nodeId, repo, { researchBaseSha: baseSha });
  }
- const progress = { journal, map, node, canonical, worktree, branch, generation, token };
+ const progress = { journal, map, node, canonical, worktree, branch, generation, token, config, github: ctx.github };
  await reconcileNodeProgress(progress, await progressRemote(progress));
  const recovered = await resolveBranchSha(canonical, branch);
  if (recovered !== null && recovered !== baseSha && existsSync(join(worktree, "findings.md"))) {

@@ -7,6 +7,9 @@ import { FencedError, Journal } from "../src/journal.ts";
 import { resumeNode } from "../src/resume.ts";
 import { runNode } from "../src/worker.ts";
 import { checkpointNode, confirmPreservedProgress, nodeCheckpoint, preserveNodeProgress, preserveUnmergedClosure, progressRemote, reconcileNodeProgress } from "../src/node-progress.ts";
+import type { OperatorPushRange } from "../src/forge.ts";
+import { runMergeDesk } from "../src/merge-desk.ts";
+import { processResumeQueue } from "../src/resume.ts";
 import type { ImplementContext } from "../src/implement.ts";
 import { implementWorker, restoreEnv, rig, type Rig } from "./implement-rig.ts";
 import { gitIn } from "./support.ts";
@@ -626,4 +629,39 @@ test("an immediate operator resume carries the attestation to the reserved gener
  expect(worker.generation).toBeGreaterThan(ctx.generation);
  await reconcileNodeProgress(worker, head);
  expect(nodeCheckpoint(worker)).toMatchObject({ sha: head, evidence: [] });
+}, 60_000);
+
+test.each(["operator", "mixed"])("a parked replay wakes once and verifies the %s push history", async actor => {
+ const { r, ctx, before, cwd } = await rebasedFixture();
+ const head = await appendCommit(cwd, "extra");
+ await git(cwd, ["push", "--force", "origin", ctx.branch]);
+ const repo = ctx.map.repo, id = ctx.node.ref.id;
+ r.ctx.config.principal.login = "alice";
+ const calls: OperatorPushRange[] = [];
+ const forge = Object.assign(r.github, { operatorPushRefusal: async (range: OperatorPushRange) => {
+  calls.push(range);
+  return actor === "operator" ? null : "GitHub attributes the push to Bob; expected Alice";
+ } });
+ const pr = await forge.createDraftPr(repo, { head: ctx.branch, base: "main", title: "fixture", body: "" });
+ r.journal.updateWorker(id, repo, { status: "parked", phase: "review", prNumber: pr.iid,
+  outcome: `worktree ${head} diverges from checkpoint ${before.sha}; reconcile both before resuming` });
+ const desk = () => runMergeDesk({ ...r.ctx, github: forge, spawn: async () => process.pid });
+ await desk();
+ expect(r.journal.getResume(repo, id)?.reason).toBe("checkpoint-replay");
+ process.env.RANGER_WRITE_TEST = "ghp_write";
+ const started = await processResumeQueue({ ...r.ctx, configPath: join(r.dir, "ranger.yaml"), github: forge,
+  spawnRunNode: async () => process.pid }, [{ map: ctx.map, token: "ghp_write", botIdentity: r.ctx.botIdentity, errors: [] }], new Set(), () => {});
+ expect(started).toHaveLength(1);
+ const worker = context(r);
+ if (actor === "operator") {
+  await reconcileNodeProgress(worker, head);
+  expect(nodeCheckpoint(worker)).toMatchObject({ sha: head, evidence: [] });
+ } else {
+  await expect(reconcileNodeProgress(worker, head)).rejects.toThrow("Bob");
+  expect(nodeCheckpoint(worker)).toEqual(before);
+  r.journal.updateWorker(id, repo, { status: "parked", outcome: "checkpoint replay needs operator: Bob" });
+  for (let tick = 0; tick < 12; tick++) await desk();
+  expect(r.journal.getResume(repo, id)).toBeNull();
+ }
+ expect(calls).toEqual([{ repo, operator: "alice", branch: ctx.branch, from: before.sha, to: head }]);
 }, 60_000);

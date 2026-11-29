@@ -1,9 +1,11 @@
 import { hasMergeConflict } from "./forge.ts";
+import { parkedReplayRange, replayQueueKey } from "./node-progress.ts";
+import { recoveryHold, nodeRecoveryScope } from "./recovery.ts";
 import { workerPreflight, type DispatchDeps } from "./node-dependency.ts";
 import { startOwnedWorker } from "./node-ownership.ts";
 import { implementLane } from "./lanes.ts";
 import { recordImplementStart, mapKey } from "./maps.ts";
-import type { RangerConfig, RangerMapConfig } from "./config.ts";
+import { principalLoginForRepo, type RangerConfig, type RangerMapConfig } from "./config.ts";
 import { DiscordAnnouncer } from "./announce.ts";
 import { renderCard } from "./card-render.ts";
 import type { DiscordFile } from "./discord.ts";
@@ -811,7 +813,21 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   // a failed row only on a merge.
   if (row.status === "failed") return;
   const ciPark = row.status === "parked" && ciOnlyPark(row);
-  if (row.status === "parked" && !ciPark) return;
+  if (row.status === "parked" && !ciPark) {
+   if (ctx.spawn === undefined || !github.operatorPushRefusal || !principalLoginForRepo(ctx.config, repo) || map.walk !== "full" ||
+    journal.isPaused() || map.skip.includes(row.nodeId) || (map.nodes !== undefined && !map.nodes.includes(row.nodeId)) ||
+    journal.hasVeto(row.nodeId, repo) || recoveryHold(journal, nodeRecoveryScope(repo, row.nodeId), ctx.now?.()) !== null) return;
+   const range = parkedReplayRange(journal, row, pr);
+   const key = replayQueueKey(repo, row.nodeId);
+   if (range === null || journal.getHealth(key) === range) return;
+   journal.recoveryTransaction({ repo, nodeId: row.nodeId, generation: row.generation }, () => {
+    const current = journal.getWorker(row.nodeId, repo);
+    if (current === null || parkedReplayRange(journal, current, pr) !== range || journal.getResume(repo, row.nodeId) !== null || journal.getHealth(key) === range) return;
+    journal.setHealth(key, range);
+    journal.enqueueResume({ repo, root: map.root, nodeId: row.nodeId, lane: implementLane(map), reason: "checkpoint-replay" }, ctx.now?.());
+   });
+   return;
+  }
 
   if (pr.state === "closed") {
    const declined = `${cr} was closed without merging — declined; ranger will not reopen or re-propose it`;

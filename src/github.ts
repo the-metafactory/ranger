@@ -1,7 +1,8 @@
+import { z } from "zod";
 import { OperationFailure, type OperationOutcome } from "./operation-outcome.ts";
 import { forgeOutcome } from "./transient.ts";
 import { createSign } from "node:crypto";
-import type { ChangeRequest, MergeState, MergeOutcome, RebaseOutcome, CiFailedRun, CiPurpose, CiVerdict, CommentReaction, IssueComment, LabeledIssue } from "./forge.ts";
+import type { ChangeRequest, MergeState, MergeOutcome, RebaseOutcome, CiFailedRun, CiPurpose, CiVerdict, CommentReaction, IssueComment, LabeledIssue, OperatorPushRange } from "./forge.ts";
 import { githubCiVerdict } from "./github-ci.ts";
 import { runReadRetryingTransient } from "./transient.ts";
 import { writeEnv } from "./identity.ts";
@@ -475,6 +476,47 @@ function pagedList(raw: unknown, label: string): Record<string, unknown>[] {
   throw new GitHubError(`${label}: invalid paged response`);
  }
  return (raw as unknown[][]).flat().map((item) => (item ?? {}) as Record<string, unknown>);
+}
+
+const pushActivity = z.object({
+ ref: z.string(), activity_type: z.string(),
+ before: z.string().regex(/^[0-9a-f]{40}$/), after: z.string().regex(/^[0-9a-f]{40}$/),
+ actor: z.object({ login: z.string().min(1), type: z.literal("User") }),
+});
+
+export function operatorPushHistoryRefusal(range: OperatorPushRange, activities: readonly unknown[]): string | null {
+ const ref = `refs/heads/${range.branch}`;
+ let next = range.to;
+ const visited = new Set([next]);
+ for (const [index, raw] of activities.entries()) {
+  const activity = pushActivity.safeParse(raw);
+  if (!activity.success) return `GitHub activity at ${next} has incomplete push or actor evidence`;
+  const { ref: observedRef, activity_type: kind, actor, before, after } = activity.data;
+  if (observedRef !== ref || after !== next) return `GitHub activity expected ${ref} at ${next}, found ${observedRef} at ${after}`;
+  if (kind !== "push" && kind !== "force_push") return `GitHub reports ${kind} at ${after} instead of a push`;
+  if (actor.login.toLowerCase() !== range.operator.toLowerCase()) return `GitHub attributes the push at ${after} to ${actor.login}; expected ${range.operator}`;
+  if (visited.has(before) || /^0{40}$/.test(before)) return `GitHub activity is discontinuous or cyclic at ${before}`;
+  if (before === range.from) {
+   const departure = z.object({ ref: z.literal(ref), before: z.literal(before) });
+   const priorDeparture = activities.slice(index + 1).some(item => departure.safeParse(item).success);
+   return priorDeparture ? `GitHub shows more than one departure from checkpoint ${before}; its push history is ambiguous` : null;
+  }
+  visited.add(before);
+  next = before;
+ }
+ return `GitHub activity ended at ${next} before checkpoint ${range.from}`;
+}
+
+export async function operatorPushRefusal(range: OperatorPushRange, token: string): Promise<string | null> {
+ const ref = encodeURIComponent(`refs/heads/${range.branch}`);
+ const label = "read branch push activity";
+ try {
+  const pages = await ghApi(token, [`repos/${range.repo}/activity?ref=${ref}&direction=desc&per_page=100`, "--paginate", "--slurp"], label);
+  return operatorPushHistoryRefusal(range, pagedList(pages, label));
+ } catch (error) {
+  if (!(error instanceof GitHubError)) throw error;
+  return `GitHub could not supply branch activity: ${error.message}`;
+ }
 }
 
 /** Every comment on an issue (a graph node), every page, oldest first (node #250, D8). */
