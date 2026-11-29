@@ -64,10 +64,8 @@ export function validateWorkerJob(input: unknown, operatorProfile: unknown): Wor
  return job;
 }
 
-export function workerReceipt(job: WorkerJob, receipt: RemoteTestReceipt): WorkerReceipt {
- boundToAgent(job.identity, job.agent);
- return WorkerReceiptSchema.parse({ version: 1, agent: job.agent, receipt: validateRemoteTestReceipt(receipt, job.identity) });
-}
+export const workerReceipt = (job: WorkerJob, receipt: RemoteTestReceipt): WorkerReceipt =>
+ validateWorkerReceipt({ version: 1, agent: job.agent, receipt }, job);
 
 export function validateWorkerReceipt(input: unknown, expectedJob: unknown): WorkerReceipt {
  const job = WorkerJobSchema.parse(expectedJob);

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { isolatedContainerFlags } from "../src/remote-test/executor.ts";
+import { isExactPackageSpec } from "../src/remote-test/package-spec.ts";
 import { REMOTE_TEST_LIMITS } from "../src/remote-test/profiles.ts";
 import type { RemoteTestJob, RemoteTestReceipt } from "../src/remote-test/contract.ts";
 import {
@@ -89,21 +90,26 @@ describe("worker image", () => {
   expect(flags).toContain(`--user=${WORKER_USER.uid}:${WORKER_USER.gid}`);
  });
 
- test("the build stage runs the shared package-spec validator before bun add", () => {
+ test("the build stage runs the shared package-spec validator on both packages before bun add", () => {
   expect(definition).toContain("COPY src/remote-test/package-spec.ts");
-  expect(definition.indexOf("package-spec.ts \"${PI_PACKAGE}\"")).toBeGreaterThan(-1);
-  expect(definition.indexOf("package-spec.ts \"${PI_PACKAGE}\"")).toBeLessThan(definition.indexOf("bun add --global"));
+  const call = "package-spec.ts \"${PI_PACKAGE}\" \"${CODEX_PACKAGE}\"";
+  expect(definition.indexOf(call)).toBeGreaterThan(-1);
+  expect(definition.indexOf(call)).toBeLessThan(definition.indexOf("bun add --global"));
  });
 
  test.each([
   ["@openai/codex@latest"], ["@openai/codex@^0.1.2"], ["@openai/codex"], ["example@1.2.3-a..b"], ["example@1.2.3-"], ["example@01.2.3"], ["example@1.2.3-01"], ["example@1.2.3+build"],
- ])("the validator exits nonzero for %s", spec => {
-  const run = Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, "@earendil/pi@0.1.2", spec]);
-  expect(run.exitCode).toBe(1);
+ ])("isExactPackageSpec rejects %s", spec => {
+  expect(isExactPackageSpec(spec)).toBe(false);
  });
 
- test.each([["@openai/codex@0.1.2"], ["example@1.2.3-rc.1"], ["example@1.2.3-a-b.0"]])("the validator accepts %s", spec => {
-  expect(Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, spec]).exitCode).toBe(0);
+ test.each([["@openai/codex@0.1.2"], ["example@1.2.3-rc.1"], ["example@1.2.3-a-b.0"]])("isExactPackageSpec accepts %s", spec => {
+  expect(isExactPackageSpec(spec)).toBe(true);
+ });
+
+ test("the validator CLI exits 1 on a bad spec and 0 on exact ones", () => {
+  expect(Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, "@earendil/pi@0.1.2", "@openai/codex@latest"]).exitCode).toBe(1);
+  expect(Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, "@earendil/pi@0.1.2", "@openai/codex@0.1.2"]).exitCode).toBe(0);
  });
 
  test("the definition ends as the non-root user and pins its inputs", () => {
