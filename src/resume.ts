@@ -68,7 +68,15 @@ export type ResumeOutcome = ResumeResult & (
  | { kind: "dropped"; dropped: true; reason: string }
 );
 
-function recordOperatorResume(journal: Journal, row: WorkerRow, options: { attestReplay?: string; resetRecovery?: boolean }): void {
+export interface ResumeNodeOptions {
+ force?: boolean;
+ whenFree?: boolean;
+ cancel?: boolean;
+ resetRecovery?: boolean;
+ attestReplay?: string;
+}
+
+function recordOperatorResume(journal: Journal, row: WorkerRow, options: Pick<ResumeNodeOptions, "attestReplay" | "resetRecovery">): void {
  if (options.attestReplay === undefined && !options.resetRecovery) return;
  const owner = { repo: row.repo, nodeId: row.nodeId, generation: row.generation };
  journal.recoveryTransaction(owner, () => {
@@ -80,7 +88,7 @@ function recordOperatorResume(journal: Journal, row: WorkerRow, options: { attes
 /** Caller holds the claim lock. CLI and queued resumes use this same startup path. */
 export async function startResumeNode(
  nodeId: string, map: RangerMapConfig, ctx: ResumeContext, owned: OwnedCheck,
- options: { force?: boolean; queued?: ResumeQueueRow; resetRecovery?: boolean; attestReplay?: string } = {},
+ options: Omit<ResumeNodeOptions, "whenFree" | "cancel"> & { queued?: ResumeQueueRow } = {},
 ): Promise<ResumeOutcome> {
  const { journal } = ctx;
  await identityGate(ctx.config, map);
@@ -148,7 +156,7 @@ export async function startResumeNode(
 }
 
 export async function resumeNode(nodeId: string, selector: string | undefined, ctx: ResumeContext,
- options: { force?: boolean; whenFree?: boolean; cancel?: boolean; resetRecovery?: boolean; attestReplay?: string } = {}) {
+ options: ResumeNodeOptions = {}) {
  if (options.cancel && options.attestReplay !== undefined) throw new Error("--cancel cannot attest a replay");
  if ((options.cancel && (options.force || options.whenFree || options.resetRecovery)) || (options.force && options.whenFree)) {
   throw new Error("--cancel, --when-free and --force are mutually exclusive");

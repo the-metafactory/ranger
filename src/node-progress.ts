@@ -39,7 +39,7 @@ export function attestCheckpointReplay(journal: Journal, row: WorkerRow, range: 
  if (row.status !== "parked" && row.status !== "failed") throw new Error("only a parked or failed worker can receive a replay attestation");
  const expected = journal.nodeProgress(row.repo, row.nodeId);
  const previous = expected === null ? null : checkpointSchema.parse(JSON.parse(expected));
- if (previous === null || previous.repo !== row.repo || previous.nodeId !== row.nodeId ||
+ if (previous?.repo !== row.repo || previous.nodeId !== row.nodeId ||
   previous.sha !== match[1] || previous.preservedSha !== match[1]) throw new Error("replay attestation does not match the preserved node checkpoint");
  if (!journal.saveNodeProgress(row.repo, row.nodeId, row.generation, expected, JSON.stringify({ ...previous, attestedReplayHead: match[2] }))) {
   throw new FencedError("checkpoint changed while recording replay attestation");
