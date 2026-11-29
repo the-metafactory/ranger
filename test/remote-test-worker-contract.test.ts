@@ -4,7 +4,7 @@ import { isolatedContainerFlags } from "../src/remote-test/executor.ts";
 import { REMOTE_TEST_LIMITS } from "../src/remote-test/profiles.ts";
 import type { RemoteTestJob, RemoteTestReceipt } from "../src/remote-test/contract.ts";
 import {
- WORKER_IMAGE_DEFINITION, WORKER_USER, validateWorkerJob, validateWorkerProfile, validateWorkerReceipt, workerReceipt, workerReceiptIdentity,
+ WORKER_IMAGE_DEFINITION, WORKER_USER, validateWorkerBuildArgs, validateWorkerJob, validateWorkerProfile, validateWorkerReceipt, workerReceipt, workerReceiptIdentity,
  type WorkerJob,
 } from "../src/remote-test/worker-contract.ts";
 
@@ -16,7 +16,7 @@ const profile = () => ({
 const identity = (): RemoteTestJob => ({
  version: 1, jobId: "6c7e8091-1234-4234-8234-123456789abc", correlationId: "8c7e8091-1234-4234-8234-123456789abc",
  repositoryId: "github:github.com/the-metafactory/ranger", commitDigest: "d".repeat(40), treeDigest: "e".repeat(40),
- bundleDigest: digest("f"), profileId: "worker-v1", profileDigest: digest("a"), lockDigest: digest("b"), imageDigest: digest("c"),
+ bundleDigest: digest("f"), profileId: "worker-v1-pi", profileDigest: digest("a"), lockDigest: digest("b"), imageDigest: digest("c"),
  platform: "linux-arm64", deadline: 1_900_000_000_000, generation: 1,
 });
 const job = (): WorkerJob => ({ version: 1, agent: "pi", identity: identity() });
@@ -43,6 +43,12 @@ describe("worker job, profile and receipt contract", () => {
   expect(() => validateWorkerReceipt(workerReceipt(job(), receipt()), { ...job(), agent: "codex" })).toThrow("agent");
  });
 
+ test("a passed pi receipt cannot be wrapped for codex", () => {
+  expect(() => workerReceipt({ ...job(), agent: "codex" }, receipt())).toThrow("not bound to agent");
+  const forged = { ...workerReceipt(job(), receipt()), agent: "codex" };
+  expect(() => validateWorkerReceipt(forged, { ...job(), agent: "codex" })).toThrow("not bound to agent");
+ });
+
  test("a job whose image or lock differs from the profile is refused", () => {
   expect(() => validateWorkerJob({ ...job(), identity: { ...identity(), imageDigest: digest("1") } }, profile())).toThrow("imageDigest");
   expect(() => validateWorkerJob({ ...job(), identity: { ...identity(), lockDigest: digest("1") } }, profile())).toThrow("lockDigest");
@@ -53,6 +59,20 @@ describe("worker job, profile and receipt contract", () => {
   expect(() => validateWorkerJob({ ...job(), extra: 1 }, profile())).toThrow();
   expect(() => validateWorkerProfile({ ...profile(), tools: ["bun", "git"] })).toThrow();
   expect(() => validateWorkerJob({ ...job(), agent: "codex" }, { ...profile(), agents: ["pi"] })).toThrow("does not offer");
+ });
+});
+
+describe("worker build arguments", () => {
+ const args = () => ({ BASE_IMAGE: `oven/bun@${digest("a")}`, BUN_VERSION: "1.3.14" as const, PI_PACKAGE: "@earendil/pi@1.2.3", CODEX_PACKAGE: "@openai/codex@0.4.5" });
+ test("accepts a digest-pinned image and exact package versions", () => {
+  expect(validateWorkerBuildArgs(args())).toEqual(args());
+ });
+ test.each([
+  ["BASE_IMAGE", "oven/bun:latest"], ["BASE_IMAGE", "oven/bun:1.3.14"],
+  ["PI_PACKAGE", "pi"], ["PI_PACKAGE", "@earendil/pi@latest"], ["CODEX_PACKAGE", "@openai/codex@^0.4.5"], ["CODEX_PACKAGE", "@openai/codex"],
+  ["BUN_VERSION", "latest"],
+ ])("rejects mutable %s %s", (key, value) => {
+  expect(() => validateWorkerBuildArgs({ ...args(), [key]: value })).toThrow();
  });
 });
 
@@ -71,12 +91,14 @@ describe("worker image", () => {
   expect(definition).toContain(`USER ${WORKER_USER.uid}:${WORKER_USER.gid}`);
   expect(definition.trimEnd().split("\n").filter(l => l.startsWith("USER")).at(-1)).toBe(`USER ${WORKER_USER.uid}:${WORKER_USER.gid}`);
   expect(definition).toMatch(/^ARG BASE_IMAGE$/m);
+  expect(definition).toMatch(/^ARG PI_PACKAGE$/m);
+  expect(definition).toMatch(/^ARG CODEX_PACKAGE$/m);
   expect(definition).toContain("ARG BUN_VERSION=1.3.14");
   expect(definition).toMatch(/--frozen-lockfile/);
   expect(definition).not.toMatch(/:latest/);
  });
 
  test("the definition carries Bun, Git, pi, codex and the offline dependency cache", () => {
-  for (const needle of ["git", "PI_PACKAGE", "CODEX_PACKAGE", "/usr/local/bin/pi", "/usr/local/bin/codex", "/opt/ranger-dependencies"]) expect(definition).toContain(needle);
+  for (const needle of ["git", "PI_PACKAGE", "CODEX_PACKAGE", "/usr/local/bin/pi", "/usr/local/bin/codex", "/opt/ranger-dependencies", "pi --version", "codex --version"]) expect(definition).toContain(needle);
  });
 });

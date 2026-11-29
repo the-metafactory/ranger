@@ -38,14 +38,20 @@ export type WorkerJob = z.infer<typeof WorkerJobSchema>;
 export type WorkerProfile = z.infer<typeof WorkerProfileSchema>;
 export type WorkerReceipt = z.infer<typeof WorkerReceiptSchema>;
 
-function remoteProfile(profile: WorkerProfile) {
- const { profileId, profileDigest, lockDigest, imageDigest, platform } = profile;
- return validateProfileManifest({ version: 1, profileId, profileDigest, lockDigest, imageDigest, platform, commands: [["pi"]] });
+export const workerProfileId = (profileId: string, agent: WorkerJob["agent"]) => `${profileId}-${agent}`;
+const boundToAgent = (identity: RemoteTestJob, agent: WorkerJob["agent"]) => {
+ if (!identity.profileId.endsWith(`-${agent}`)) throw Error(`Worker identity profileId is not bound to agent: ${agent}`);
+};
+
+function remoteProfile(profile: WorkerProfile, agent: WorkerJob["agent"]) {
+ const { profileId: baseId, profileDigest, lockDigest, imageDigest, platform } = profile;
+ const profileId = workerProfileId(baseId, agent);
+ return validateProfileManifest({ version: 1, profileId, profileDigest, lockDigest, imageDigest, platform, commands: [[agent]] });
 }
 
 export function validateWorkerProfile(input: unknown): WorkerProfile {
  const profile = WorkerProfileSchema.parse(input);
- remoteProfile(profile);
+ for (const agent of profile.agents) remoteProfile(profile, agent);
  return profile;
 }
 
@@ -53,11 +59,12 @@ export function validateWorkerJob(input: unknown, operatorProfile: unknown): Wor
  const job = WorkerJobSchema.parse(input);
  const profile = validateWorkerProfile(operatorProfile);
  if (!profile.agents.includes(job.agent)) throw Error(`Worker profile does not offer agent: ${job.agent}`);
- validateRemoteTestJob(job.identity, remoteProfile(profile));
+ validateRemoteTestJob(job.identity, remoteProfile(profile, job.agent));
  return job;
 }
 
 export function workerReceipt(job: WorkerJob, receipt: RemoteTestReceipt): WorkerReceipt {
+ boundToAgent(job.identity, job.agent);
  return WorkerReceiptSchema.parse({ version: 1, agent: job.agent, receipt: validateRemoteTestReceipt(receipt, job.identity) });
 }
 
@@ -65,6 +72,8 @@ export function validateWorkerReceipt(input: unknown, expectedJob: unknown): Wor
  const job = WorkerJobSchema.parse(expectedJob);
  const parsed = WorkerReceiptSchema.parse(input);
  if (parsed.agent !== job.agent) throw Error("Worker receipt agent does not match request");
+ boundToAgent(parsed.receipt.identity, parsed.agent);
+ boundToAgent(job.identity, job.agent);
  validateRemoteTestReceipt(parsed.receipt, job.identity);
  return parsed;
 }
@@ -74,3 +83,16 @@ export function workerReceiptIdentity(receipt: WorkerReceipt): WorkerIdentity {
  const { commitDigest, treeDigest, imageDigest, lockDigest } = receipt.receipt.identity;
  return { commitDigest, treeDigest, imageDigest, lockDigest };
 }
+
+const EXACT_PACKAGE = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+const DIGEST_PINNED_IMAGE = /^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$/;
+
+export const WorkerBuildArgsSchema = z.object({
+ BASE_IMAGE: z.string().regex(DIGEST_PINNED_IMAGE, "BASE_IMAGE must be pinned by sha256 digest"),
+ BUN_VERSION: z.literal("1.3.14"),
+ PI_PACKAGE: z.string().regex(EXACT_PACKAGE, "PI_PACKAGE must name an exact version"),
+ CODEX_PACKAGE: z.string().regex(EXACT_PACKAGE, "CODEX_PACKAGE must name an exact version"),
+}).strict();
+
+export type WorkerBuildArgs = z.infer<typeof WorkerBuildArgsSchema>;
+export const validateWorkerBuildArgs = (input: unknown): WorkerBuildArgs => WorkerBuildArgsSchema.parse(input);
