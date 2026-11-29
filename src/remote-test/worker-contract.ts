@@ -3,6 +3,7 @@ import {
  RemoteTestReceiptSchema, RemoteTestJobSchema, Sha256Schema, validateProfileManifest, validateRemoteTestJob, validateRemoteTestReceipt,
  type RemoteTestJob, type RemoteTestReceipt,
 } from "./contract.ts";
+import { EXACT_PACKAGE } from "./package-spec.ts";
 
 export const WORKER_AGENTS = ["pi", "codex"] as const;
 export const WORKER_IMAGE_TOOLS = ["bun", "git", "pi", "codex"] as const;
@@ -84,7 +85,6 @@ export function workerReceiptIdentity(receipt: WorkerReceipt): WorkerIdentity {
  return { commitDigest, treeDigest, imageDigest, lockDigest };
 }
 
-const EXACT_PACKAGE = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const DIGEST_PINNED_IMAGE = /^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$/;
 
 export const WorkerBuildArgsSchema = z.object({

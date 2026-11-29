@@ -14,10 +14,8 @@ RUN test "$(bun --version)" = "${BUN_VERSION}"
 WORKDIR /opt/ranger-dependencies
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts --backend=copyfile
-RUN for spec in "${PI_PACKAGE}" "${CODEX_PACKAGE}"; do \
-      printf '%s' "$spec" | grep -Eq '^(@[a-z0-9._-]+/)?[a-z0-9._-]+@[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
-        || { echo "package must name an exact version: $spec" >&2; exit 1; }; \
-    done
+COPY src/remote-test/package-spec.ts /opt/package-spec.ts
+RUN bun /opt/package-spec.ts "${PI_PACKAGE}" "${CODEX_PACKAGE}"
 RUN bun add --global --ignore-scripts "${PI_PACKAGE}" "${CODEX_PACKAGE}"
 RUN chmod -R a-w /opt/ranger-dependencies /root/.bun/install/global
 

@@ -69,12 +69,14 @@ describe("worker build arguments", () => {
  });
  test.each([
   ["BASE_IMAGE", "oven/bun:latest"], ["BASE_IMAGE", "oven/bun:1.3.14"],
-  ["PI_PACKAGE", "pi"], ["PI_PACKAGE", "@earendil/pi@latest"], ["CODEX_PACKAGE", "@openai/codex@^0.4.5"], ["CODEX_PACKAGE", "@openai/codex"],
+  ["PI_PACKAGE", "pi"], ["PI_PACKAGE", "@earendil/pi@latest"], ["CODEX_PACKAGE", "@openai/codex@^0.4.5"], ["CODEX_PACKAGE", "@openai/codex"], ["PI_PACKAGE", "example@1.2.3-a..b"],
   ["BUN_VERSION", "latest"],
  ])("rejects mutable %s %s", (key, value) => {
   expect(() => validateWorkerBuildArgs({ ...args(), [key]: value })).toThrow();
  });
 });
+
+const PACKAGE_SPEC_SCRIPT = "src/remote-test/package-spec.ts";
 
 describe("worker image", () => {
  const flags = isolatedContainerFlags({ cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids }, 60, WORKER_USER.uid, WORKER_USER.gid);
@@ -87,14 +89,21 @@ describe("worker image", () => {
   expect(flags).toContain(`--user=${WORKER_USER.uid}:${WORKER_USER.gid}`);
  });
 
- test("the build stage rejects mutable package specs before bun add", () => {
-  const check = /grep -Eq '([^']+)'/.exec(definition);
-  expect(check).not.toBeNull();
-  const re = new RegExp(check![1].replace(/\[0-9\]/g, "\\d"));
-  expect(definition.indexOf("grep -Eq")).toBeLessThan(definition.indexOf("bun add --global"));
-  expect(re.test("@openai/codex@0.1.2")).toBe(true);
-  expect(re.test("@openai/codex@latest")).toBe(false);
-  expect(re.test("@openai/codex@^0.1.2")).toBe(false);
+ test("the build stage runs the shared package-spec validator before bun add", () => {
+  expect(definition).toContain("COPY src/remote-test/package-spec.ts");
+  expect(definition.indexOf("package-spec.ts \"${PI_PACKAGE}\"")).toBeGreaterThan(-1);
+  expect(definition.indexOf("package-spec.ts \"${PI_PACKAGE}\"")).toBeLessThan(definition.indexOf("bun add --global"));
+ });
+
+ test.each([
+  ["@openai/codex@latest"], ["@openai/codex@^0.1.2"], ["@openai/codex"], ["example@1.2.3-a..b"], ["example@1.2.3-"], ["example@01.2.3"], ["example@1.2.3-01"], ["example@1.2.3+build"],
+ ])("the validator exits nonzero for %s", spec => {
+  const run = Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, "@earendil/pi@0.1.2", spec]);
+  expect(run.exitCode).toBe(1);
+ });
+
+ test.each([["@openai/codex@0.1.2"], ["example@1.2.3-rc.1"], ["example@1.2.3-a-b.0"]])("the validator accepts %s", spec => {
+  expect(Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, spec]).exitCode).toBe(0);
  });
 
  test("the definition ends as the non-root user and pins its inputs", () => {
