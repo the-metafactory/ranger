@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCmd } from "../src/exec.ts";
 import { FencedError, Journal } from "../src/journal.ts";
+import { resumeNode } from "../src/resume.ts";
 import { runNode } from "../src/worker.ts";
 import { checkpointNode, confirmPreservedProgress, nodeCheckpoint, preserveNodeProgress, preserveUnmergedClosure, progressRemote, reconcileNodeProgress } from "../src/node-progress.ts";
 import type { ImplementContext } from "../src/implement.ts";
@@ -533,7 +534,7 @@ test("a preservation no-op with no own commits cannot confirm a missing remote b
  expect(await r.github.sha(ctx.branch)).toBe("");
 });
 
-test.each(["checkpoint", "remote", "changed patch", "dirty", "extra remote commit", "extra checked-out commit"] as const)("external rebase reconciliation with worktree at %s", async mode => {
+async function rebasedFixture(changedPatch = false) {
  const r = await fixture();
  await runNode("20", r.ctx);
  const ctx = context(r);
@@ -546,27 +547,83 @@ test.each(["checkpoint", "remote", "changed patch", "dirty", "extra remote commi
  await git(cwd, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
  await git(cwd, ["checkout", ctx.branch]);
  await git(cwd, ["rebase", "advanced-base"]);
- if (mode === "changed patch") {
+ if (changedPatch) {
   writeFileSync(join(cwd, "src/feature.ts"), "different patch");
   await git(cwd, ["commit", "-am", "different patch", "--amend"]);
  }
- const extra = mode === "extra remote commit" || mode === "extra checked-out commit";
- if (extra) {
-  writeFileSync(join(cwd, "later.txt"), "additional work");
-  await git(cwd, ["add", "."]);
-  await git(cwd, ["commit", "-m", "later progress"]);
+ const rebased = await git(cwd, ["rev-parse", "HEAD"]);
+ return { r, ctx, before, cwd, rebased };
+}
+
+async function appendCommit(cwd: string, name: string): Promise<string> {
+ writeFileSync(join(cwd, name), name);
+ await git(cwd, ["add", name]);
+ await git(cwd, ["commit", "-m", name]);
+ return git(cwd, ["rev-parse", "HEAD"]);
+}
+
+test.each(["checkpoint", "remote"])("adopt an exact external replay from %s", async position => {
+ const { ctx, before, cwd, rebased } = await rebasedFixture();
+ if (position === "checkpoint") await git(cwd, ["reset", "--hard", before.sha]);
+ await reconcileNodeProgress(ctx, rebased);
+ expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(rebased);
+ expect(nodeCheckpoint(ctx)).toMatchObject({ sha: rebased, preservedSha: rebased, phase: "implement", evidence: [] });
+}, 60_000);
+
+test.each([
+ { changedPatch: true, dirty: false, expected: /diverges/ },
+ { changedPatch: false, dirty: true, expected: /uncommitted/ },
+])("external replay refuses $expected", async ({ changedPatch, dirty, expected }) => {
+ const { ctx, before, cwd, rebased } = await rebasedFixture(changedPatch);
+ await git(cwd, ["reset", "--hard", before.sha]);
+ if (dirty) writeFileSync(join(cwd, "untracked"), "local work");
+ await expect(reconcileNodeProgress(ctx, rebased)).rejects.toThrow(expected);
+ expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(before.sha);
+ expect(nodeCheckpoint(ctx)).toEqual(before);
+}, 60_000);
+
+test.each(["checkpoint", "remote"])("extra commits require operator attestation with the worktree at %s", async position => {
+ const { ctx, before, cwd } = await rebasedFixture();
+ const remote = await appendCommit(cwd, "extra");
+ if (position === "checkpoint") await git(cwd, ["reset", "--hard", before.sha]);
+ const headBefore = await git(cwd, ["rev-parse", "HEAD"]);
+ await expect(reconcileNodeProgress(ctx, remote)).rejects.toThrow(`--attest-replay ${before.sha}..${remote}`);
+ expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(headBefore);
+ expect(nodeCheckpoint(ctx)).toEqual(before);
+}, 60_000);
+
+test.each(["authorized", "moved head", "altered patch"])("queued operator replay attestation: %s", async scenario => {
+ const { r, ctx, before, cwd, rebased } = await rebasedFixture(scenario === "altered patch");
+ const authorized = await appendCommit(cwd, "reviewed-extra");
+ const remote = scenario === "moved head" ? await appendCommit(cwd, "later-extra") : authorized;
+ await git(cwd, ["reset", "--hard", before.sha]);
+ process.env.RANGER_WRITE_TEST = "ghp_write";
+ const operator = { ...r.ctx, configPath: join(r.dir, "ranger.yaml"), hostLoad: () => ({ load: 1000, cores: 1 }) };
+ await expect(resumeNode("20", "acme/widgets#1", operator, { whenFree: true, attestReplay: `${rebased}..${authorized}` })).rejects.toThrow("does not match");
+ expect(nodeCheckpoint(ctx)).toEqual(before);
+ const queued = await resumeNode("20", "acme/widgets#1", operator, { whenFree: true, attestReplay: `${before.sha}..${authorized}` });
+ expect(queued).toMatchObject({ queued: true });
+ if (scenario !== "authorized") {
+  await expect(reconcileNodeProgress(ctx, remote)).rejects.toThrow(scenario === "moved head" ? /additional commit/ : /diverges/);
+  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(before.sha);
+  return;
  }
- const remote = await git(cwd, ["rev-parse", "HEAD"]);
- if (mode !== "remote" && mode !== "extra checked-out commit") await git(cwd, ["reset", "--hard", before.sha]);
- if (mode === "dirty") writeFileSync(join(cwd, "untracked"), "local work");
- if (extra || mode === "dirty" || mode === "changed patch") {
-  const headBefore = await git(cwd, ["rev-parse", "HEAD"]);
-  await expect(reconcileNodeProgress(ctx, remote)).rejects.toThrow(extra ? "additional commit(s)" : /diverges|uncommitted/);
-  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(headBefore);
-  expect(nodeCheckpoint(ctx)).toEqual(before);
- } else {
-  await reconcileNodeProgress(ctx, remote);
-  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(remote);
-  expect(nodeCheckpoint(ctx)).toMatchObject({ sha: remote, preservedSha: remote, phase: "implement", evidence: [] });
- }
+ await reconcileNodeProgress(ctx, authorized);
+ expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(authorized);
+ expect(nodeCheckpoint(ctx)).toMatchObject({ sha: authorized, preservedSha: authorized, phase: "implement", evidence: [] });
+ expect(nodeCheckpoint(ctx)?.attestedReplayHead).toBeUndefined();
+}, 60_000);
+
+test("an immediate operator resume carries the attestation to the reserved generation", async () => {
+ const { r, ctx, before, cwd } = await rebasedFixture();
+ const head = await appendCommit(cwd, "extra");
+ process.env.RANGER_WRITE_TEST = "ghp_write";
+ const started = await resumeNode("20", "acme/widgets#1", {
+  ...r.ctx, configPath: join(r.dir, "ranger.yaml"), spawnRunNode: async () => process.pid,
+ }, { attestReplay: `${before.sha}..${head}` });
+ expect(started).toMatchObject({ kind: "started" });
+ const worker = context(r);
+ expect(worker.generation).toBeGreaterThan(ctx.generation);
+ await reconcileNodeProgress(worker, head);
+ expect(nodeCheckpoint(worker)).toMatchObject({ sha: head, evidence: [] });
 }, 60_000);

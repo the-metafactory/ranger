@@ -496,7 +496,7 @@ async function runResumeNode(
  nodeId: string,
  repo: string | undefined,
  configPath: string,
- options: { force?: boolean; resetRecovery?: boolean; whenFree?: boolean; cancel?: boolean },
+ options: { force?: boolean; resetRecovery?: boolean; whenFree?: boolean; cancel?: boolean; attestReplay?: string },
 ): Promise<string> {
  const { config, journal } = loadCtx(configPath);
  try {
@@ -1263,8 +1263,9 @@ program
  .option("--when-free", "queue a resume FIFO when its implement lane is held")
  .option("--cancel", "remove a queued resume")
  .option("-c, --config <path>", "path to ranger.yaml (fallback: $RANGER_CONFIG, then ~/.config/ranger/ranger.yaml)")
-  .option("--reset-recovery", "reset the persisted retry budget after operator intervention")
- .action(async (id: string, options: { map?: string; config: string | undefined; force?: boolean; resetRecovery?: boolean; whenFree?: boolean; cancel?: boolean }) => {
+ .option("--attest-replay <checkpoint..head>", "authorize additional commits on this exact preserved checkpoint replay after inspecting the full head")
+ .option("--reset-recovery", "reset the persisted retry budget after operator intervention")
+ .action(async (id: string, options: { map?: string; config: string | undefined; force?: boolean; resetRecovery?: boolean; whenFree?: boolean; cancel?: boolean; attestReplay?: string }) => {
   try {
    const configPath = resolveConfigPath(options.config, process.env, process.cwd());
    process.stdout.write((await runResumeNode(id, options.map, configPath, options)) + "\n");
