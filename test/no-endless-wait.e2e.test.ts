@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { stringify } from "yaml";
 import { Journal } from "../src/journal.ts";
 import { recordThrottle } from "../src/budget.ts";
-import { recordRecovery, nodeRecoveryScope } from "../src/recovery.ts";
+import { rig, restoreEnv } from "./implement-rig.ts";
+import { runNode } from "../src/worker.ts";
+import { sweepMap } from "../src/sweep.ts";
+import { activeRecovery, recordRecovery, nodeRecoveryScope } from "../src/recovery.ts";
 import { releaseWatchKey } from "../src/release.ts";
 import { fakeDiscord, fixturesBin, GIT_ENV, runCli } from "./support.ts";
 
@@ -191,3 +194,40 @@ describe("a node stuck on a failure that never clears goes quiet within a bounde
   after.close();
  }, 120_000);
 });
+
+test.each(["released", "held"])("probe lock contention defers verification until the lock is %s", async state => {
+ const r = await rig({ probe: 'echo "NOT RUN: the probe lock is held by pid 123 (sweep); waited 3601s" >&2; exit 75' });
+ const scope = nodeRecoveryScope(REPO, "20");
+ let now = new Date();
+ r.ctx.now = () => now;
+ try {
+  const outcome = await runNode("20", r.ctx);
+  expect(outcome.detail).toContain("infrastructure recovery");
+  expect(outcome.detail).toContain("probe lock is held");
+  expect(r.journal.listNodeEvents(REPO, "20").some(event => event.detail?.includes("retrying the full suite"))).toBe(false);
+  expect((r.github.comments.get(1) ?? []).some(c => c.body.includes("ranger:probes"))).toBe(false);
+  if (state === "released") r.ctx.map.commands.probe = "fake-probe ok {node}";
+  let starts = 0;
+  for (let tick = 0; tick < TICKS; tick++) {
+   now = new Date(now.getTime() + 3_600_000);
+   let reserved: number | undefined;
+   await sweepMap({ config: r.ctx.config, journal: r.journal, map: r.ctx.map, token: "fixture", botIdentity: "ivy-bot",
+    phase: "recovery", now: () => now, respawn: async (_id, _repo, _root, generation) => {
+     reserved = generation;
+     return process.pid;
+    } });
+   if (reserved !== undefined) {
+    starts++;
+    await runNode("20", { ...r.ctx, generation: reserved });
+   }
+  }
+  expect(starts).toBe(state === "released" ? 1 : 2);
+  expect(activeRecovery(r.journal, scope)?.status).toBe(state === "released" ? "complete" : "exhausted");
+  expect(r.journal.getWorker("20", REPO)?.status).toBe(state === "released" ? "awaiting-merge" : "parked");
+  expect(r.journal.deadmanCount()).toBe(0);
+ } finally {
+  r.journal.close();
+  rmSync(r.dir, { recursive: true, force: true });
+  restoreEnv();
+ }
+}, 60_000);

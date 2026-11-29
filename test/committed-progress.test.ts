@@ -532,3 +532,37 @@ test("a preservation no-op with no own commits cannot confirm a missing remote b
  expect(nodeCheckpoint(ctx)).toBeNull();
  expect(await r.github.sha(ctx.branch)).toBe("");
 });
+
+test.each(["checkpoint", "remote", "changed patch", "dirty"] as const)("external rebase reconciliation with worktree at %s", async mode => {
+ const r = await fixture();
+ await runNode("20", r.ctx);
+ const ctx = context(r);
+ const before = nodeCheckpoint(ctx)!;
+ const cwd = ctx.worktree;
+ await git(cwd, ["checkout", "-b", "advanced-base", "origin/main"]);
+ writeFileSync(join(cwd, "base.txt"), "advanced base");
+ await git(cwd, ["add", "."]);
+ await git(cwd, ["commit", "-m", "advance base"]);
+ await git(cwd, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+ await git(cwd, ["checkout", ctx.branch]);
+ await git(cwd, ["rebase", "advanced-base"]);
+ if (mode === "changed patch") {
+  writeFileSync(join(cwd, "src/feature.ts"), "different patch");
+  await git(cwd, ["commit", "-am", "different patch", "--amend"]);
+ }
+ writeFileSync(join(cwd, "later.txt"), "additional work");
+ await git(cwd, ["add", "."]);
+ await git(cwd, ["commit", "-m", "later progress"]);
+ const remote = await git(cwd, ["rev-parse", "HEAD"]);
+ if (mode !== "remote") await git(cwd, ["reset", "--hard", before.sha]);
+ if (mode === "dirty") writeFileSync(join(cwd, "untracked"), "local work");
+ if (mode === "dirty" || mode === "changed patch") {
+  await expect(reconcileNodeProgress(ctx, remote)).rejects.toThrow();
+  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(before.sha);
+  expect(nodeCheckpoint(ctx)).toEqual(before);
+ } else {
+  await reconcileNodeProgress(ctx, remote);
+  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(remote);
+  expect(nodeCheckpoint(ctx)).toMatchObject({ sha: remote, preservedSha: remote, phase: "implement", evidence: [] });
+ }
+}, 60_000);
