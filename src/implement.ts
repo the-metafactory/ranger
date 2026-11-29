@@ -3230,6 +3230,11 @@ async function runShell(
  if (result.code !== 0) failedOperations.set(ctx, processOutcome(result, "repository-command"));
  else failedOperations.delete(ctx);
  logRun(ctx, `${opts.label} (${command})`, result, exitText(result, opts.timeoutMs));
+ if (opts.priority === "probe" && result.code === 75) {
+  const lock = /^NOT RUN: the probe lock is held by [^\r\n]+/m.exec(`${result.stderr}\n${result.stdout}`);
+  if (lock !== null) throw new OperationFailure({ kind: "infrastructure", operation: "probe-lock", evidence: lock[0],
+   action: "retry verification when the probe lock becomes available" });
+ }
  return result;
 }
 
