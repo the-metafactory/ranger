@@ -95,23 +95,24 @@ export async function progressRemote(ctx: ProgressContext): Promise<string | nul
  return result.stdout.trim();
 }
 
+async function linearSeries(cwd: string, base: string, head: string) {
+ const result = await safeGit(["log", "--reverse", "--topo-order", "--format=%H %P %T", `${base}..${head}`], { cwd });
+ if (result.code !== 0) throw new ProgressConflict(`cannot inspect checkpoint history at ${head}: ${result.stderr.trim()}`);
+ const commits: { sha: string; parent: string; tree: string }[] = [];
+ for (const line of result.stdout.trim().split("\n")) {
+  const fields = /^([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9a-f]{40})$/.exec(line);
+  if (fields === null || (commits.length > 0 && commits.at(-1)?.sha !== fields[2])) return [];
+  commits.push({ sha: fields[1], parent: fields[2], tree: fields[3] });
+ }
+ return commits;
+}
+
 async function containsCheckpointReplay(ctx: ProgressContext, saved: string, remote: string): Promise<boolean> {
  const cwd = ctx.worktree;
  const base = await safeGit(["rev-parse", "--verify", `origin/${ctx.map.base}^{commit}`], { cwd });
  if (base.code !== 0) throw new ProgressConflict(`cannot resolve checkpoint base: ${base.stderr.trim()}`);
- const series = async (head: string) => {
-  const result = await safeGit(["log", "--reverse", "--topo-order", "--format=%H %P %T", `${base.stdout.trim()}..${head}`], { cwd });
-  if (result.code !== 0) throw new ProgressConflict(`cannot inspect checkpoint history at ${head}: ${result.stderr.trim()}`);
-  const commits: { sha: string; parent: string; tree: string }[] = [];
-  for (const line of result.stdout.trim().split("\n")) {
-   const fields = /^([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9a-f]{40})$/.exec(line);
-   if (fields === null || (commits.length > 0 && commits.at(-1)?.sha !== fields[2])) return [];
-   commits.push({ sha: fields[1], parent: fields[2], tree: fields[3] });
-  }
-  return commits;
- };
- const original = await series(saved);
- const rewritten = await series(remote);
+ const original = await linearSeries(cwd, base.stdout.trim(), saved);
+ const rewritten = await linearSeries(cwd, base.stdout.trim(), remote);
  if (original.length === 0 || rewritten.length < original.length ||
   !(await isAncestor(cwd, original[0].parent, rewritten[0].parent))) return false;
  for (const [i, commit] of original.entries()) {
@@ -119,6 +120,27 @@ async function containsCheckpointReplay(ctx: ProgressContext, saved: string, rem
   const replay = await safeGit(["merge-tree", "--write-tree", `--merge-base=${commit.parent}`, next.parent, commit.sha], { cwd });
   if (replay.code !== 0 || replay.stdout.trim() !== next.tree) return false;
  }
+ if (rewritten.length > original.length) {
+  const firstExtra = rewritten[original.length].sha;
+  throw new ProgressConflict(`origin/${ctx.branch} contains the verified replay plus ${rewritten.length - original.length} additional commit(s) starting at ${firstExtra}; reconcile the additional work before resuming`);
+ }
+ return true;
+}
+
+async function adoptExternalReplay(ctx: ProgressContext, saved: string, here: string, remote: string): Promise<boolean> {
+ if (here !== saved && here !== remote) return false;
+ if (saved === remote || recordedProgressRebase(ctx, saved, remote) || !(await hasCommit(ctx.worktree, saved))) return false;
+ if (await isAncestor(ctx.worktree, saved, remote) || await isAncestor(ctx.worktree, remote, saved)) return false;
+ if (!(await containsCheckpointReplay(ctx, saved, remote))) return false;
+ if ((await dirtyFiles(ctx.worktree)).length > 0) throw new ProgressConflict("worktree has uncommitted changes; reconcile before adopting the rebased checkpoint");
+ ctx.journal.assertGeneration(ctx.node.ref.id, ctx.map.repo, ctx.generation, "adopt verified checkpoint replay");
+ if (await headSha(ctx.worktree) !== here) throw new ProgressConflict("worktree moved while verifying the checkpoint replay");
+ if (here !== remote) {
+  const moved = await safeGit(["reset", "--keep", remote], { cwd: ctx.worktree });
+  if (moved.code !== 0) throw new ProgressConflict(`cannot adopt verified checkpoint replay: ${moved.stderr.trim()}`);
+ }
+ await saveCheckpoint(ctx, { sha: remote, preservedSha: remote, durabilityError: null }, { from: saved, to: remote });
+ ctx.journal.recordEvent("worktree-prepared", { ...identity(ctx), detail: `verified checkpoint ${saved} replayed on origin/${ctx.branch} at ${remote}; verification gates reset` });
  return true;
 }
 
@@ -128,21 +150,7 @@ export async function reconcileNodeProgress(ctx: ProgressContext, remote: string
  let here = await headSha(ctx.worktree);
  const saved = previous?.sha;
  if (previous !== null && remote !== null && previous.preservedSha === previous.sha &&
-  (here === previous.sha || here === remote) && remote !== previous.sha && !recordedProgressRebase(ctx, previous.sha, remote) &&
-  await hasCommit(ctx.worktree, previous.sha) &&
-  !(await isAncestor(ctx.worktree, previous.sha, remote)) && !(await isAncestor(ctx.worktree, remote, previous.sha)) &&
-  await containsCheckpointReplay(ctx, previous.sha, remote)) {
-  if ((await dirtyFiles(ctx.worktree)).length > 0) throw new ProgressConflict("worktree has uncommitted changes; reconcile before adopting the rebased checkpoint");
-  ctx.journal.assertGeneration(ctx.node.ref.id, ctx.map.repo, ctx.generation, "adopt verified checkpoint replay");
-  if (await headSha(ctx.worktree) !== here) throw new ProgressConflict("worktree moved while verifying the checkpoint replay");
-  if (here !== remote) {
-   const moved = await safeGit(["reset", "--keep", remote], { cwd: ctx.worktree });
-   if (moved.code !== 0) throw new ProgressConflict(`cannot adopt verified checkpoint replay: ${moved.stderr.trim()}`);
-  }
-  await saveCheckpoint(ctx, { sha: remote, preservedSha: remote, durabilityError: null }, { from: previous.sha, to: remote });
-  ctx.journal.recordEvent("worktree-prepared", { ...identity(ctx), detail: `verified checkpoint ${previous.sha} replayed on origin/${ctx.branch} at ${remote}; verification gates reset` });
-  return;
- }
+  await adoptExternalReplay(ctx, previous.sha, here, remote)) return;
  if (saved !== undefined && saved !== here) {
   if (!(await hasCommit(ctx.worktree, saved))) throw new ProgressConflict(`saved checkpoint ${saved} is unavailable; recover ${previous?.worktree} before resuming ${ctx.worktree}`);
   if (await isAncestor(ctx.worktree, here, saved)) {

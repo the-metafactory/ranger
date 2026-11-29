@@ -533,7 +533,7 @@ test("a preservation no-op with no own commits cannot confirm a missing remote b
  expect(await r.github.sha(ctx.branch)).toBe("");
 });
 
-test.each(["checkpoint", "remote", "changed patch", "dirty"] as const)("external rebase reconciliation with worktree at %s", async mode => {
+test.each(["checkpoint", "remote", "changed patch", "dirty", "extra remote commit", "extra checked-out commit"] as const)("external rebase reconciliation with worktree at %s", async mode => {
  const r = await fixture();
  await runNode("20", r.ctx);
  const ctx = context(r);
@@ -550,15 +550,19 @@ test.each(["checkpoint", "remote", "changed patch", "dirty"] as const)("external
   writeFileSync(join(cwd, "src/feature.ts"), "different patch");
   await git(cwd, ["commit", "-am", "different patch", "--amend"]);
  }
- writeFileSync(join(cwd, "later.txt"), "additional work");
- await git(cwd, ["add", "."]);
- await git(cwd, ["commit", "-m", "later progress"]);
+ const extra = mode === "extra remote commit" || mode === "extra checked-out commit";
+ if (extra) {
+  writeFileSync(join(cwd, "later.txt"), "additional work");
+  await git(cwd, ["add", "."]);
+  await git(cwd, ["commit", "-m", "later progress"]);
+ }
  const remote = await git(cwd, ["rev-parse", "HEAD"]);
- if (mode !== "remote") await git(cwd, ["reset", "--hard", before.sha]);
+ if (mode !== "remote" && mode !== "extra checked-out commit") await git(cwd, ["reset", "--hard", before.sha]);
  if (mode === "dirty") writeFileSync(join(cwd, "untracked"), "local work");
- if (mode === "dirty" || mode === "changed patch") {
-  await expect(reconcileNodeProgress(ctx, remote)).rejects.toThrow();
-  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(before.sha);
+ if (extra || mode === "dirty" || mode === "changed patch") {
+  const headBefore = await git(cwd, ["rev-parse", "HEAD"]);
+  await expect(reconcileNodeProgress(ctx, remote)).rejects.toThrow(extra ? "additional commit(s)" : /diverges|uncommitted/);
+  expect(await git(cwd, ["rev-parse", "HEAD"])).toBe(headBefore);
   expect(nodeCheckpoint(ctx)).toEqual(before);
  } else {
   await reconcileNodeProgress(ctx, remote);
