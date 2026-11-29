@@ -7,10 +7,12 @@ import { Journal } from "../src/journal.ts";
 import { recordThrottle } from "../src/budget.ts";
 import { rig, restoreEnv } from "./implement-rig.ts";
 import { runNode } from "../src/worker.ts";
+import { runMergeDesk } from "../src/merge-desk.ts";
+import { processResumeQueue } from "../src/resume.ts";
 import { sweepMap } from "../src/sweep.ts";
 import { activeRecovery, recordRecovery, nodeRecoveryScope } from "../src/recovery.ts";
 import { releaseWatchKey } from "../src/release.ts";
-import { fakeDiscord, fixturesBin, GIT_ENV, runCli } from "./support.ts";
+import { fakeDiscord, fixturesBin, GIT_ENV, gitIn, runCli } from "./support.ts";
 
 const REPO = "acme/widgets";
 const TICKS = 12;
@@ -225,6 +227,52 @@ test.each(["released", "held"])("probe lock contention defers verification until
   expect(activeRecovery(r.journal, scope)?.status).toBe(state === "released" ? "complete" : "exhausted");
   expect(r.journal.getWorker("20", REPO)?.status).toBe(state === "released" ? "awaiting-merge" : "parked");
   expect(r.journal.deadmanCount()).toBe(0);
+ } finally {
+  r.journal.close();
+  rmSync(r.dir, { recursive: true, force: true });
+  restoreEnv();
+ }
+}, 60_000);
+
+test("a mixed-actor push to a gate-parked PR produces one decision across repeated desk passes", async () => {
+ const r = await rig({ test: "false" });
+ try {
+  await runNode("20", r.ctx);
+  const worktree = r.journal.getWorker("20", REPO)!.worktree!;
+  const git = gitIn(worktree);
+  const branch = await git(["branch", "--show-current"]);
+  const saved = await git(["rev-parse", "HEAD"]);
+  writeFileSync(join(worktree, "extra.txt"), "new work");
+  await git(["add", "extra.txt"]);
+  await git(["commit", "-m", "additional work"]);
+  await git(["push", "origin", branch]);
+  const head = await git(["rev-parse", "HEAD"]);
+  await git(["reset", "--hard", saved]);
+  const pr = await r.github.createDraftPr(REPO, { head: branch, base: "main", title: "fixture", body: "" });
+  r.journal.updateWorker("20", REPO, { status: "parked", phase: "review", prNumber: pr.iid,
+   outcome: `browser probes failed twice at ${saved.slice(0, 8)} on PR #1 (exit 1)` });
+  r.ctx.config.principal.login = "alice";
+  process.env.RANGER_WRITE_TEST = "ghp_write";
+  let reads = 0;
+  const forge = Object.assign(r.github, { operatorPushRefusal: async () => { reads++; return "push attributed to Bob"; } });
+  let starts = 0;
+  for (let tick = 0; tick < TICKS; tick++) {
+   const desk = await runMergeDesk({ ...r.ctx, github: forge, spawn: async () => process.pid });
+   expect(desk.errors).toEqual([]);
+   let generation: number | undefined;
+   await processResumeQueue({ ...r.ctx, github: forge, configPath: join(r.dir, "ranger.yaml"),
+    spawnRunNode: async args => { generation = args.generation; return process.pid; } },
+    [{ map: r.ctx.map, token: "ghp_write", botIdentity: r.ctx.botIdentity, errors: [] }], new Set(), () => {});
+   if (generation !== undefined) {
+    starts++;
+    const result = await runNode("20", { ...r.ctx, generation, github: forge });
+    expect(result.detail).toContain("Bob");
+   }
+  }
+  expect(reads).toBe(1);
+  expect(starts).toBe(1);
+  expect(await git(["rev-parse", "HEAD"])).toBe(saved);
+  expect(await r.github.sha(branch)).toBe(head);
  } finally {
   r.journal.close();
   rmSync(r.dir, { recursive: true, force: true });
