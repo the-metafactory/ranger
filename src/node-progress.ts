@@ -128,7 +128,8 @@ export async function reconcileNodeProgress(ctx: ProgressContext, remote: string
  let here = await headSha(ctx.worktree);
  const saved = previous?.sha;
  if (previous !== null && remote !== null && previous.preservedSha === previous.sha &&
-  (here === previous.sha || here === remote) && remote !== previous.sha && await hasCommit(ctx.worktree, previous.sha) &&
+  (here === previous.sha || here === remote) && remote !== previous.sha && !recordedProgressRebase(ctx, previous.sha, remote) &&
+  await hasCommit(ctx.worktree, previous.sha) &&
   !(await isAncestor(ctx.worktree, previous.sha, remote)) && !(await isAncestor(ctx.worktree, remote, previous.sha)) &&
   await containsCheckpointReplay(ctx, previous.sha, remote)) {
   if ((await dirtyFiles(ctx.worktree)).length > 0) throw new ProgressConflict("worktree has uncommitted changes; reconcile before adopting the rebased checkpoint");

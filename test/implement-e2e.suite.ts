@@ -811,7 +811,7 @@ describe("implement lane (node #23)", () => {
   return { r, worktree, head, from, local, to: rebase.headSha };
  };
 
- test.each(["clean", "dirty", "foreign"])("own rebase without local commits (node #440): %s", async scenario => {
+ test.each(["clean", "dirty", "foreign"])("rebased PR without local commits (node #440): %s", async scenario => {
   const { r, worktree, head, from, to } = await rebasedWithLocalWork(false, false);
   expect((await git(["merge-base", "--is-ancestor", from, to], r.origin)).code).toBe(1);
   if (scenario !== "foreign") r.journal.recordRebase({ repo: "acme/widgets", nodeId: "20", from, to, requested: true, note: "confirmed rebase" });
@@ -820,15 +820,15 @@ describe("implement lane (node #23)", () => {
   const outcome = await runNode("20", r.ctx);
   expect(await r.github.sha(BRANCH)).toBe(to);
   expect(sessions).toHaveLength(0);
-  if (scenario === "clean") {
+  if (scenario !== "dirty") {
    expect(outcome.status).toBe("awaiting-merge");
    expect(await head()).toBe(to);
    expect((await git(["merge-base", "--is-ancestor", from, await head()], worktree)).code).toBe(1);
-   expect(r.journal.listNodeEvents("acme/widgets", "20").some(e => e.kind === "worktree-prepared" && e.detail?.includes("recorded rebase"))).toBe(true);
+   expect(r.journal.listNodeEvents("acme/widgets", "20").some(e => e.kind === "worktree-prepared" && e.detail?.includes(scenario === "foreign" ? "verified checkpoint" : "recorded rebase"))).toBe(true);
   } else {
    expect(outcome.status).toBe("parked");
    expect(await head()).toBe(from);
-   expect(outcome.detail).toContain(scenario === "dirty" ? "scratch.txt" : "someone pushed");
+   expect(outcome.detail).toContain("scratch.txt");
   }
  }, 60_000);
 
