@@ -87,6 +87,16 @@ describe("worker image", () => {
   expect(flags).toContain(`--user=${WORKER_USER.uid}:${WORKER_USER.gid}`);
  });
 
+ test("the build stage rejects mutable package specs before bun add", () => {
+  const check = /grep -Eq '([^']+)'/.exec(definition);
+  expect(check).not.toBeNull();
+  const re = new RegExp(check![1].replace(/\[0-9\]/g, "\\d"));
+  expect(definition.indexOf("grep -Eq")).toBeLessThan(definition.indexOf("bun add --global"));
+  expect(re.test("@openai/codex@0.1.2")).toBe(true);
+  expect(re.test("@openai/codex@latest")).toBe(false);
+  expect(re.test("@openai/codex@^0.1.2")).toBe(false);
+ });
+
  test("the definition ends as the non-root user and pins its inputs", () => {
   expect(definition).toContain(`USER ${WORKER_USER.uid}:${WORKER_USER.gid}`);
   expect(definition.trimEnd().split("\n").filter(l => l.startsWith("USER")).at(-1)).toBe(`USER ${WORKER_USER.uid}:${WORKER_USER.gid}`);
