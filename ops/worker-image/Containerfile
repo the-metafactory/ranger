@@ -1,0 +1,27 @@
+ARG BASE_IMAGE
+ARG BUN_VERSION=1.3.14
+ARG PI_PACKAGE
+ARG CODEX_PACKAGE
+
+FROM ${BASE_IMAGE} AS build
+ARG BUN_VERSION
+ARG PI_PACKAGE
+ARG CODEX_PACKAGE
+RUN test "$(bun --version)" = "${BUN_VERSION}"
+RUN apt-get update && apt-get install --no-install-recommends -y git ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/ranger-dependencies
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --ignore-scripts --backend=copyfile
+RUN bun add --global --ignore-scripts "${PI_PACKAGE}" "${CODEX_PACKAGE}"
+
+FROM ${BASE_IMAGE}
+RUN apt-get update && apt-get install --no-install-recommends -y git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/ranger-dependencies /opt/ranger-dependencies
+COPY --from=build /root/.bun/install/global /opt/ranger-worker-tools
+RUN ln -s /opt/ranger-worker-tools/node_modules/.bin/pi /usr/local/bin/pi \
+ && ln -s /opt/ranger-worker-tools/node_modules/.bin/codex /usr/local/bin/codex \
+ && chmod -R a-w /opt/ranger-dependencies /opt/ranger-worker-tools
+RUN groupadd --gid 10001 worker && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin worker
+USER 10001:10001
+WORKDIR /tmp
+ENTRYPOINT []
