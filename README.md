@@ -97,7 +97,7 @@ A worker whose node needs a change that is merged on another repo's main but in 
 | `merge-desk` | Runs one map's merge desk now. |
 | `approve-node <id>` | Approves an `approve` node at the version its approval card shows. |
 | `build-now <id>` | Claims one walkable node and starts its worker now. |
-| `resume-node <id>` | Puts a parked or failed node back in motion. `--when-free` queues it for a free lane. |
+| `resume-node <id>` | Puts a parked or failed node back in motion. `--when-free` queues it for a free lane. After inspecting additional commits on a rebased branch, pass `--attest-replay <full-checkpoint-sha>..<full-head-sha>` to authorize that pair. Ranger still verifies every replayed patch and reruns the gates. |
 | `stop-node <id> --map <repo#root> --generation <n>` | Stops one exact active worker generation and prints one JSON result (`state`: `stopped`, `already-stopped`, `stopping`, `unknown`, `superseded`, `not-active` or `refused`). The row becomes `stop-requested`, so ticks, sweep and queued resumes leave it alone until `resume-node`. Exit 0 only for `stopped` and `already-stopped`. |
 | `resume-run` | Clears the dead-man pause. |
 | `drain` | Stops new claims on the visual lane or on one headless map. `--off` lifts it. |

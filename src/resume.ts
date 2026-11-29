@@ -1,3 +1,4 @@
+import { attestCheckpointReplay } from "./node-progress.ts";
 import { hasMergeConflict } from "./forge.ts";
 import { conflictResume } from "./resume-priority.ts";
 import { quietHostGate, queuedResumeStale, queueSpawnGate, whenFreeQueues, queueEntryGate, queueHoldReason } from "./resume-gates.ts";
@@ -14,7 +15,7 @@ import { withClaimLock } from "./claim-lock.ts";
 import { laneCredentialRefusal } from "./forge-lanes.ts";
 import { changeRequestNoun } from "./forge-text.ts";
 import { assertWriteIdentity, WriteGateError } from "./identity.ts";
-import type { Journal, ResumeQueueRow, WorkerStatus } from "./journal.ts";
+import type { Journal, ResumeQueueRow, WorkerRow, WorkerStatus } from "./journal.ts";
 import { implementLane, startsImplementSession, type ImplementLane } from "./lanes.ts";
 import { graphNode, GRAPH_CALL_TIMEOUT_MS } from "./graph.ts";
 import type { ForgePort } from "./forge.ts";
@@ -67,16 +68,32 @@ export type ResumeOutcome = ResumeResult & (
  | { kind: "dropped"; dropped: true; reason: string }
 );
 
+export interface ResumeNodeOptions {
+ force?: boolean;
+ whenFree?: boolean;
+ cancel?: boolean;
+ resetRecovery?: boolean;
+ attestReplay?: string;
+}
+
+function recordOperatorResume(journal: Journal, row: WorkerRow, options: Pick<ResumeNodeOptions, "attestReplay" | "resetRecovery">): void {
+ if (options.attestReplay === undefined && !options.resetRecovery) return;
+ const owner = { repo: row.repo, nodeId: row.nodeId, generation: row.generation };
+ journal.recoveryTransaction(owner, () => {
+  if (options.attestReplay !== undefined) attestCheckpointReplay(journal, row, options.attestReplay);
+  if (options.resetRecovery) resetRecovery(journal, nodeRecoveryScope(row.repo, row.nodeId), { owner });
+ });
+}
+
 /** Caller holds the claim lock. CLI and queued resumes use this same startup path. */
 export async function startResumeNode(
  nodeId: string, map: RangerMapConfig, ctx: ResumeContext, owned: OwnedCheck,
- options: { force?: boolean; queued?: ResumeQueueRow; resetRecovery?: boolean } = {},
+ options: Omit<ResumeNodeOptions, "whenFree" | "cancel"> & { queued?: ResumeQueueRow } = {},
 ): Promise<ResumeOutcome> {
  const { journal } = ctx;
  await identityGate(ctx.config, map);
- if (options.resetRecovery) resetRecovery(journal, nodeRecoveryScope(map.repo, nodeId));
  const held = recoveryHold(journal, nodeRecoveryScope(map.repo, nodeId), ctx.now?.() ?? new Date());
- if (held !== null) throw new Error(`${held}; use resume-node --reset-recovery after intervention`);
+ if (held !== null && !options.resetRecovery) throw new Error(`${held}; use resume-node --reset-recovery after intervention`);
  const row = journal.getWorker(nodeId, map.repo);
  if (row === null) throw missingRowError(nodeId, map.repo);
  journal.assertWorkerRoot(nodeId, map.repo, map.root);
@@ -114,6 +131,7 @@ export async function startResumeNode(
  }
  if (holder !== null && options.force !== true) throw new Error(laneHeldMessage(lane, holder, "resume", nodeId));
  owned();
+ recordOperatorResume(journal, row, options);
  const spawner = ctx.spawnRunNode ?? spawnRunNodeDetached;
  let spawnError: Error | undefined;
  const pid = await startOwnedWorker({ journal, row, now,
@@ -138,7 +156,8 @@ export async function startResumeNode(
 }
 
 export async function resumeNode(nodeId: string, selector: string | undefined, ctx: ResumeContext,
- options: { force?: boolean; whenFree?: boolean; cancel?: boolean; resetRecovery?: boolean } = {}) {
+ options: ResumeNodeOptions = {}) {
+ if (options.cancel && options.attestReplay !== undefined) throw new Error("--cancel cannot attest a replay");
  if ((options.cancel && (options.force || options.whenFree || options.resetRecovery)) || (options.force && options.whenFree)) {
   throw new Error("--cancel, --when-free and --force are mutually exclusive");
  }
@@ -167,11 +186,11 @@ export async function resumeNode(nodeId: string, selector: string | undefined, c
   })) {
    await identityGate(config, map);
    owned();
-   if (options.resetRecovery) resetRecovery(journal, nodeRecoveryScope(map.repo, nodeId), { owner: { nodeId, repo: map.repo, generation: row.generation } });
+   recordOperatorResume(journal, row, options);
    const entry = journal.enqueueResume({ nodeId, repo: map.repo, root: map.root, lane }, ctx.now?.() ?? new Date());
    return { nodeId, repo: map.repo, root: map.root, queued: true, lane: entry.lane, queuedAt: entry.queuedAt };
   }
-  return startResumeNode(nodeId, map, ctx, owned, { force: options.force, resetRecovery: options.resetRecovery });
+  return startResumeNode(nodeId, map, ctx, owned, { force: options.force, resetRecovery: options.resetRecovery, attestReplay: options.attestReplay });
  });
 }
 

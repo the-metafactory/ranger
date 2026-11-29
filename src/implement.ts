@@ -594,11 +594,10 @@ async function probeFinalHead(
   );
  }
  const command = probeCommandFor(map.commands.probe as string, nodeId);
- const timeoutMs = map.commands.probeTimeoutMin * 60_000;
  await prepareProbeAssets(worktree);
  await awaitQuietHost(ctx, "probe run 1");
  const logFailuresBefore = logFailureCount(ctx);
- let result = await runShell(command, worktree, ctx, { label: "probe run 1", timeoutMs, priority: "probe" });
+ let result = await runProbeCommand(command, worktree, ctx, "probe run 1");
  const runs = [result];
  let attempts = 1;
  let ranCommand = command;
@@ -626,7 +625,7 @@ async function probeFinalHead(
      : `only the ${unfinished.length} probe(s) it had not passed when it stopped`;
   journal.recordEvent("reviewed", { nodeId, repo, detail: `probe run 1 failed (exit ${result.code}) — retrying ${what}`.slice(0, 400) });
   await awaitQuietHost(ctx, "the probe retry");
-  result = await runShell(ranCommand, worktree, ctx, { label: "probe run 2 (the retry)", timeoutMs, priority: "probe" });
+  result = await runProbeCommand(ranCommand, worktree, ctx, "probe run 2 (the retry)");
   runs.push(result);
   attempts = 2;
  }
@@ -832,12 +831,21 @@ function cachedBaseChecks(journal: Journal, key: string): Set<string> | null {
  }
 }
 
+const PROBE_LOCK_HELD = /^NOT RUN: the probe lock is held by [^\r\n]+/m;
+
+async function runProbeCommand(command: string, cwd: string, ctx: ImplementContext, label: string): Promise<RunResult> {
+ const result = await runShell(command, cwd, ctx, { label, timeoutMs: ctx.map.commands.probeTimeoutMin * 60_000, priority: "probe" });
+ if (result.code === 75) {
+  const lock = PROBE_LOCK_HELD.exec(`${result.stderr}\n${result.stdout}`);
+  if (lock !== null) throw new OperationFailure({ kind: "infrastructure", operation: "probe-lock", evidence: lock[0],
+   action: "retry verification when the probe lock becomes available" });
+ }
+ return result;
+}
+
 function baseProbeRun(ctx: ImplementContext, dir: string, sha: string, probes: string[], label: string): Promise<RunResult> {
- return runShell(probeRetryCommandFor(ctx.map.commands.probeRetry!, ctx.node.ref.id, probes), dir, ctx, {
-  label: `merge base ${sha.slice(0, 8)}: ${label}`,
-  timeoutMs: ctx.map.commands.probeTimeoutMin * 60_000,
-  priority: "probe",
- });
+ return runProbeCommand(probeRetryCommandFor(ctx.map.commands.probeRetry!, ctx.node.ref.id, probes), dir, ctx,
+  `merge base ${sha.slice(0, 8)}: ${label}`);
 }
 
 async function confirmBaseRed(

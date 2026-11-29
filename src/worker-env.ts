@@ -52,7 +52,6 @@ export function workerEnv(
 ): NodeJS.ProcessEnv {
  const principal = principalLoginForRepo(config, repo);
  const hostEnv = workerHostEnv();
- delete hostEnv.GIT_CONFIG_PARAMETERS;
  return {
   ...hostEnv,
   SOMA_GRAPH_REPO: somaRepo(repo),
@@ -60,6 +59,7 @@ export function workerEnv(
   ...(principal === undefined ? {} : { PILOT_PRINCIPAL: principal }),
   [JOURNAL_PATH_ENV]: sessionJournal,
   GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_PARAMETERS: "'filter.lfs.process=git-lfs filter-process --skip' 'filter.lfs.required=true'",
   // The machine account authors the work (design §2), not whoever the host's
   // global git identity is.
   ...authorEnv(config, repo, commitAuthor),

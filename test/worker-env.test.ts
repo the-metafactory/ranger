@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCmd } from "../src/exec.ts";
+import { workerEnv } from "../src/worker-env.ts";
 import { runNode } from "../src/worker.ts";
 import { BOT, implementWorker, restoreEnv, rig } from "./implement-rig.ts";
 import { GIT_ENV } from "./support.ts";
@@ -151,3 +152,26 @@ test("a repo commit hook cache blocks tests and preserves only the committed sou
  expect(await r.github.sha("node/20-add-the-feature-module")).toBe(head);
  expect((await runCmd("git", ["ls-tree", "-r", "--name-only", head], { cwd: r.origin })).stdout).not.toContain("hook-build-cache");
 }, 60_000);
+
+test("worker git sees hydrated LFS content as clean and detects an actual edit", async () => {
+ const r = await rig({});
+ cleanup.push(r.dir);
+ const cwd = join(r.dir, "lfs");
+ mkdirSync(cwd);
+ const git = async (args: string[], env: NodeJS.ProcessEnv) => {
+  const result = await runCmd("git", args, { cwd, env });
+  expect(result.code, result.stderr).toBe(0);
+  return result.stdout.trim();
+ };
+ const env = { ...workerEnv(r.ctx.config, "acme/widgets", join(r.dir, "session.sqlite")), GIT_CONFIG_NOSYSTEM: "1" };
+ await git(["init"], env);
+ writeFileSync(join(cwd, ".gitattributes"), "*.bin filter=lfs -text\n");
+ writeFileSync(join(cwd, "asset.bin"), "asset bytes");
+ await git(["-c", "filter.lfs.process=git-lfs filter-process", "add", "."], env);
+ await git(["commit", "-m", "store pointer"], env);
+ expect(await git(["show", "HEAD:asset.bin"], env)).toContain("oid sha256:");
+ await git(["read-tree", "--reset", "HEAD"], env);
+ expect(await git(["status", "--porcelain"], env)).toBe("");
+ writeFileSync(join(cwd, "asset.bin"), "different bytes");
+ expect(await git(["status", "--porcelain"], env)).toBe("M asset.bin");
+});
