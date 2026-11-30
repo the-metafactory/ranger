@@ -167,13 +167,14 @@ describe("per-pass OpenRouter key", () => {
     clock += 200_000;
     expect(await op.sweep()).toEqual([]);
     clock += 4_000_000;
-    expect(await op.sweep()).toEqual(["pending"]);
+    expect(await op.sweep()).toEqual([]);
    }
    return fake(input, init);
   }) as typeof fetch;
   const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, late, () => clock);
   await expect(op.mint("pending", 1)).rejects.toBeInstanceOf(PassKeyRefused);
   expect(live.size).toBe(0);
+  expect(ledger.outstanding()).toEqual([]);
  });
 
  test("sweep does not retire a pending row whose key was recorded during the sweep", async () => {
@@ -182,9 +183,10 @@ describe("per-pass OpenRouter key", () => {
   const ledger = openKeyLedger(path);
   ledger.begin("p", "ranger-pass-p-x", clock);
   clock += 200_000;
+  let recorded = false;
   const racing = (async (input: string | URL | Request, init?: RequestInit) => {
    const response = await fake(input, init);
-   if (!init?.method || init.method === "GET") ledger.minted("p", "hashX");
+   if ((!init?.method || init.method === "GET") && !recorded) { recorded = true; ledger.minted("p", "hashX"); }
    return response;
   }) as typeof fetch;
   const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, racing, () => clock);
@@ -217,7 +219,8 @@ describe("per-pass OpenRouter key", () => {
   expect(await op.sweep()).toEqual([]);
   expect(ledger.outstanding()).toHaveLength(1);
   clock += 4_000_000;
-  expect(await op.sweep()).toEqual(["p"]);
+  expect(await op.sweep()).toEqual([]);
+  expect(ledger.outstanding()).toMatchObject([{ pass: "p", hash: null }]);
  });
 
  test("sweep does not revoke a listed key whose hash the mint recorded during the listing", async () => {

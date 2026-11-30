@@ -5,7 +5,6 @@ export const OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys";
 export const PASS_KEY_NAME_PREFIX = "ranger-pass-";
 const REQUEST_TIMEOUT_MS = 15_000;
 const PENDING_MINT_GRACE_MS = 120_000;
-const PENDING_MINT_RETAIN_MS = 3_600_000;
 const PASS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export class StaleKeyOperator extends Error {
@@ -146,6 +145,7 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
     ledger.minted(pass, minted.data.hash);
    } catch (error) {
     await remove(minted.data.hash);
+    ledger.retirePending(pass);
     throw error;
    }
    let released = false;
@@ -176,7 +176,7 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
      hashes = listing.get(row.name) ?? [];
      if (hashes.length === 0 && listedAt - row.created < PENDING_MINT_GRACE_MS) continue;
      if (!ledger.claimPending(row.pass)) continue;
-     if (hashes.length === 0 && listedAt - row.created < PENDING_MINT_RETAIN_MS) continue;
+     if (hashes.length === 0) continue;
     }
     for (const hash of hashes) {
      ledger.assertCurrent();
