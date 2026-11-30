@@ -1,0 +1,226 @@
+import { lstat, rm } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import { EgressAccountingSchema, type EgressAccounting } from "./contract.ts";
+
+export const EGRESS_AGENT_NAMES = ["pi", "codex"] as const;
+export type EgressAgent = (typeof EGRESS_AGENT_NAMES)[number];
+
+/** One upstream per substrate, and only that host's API path prefixes. */
+export const WORKER_EGRESS_UPSTREAMS = {
+ pi: { host: "openrouter.ai", origin: "https://openrouter.ai", pathPrefixes: ["/api/v1/"] },
+ codex: { host: "api.openai.com", origin: "https://api.openai.com", pathPrefixes: ["/v1/"] },
+} as const;
+
+export const EGRESS_CEILINGS = { requests: 2000, bytes: 268_435_456 } as const;
+
+export type EgressRefusalReason = "host" | "path" | "requests" | "bytes";
+export interface EgressRefusal { status: 403 | 413 | 429; reason: EgressRefusalReason }
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const PRINTABLE = /^[!-~]+$/;
+
+const SocketPathSchema = z.string().min(1).max(4096)
+ .refine((path) => isAbsolute(path) && !path.includes("\0") && !/[\n\r]/.test(path));
+
+function refusedDial(value: string): boolean {
+ try {
+  const url = new URL(value);
+  return !((url.protocol === "https:" || url.protocol === "http:") && url.pathname === "/" && url.search === "" && url.hash === ""
+   && url.username === "" && url.password === "");
+ } catch { return true; }
+}
+
+const OptionsSchema = z.object({
+ agent: z.enum(EGRESS_AGENT_NAMES),
+ socketPath: SocketPathSchema,
+ credential: z.string().min(1).max(4096).regex(PRINTABLE),
+ maxRequests: z.number().int().positive().safe().default(EGRESS_CEILINGS.requests),
+ maxBytes: z.number().int().positive().safe().default(EGRESS_CEILINGS.bytes),
+ dial: z.string().max(512).refine((value) => !refusedDial(value), { message: "Expected http://host[:port] or https://host[:port]" }).optional(),
+}).strict();
+export type WorkerEgressOptions = z.infer<typeof OptionsSchema>;
+
+export interface WorkerEgress {
+ socketPath: string;
+ accounting(): EgressAccounting;
+ close(): Promise<void>;
+}
+
+type DecodedPath = { readable: true; path: string } | { readable: false };
+
+function decodedPath(pathname: string): DecodedPath {
+ try {
+  return { readable: true, path: decodeURIComponent(pathname) };
+ } catch {
+  return { readable: false };
+ }
+}
+
+/** A path outside the upstream's API prefixes, or one that cannot be read as a
+ * single path, is refused instead of forwarded. */
+export function egressPathRefused(agent: EgressAgent, pathname: string): boolean {
+ const decoded = decodedPath(pathname);
+ if (!decoded.readable) return true;
+ if (decoded.path.includes("..") || decoded.path.includes("\\") || decoded.path.includes("\0")) return true;
+ return !WORKER_EGRESS_UPSTREAMS[agent].pathPrefixes.some((prefix) => decoded.path.startsWith(prefix));
+}
+
+/** The bridge talks to the proxy over loopback; every other authority names a
+ * host the pass may not reach. */
+export function egressHostRefused(agent: EgressAgent, hostname: string): boolean {
+ return !LOOPBACK_HOSTS.has(hostname) && hostname !== WORKER_EGRESS_UPSTREAMS[agent].host;
+}
+
+export function egressCeilingRefusal(input: {
+ requests: number; bytes: number; requestBytes: number; maxRequests: number; maxBytes: number;
+}): EgressRefusal | null {
+ if (input.requests >= input.maxRequests) return { status: 429, reason: "requests" };
+ if (input.bytes >= input.maxBytes || input.bytes + input.requestBytes > input.maxBytes) return { status: 413, reason: "bytes" };
+ return null;
+}
+
+const REFUSED_REQUEST_HEADERS = new Set([
+ "authorization", "x-api-key", "host", "connection", "keep-alive", "proxy-authorization", "proxy-connection",
+ "te", "trailer", "transfer-encoding", "upgrade", "content-length",
+]);
+const REFUSED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding"];
+
+function upstreamHeaders(request: Request, credential: string): Headers {
+ const headers = new Headers();
+ for (const [name, value] of request.headers) {
+  if (!REFUSED_REQUEST_HEADERS.has(name.toLowerCase())) headers.set(name, value);
+ }
+ headers.set("authorization", `Bearer ${credential}`);
+ return headers;
+}
+
+function clientHeaders(response: Response): Headers {
+ const headers = new Headers(response.headers);
+ for (const name of REFUSED_RESPONSE_HEADERS) headers.delete(name);
+ return headers;
+}
+
+function refusalResponse(refusal: EgressRefusal): Response {
+ return Response.json({ error: "ranger_egress_refused", reason: refusal.reason }, { status: refusal.status });
+}
+
+async function prepareSocket(socketPath: string): Promise<void> {
+ let existing;
+ try {
+  existing = await lstat(socketPath);
+ } catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  return;
+ }
+ if (!existing.isSocket()) throw Error("Egress socket path exists and is not a socket");
+ await rm(socketPath, { force: true });
+}
+
+function countedBody(response: Response, stats: { bytes: number }, maxBytes: number): ReadableStream<Uint8Array> | null {
+ if (response.body === null) return null;
+ const counter = new TransformStream<Uint8Array, Uint8Array>({
+  transform(chunk, controller) {
+   stats.bytes += chunk.byteLength;
+   if (stats.bytes > maxBytes) {
+    controller.error(new Error("Egress byte ceiling exceeded"));
+    return;
+   }
+   controller.enqueue(chunk);
+  },
+ });
+ return response.body.pipeThrough(counter);
+}
+
+/** The operator's proxy is the only holder of the model credential, so the
+ * container's base URL is a plain HTTP loopback bridge to this socket. */
+export async function startWorkerEgress(input: unknown): Promise<WorkerEgress> {
+ const options = OptionsSchema.parse(input);
+ const upstream = WORKER_EGRESS_UPSTREAMS[options.agent];
+ const dial = (options.dial ?? upstream.origin).replace(/\/$/, "");
+ const limits = { maxRequests: options.maxRequests, maxBytes: options.maxBytes };
+ const stats = { requests: 0, bytes: 0, refused: 0 };
+ await prepareSocket(options.socketPath);
+ const server = Bun.serve({
+  unix: options.socketPath,
+  maxRequestBodySize: options.maxBytes,
+  fetch: async (request) => {
+   const url = new URL(request.url);
+   if (egressHostRefused(options.agent, url.hostname)) {
+    stats.refused += 1;
+    return refusalResponse({ status: 403, reason: "host" });
+   }
+   if (egressPathRefused(options.agent, url.pathname)) {
+    stats.refused += 1;
+    return refusalResponse({ status: 403, reason: "path" });
+   }
+   const passable = request.method === "GET" || request.method === "HEAD";
+   const declared = Number(request.headers.get("content-length") ?? 0);
+   const refusal = egressCeilingRefusal({ ...stats, ...limits, requestBytes: Number.isSafeInteger(declared) ? declared : 0 });
+   if (refusal !== null) {
+    stats.refused += 1;
+    return refusalResponse(refusal);
+   }
+   const body = passable ? undefined : new Uint8Array(await request.arrayBuffer());
+   const carried = egressCeilingRefusal({ ...stats, ...limits, requestBytes: body?.byteLength ?? 0 });
+   if (carried !== null) {
+    stats.refused += 1;
+    return refusalResponse(carried);
+   }
+   stats.requests += 1;
+   stats.bytes += body?.byteLength ?? 0;
+   let response: Response;
+   try {
+    response = await fetch(`${dial}${url.pathname}${url.search}`, {
+     method: request.method,
+     headers: upstreamHeaders(request, options.credential),
+     body,
+     redirect: "manual",
+    });
+   } catch {
+    return Response.json({ error: "ranger_egress_upstream" }, { status: 502 });
+   }
+   return new Response(countedBody(response, stats, options.maxBytes), {
+    status: response.status,
+    headers: clientHeaders(response),
+   });
+  },
+ });
+ return {
+  socketPath: options.socketPath,
+  accounting: () => EgressAccountingSchema.parse({ upstreamHost: upstream.host, requests: stats.requests, bytes: stats.bytes, refused: stats.refused }),
+  close: async () => {
+   await server.stop(true);
+   await rm(options.socketPath, { force: true });
+  },
+ };
+}
+
+export const BRIDGE_READY_MARKER = "ranger_egress_bridge_ready";
+
+const BridgeOptionsSchema = z.object({ socketPath: SocketPathSchema, port: z.number().int().min(0).max(65535) }).strict();
+const DROPPED_BRIDGE_HEADERS = ["connection", "content-length", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
+
+/** The in-container half: a Bun program listening on loopback that forwards
+ * every request over the bind-mounted socket. It holds no credential. */
+export function bridgeProgram(input: unknown): string {
+ const options = BridgeOptionsSchema.parse(input);
+ return `const dropped = new Set(${JSON.stringify(DROPPED_BRIDGE_HEADERS)});
+const listener = Bun.serve({ hostname: "127.0.0.1", port: ${options.port}, idleTimeout: 0, fetch: async (request) => {
+ const headers = new Headers();
+ for (const [name, value] of request.headers) if (!dropped.has(name.toLowerCase())) headers.set(name, value);
+ const body = request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
+ const response = await fetch(request.url, { method: request.method, headers, body, redirect: "manual", unix: ${JSON.stringify(options.socketPath)} });
+ const outbound = new Headers(response.headers);
+ outbound.delete("content-encoding");
+ outbound.delete("content-length");
+ outbound.delete("transfer-encoding");
+ return new Response(response.body, { status: response.status, headers: outbound });
+}});
+console.log(${JSON.stringify(BRIDGE_READY_MARKER)} + " " + listener.port);
+`;
+}
+
+export function bridgeModelBaseUrl(port: number): string {
+ return `http://127.0.0.1:${z.number().int().min(1).max(65535).parse(port)}`;
+}
