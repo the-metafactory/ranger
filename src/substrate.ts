@@ -507,6 +507,10 @@ export function describeWorkerModel(model: WorkerModel): string {
  return model.reasoningEffort === undefined ? model.model : `${model.model}, ${model.reasoningEffort}`;
 }
 
+export function codexModelArgs(config: Pick<RangerConfig, "substrates">): string[] {
+ return ["--model", config.substrates.codex.model, "-c", `model_reasoning_effort="${config.substrates.codex.reasoningEffort}"`];
+}
+
 /**
  * The worker command + leading args for a substrate; the caller appends the
  * prompt as the final arg. Claude and Pi take sage's headless flags (sage
@@ -550,10 +554,7 @@ export function workerCommandFor(
     "-c",
     'approvals_reviewer="auto_review"',
     ...(opts.writableGitDir !== undefined ? ["--add-dir", opts.writableGitDir] : []),
-    "--model",
-    config.substrates.codex.model,
-    "-c",
-    `model_reasoning_effort="${config.substrates.codex.reasoningEffort}"`,
+    ...codexModelArgs(config),
    ];
   case "pi":
    return ["pi", "-p", "--provider", config.substrates.pi.provider, "--model", config.substrates.pi.model];
