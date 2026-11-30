@@ -12,7 +12,7 @@ The `ranger_bridge` custom provider uses the Responses API at `http://127.0.0.1:
 
 The host starts `startWorkerEgress` with `agent: "codex"`, its dedicated project API key as `credential`, and the project's `projectId`. Codex proxy options require a project ID. The proxy replaces Authorization and OpenAI-Project and removes client OpenAI-Organization headers. A worker cannot choose the billing project through those headers. The real project ID and credential stay in operator-local configuration.
 
-`prepareContainerCodexWorker` takes the same project ID, bridge port, Ranger config, and a host-owned `readBudget` callback. The callback returns a normalized `CodexProjectBudget` snapshot:
+`prepareContainerCodexWorker` takes the same project ID, bridge port, Ranger config, a required `maxAgeMs`, and a host-owned `readBudget` callback. The caller supplies the budget freshness limit in milliseconds independently of the local Codex quota policy. The callback returns a normalized `CodexProjectBudget` snapshot:
 
 | Field | Meaning |
 | --- | --- |
@@ -24,7 +24,7 @@ The host starts `startWorkerEgress` with `agent: "codex"`, its dedicated project
 
 The reader runs on the trusted host. It must observe current provider budget state; worker files, returned bundles and receipts are not budget authorities. This adapter does not invent a budget API endpoint or issue an admin credential. The container runner supplies the reader when integrating the backend.
 
-Admission returns `ready` with the command, environment and remaining budget only for a matching project with an enforced limit and a positive balance. The snapshot must be younger than `substrates.codexReadMaxAgeMin` and belong to the current period. Missing, malformed, failed, future-dated, stale, unenforced and exhausted readings return an explicit `ineligible` reason without a command. Admission does not reserve funds. OpenAI enforces the project limit during the pass; the proxy's request and byte ceilings remain per-pass bounds.
+Admission returns `ready` with the command, environment and remaining budget only for a matching project with an enforced limit and a positive balance. The snapshot must be younger than `maxAgeMs` and belong to the current period. Missing, malformed, failed, future-dated, stale, unenforced and exhausted readings return an explicit `ineligible` reason without a command. Admission does not reserve funds. OpenAI enforces the project limit during the pass; the proxy's request and byte ceilings remain per-pass bounds.
 
 Local Codex passes retain `readCodexQuota`, ChatGPT-plan windows and their existing selection policy. Container budget admission neither reads nor writes those quota readings.
 

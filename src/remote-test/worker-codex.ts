@@ -22,6 +22,15 @@ export type CodexContainerEligibility =
  | { kind: "eligible"; projectId: string; remainingUsd: number; resetsAt: number }
  | { kind: "ineligible"; reason: "unavailable" | "project" | "unenforced" | "stale" | "period" | "exhausted" };
 
+export type CodexEligible = Extract<CodexContainerEligibility, { kind: "eligible" }>;
+export type CodexIneligible = Extract<CodexContainerEligibility, { kind: "ineligible" }>;
+export type ContainerCodexPrepared = CodexIneligible | {
+ kind: "ready";
+ eligibility: CodexEligible;
+ command: string[];
+ env: Record<string, string>;
+};
+
 export function codexContainerEligibility(input: unknown, options: { projectId: string; now: number; maxAgeMs: number }): CodexContainerEligibility {
  const projectId = OpenAIProjectIdSchema.parse(options.projectId);
  const now = z.number().int().nonnegative().safe().parse(options.now);
@@ -61,13 +70,9 @@ export async function prepareContainerCodexWorker(options: {
  projectId: string;
  bridgePort: number;
  readBudget: () => Promise<unknown>;
+ maxAgeMs: number;
  now?: number;
-}): Promise<Exclude<CodexContainerEligibility, { kind: "eligible" }> | {
- kind: "ready";
- eligibility: Extract<CodexContainerEligibility, { kind: "eligible" }>;
- command: string[];
- env: Record<string, string>;
-}> {
+}): Promise<ContainerCodexPrepared> {
  let budget: unknown;
  try {
   budget = await options.readBudget();
@@ -77,7 +82,7 @@ export async function prepareContainerCodexWorker(options: {
  const eligibility = codexContainerEligibility(budget, {
   projectId: options.projectId,
   now: options.now ?? Date.now(),
-  maxAgeMs: options.config.substrates.codexReadMaxAgeMin * 60_000,
+  maxAgeMs: options.maxAgeMs,
  });
  if (eligibility.kind === "ineligible") return eligibility;
  return { kind: "ready", eligibility, command: containerCodexCommandFor(options.config, options.bridgePort), env: containerCodexEnv() };

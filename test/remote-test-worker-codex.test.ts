@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import {
  CODEX_BRIDGE_ENV_KEY, CODEX_BRIDGE_PLACEHOLDER, codexContainerEligibility, containerCodexCommandFor, containerCodexEnv, prepareContainerCodexWorker,
- type CodexContainerEligibility, type CodexProjectBudget,
+ type CodexIneligible, type CodexProjectBudget,
 } from "../src/remote-test/worker-codex.ts";
 
 const config = loadConfig(join(import.meta.dir, "..", "ranger.example.yaml")).config;
@@ -13,7 +13,7 @@ const budget = (): CodexProjectBudget => ({
  projectId, hardLimitEnforced: true, limitUsd: 20, spentUsd: 4, readAt: now,
  periodStart: Date.UTC(2026, 10, 1), resetsAt: Date.UTC(2026, 11, 1),
 });
-const options = { projectId, now, maxAgeMs: config.substrates.codexReadMaxAgeMin * 60_000 };
+const options = { projectId, now, maxAgeMs: 120_000 };
 
 describe("container Codex launch", () => {
  test("uses the HTTP bridge provider in the outer sandbox, with pinned model and effort", () => {
@@ -43,13 +43,23 @@ describe("container Codex launch", () => {
  });
 
  test("budget admission supplies a launch only with a fresh enforced matching project budget", async () => {
-  const prepared = await prepareContainerCodexWorker({ config, projectId, bridgePort: 43210, now, readBudget: async () => budget() });
+  const prepared = await prepareContainerCodexWorker({ config, ...options, bridgePort: 43210, readBudget: async () => budget() });
   expect(prepared).toEqual({
    kind: "ready", eligibility: { kind: "eligible", projectId, remainingUsd: 16, resetsAt: budget().resetsAt },
    command: containerCodexCommandFor(config, 43210), env: containerCodexEnv(),
   });
-  expect(await prepareContainerCodexWorker({ config, projectId, bridgePort: 43210, now, readBudget: () => Promise.reject(Error("budget service down")) })).toEqual({ kind: "ineligible", reason: "unavailable" });
-  expect(await prepareContainerCodexWorker({ config, projectId, bridgePort: 43210, now, readBudget: async () => ({ ...budget(), spentUsd: 20 }) })).toEqual({ kind: "ineligible", reason: "exhausted" });
+  expect(await prepareContainerCodexWorker({ config, ...options, bridgePort: 43210, readBudget: () => Promise.reject(Error("budget service down")) })).toEqual({ kind: "ineligible", reason: "unavailable" });
+  expect(await prepareContainerCodexWorker({ config, ...options, bridgePort: 43210, readBudget: async () => ({ ...budget(), spentUsd: 20 }) })).toEqual({ kind: "ineligible", reason: "exhausted" });
+ });
+
+ test("budget freshness follows the caller policy independently of local quota freshness", async () => {
+  const readBudget = async () => ({ ...budget(), readAt: now - 120_000 });
+  for (const codexReadMaxAgeMin of [1, 10]) {
+   const localConfig = { ...config, substrates: { ...config.substrates, codexReadMaxAgeMin } };
+   const preparation = { config: localConfig, ...options, bridgePort: 43210, readBudget };
+   expect(await prepareContainerCodexWorker(preparation)).toEqual({ kind: "ineligible", reason: "stale" });
+   expect((await prepareContainerCodexWorker({ ...preparation, maxAgeMs: 120_001 })).kind).toBe("ready");
+  }
  });
 });
 
@@ -68,7 +78,7 @@ describe("container project budget eligibility", () => {
   [{ ...budget(), resetsAt: now }, "period"], [{ ...budget(), periodStart: now + 1 }, "period"],
   [{ ...budget(), spentUsd: -1 }, "unavailable"], [{ ...budget(), limitUsd: Infinity }, "unavailable"],
   [{ ...budget(), spentUsd: NaN }, "unavailable"],
- ] satisfies [unknown, Extract<CodexContainerEligibility, { kind: "ineligible" }>["reason"]][])("refuses unusable budget evidence %#", (input, reason) => {
+ ] satisfies [unknown, CodexIneligible["reason"]][])("refuses unusable budget evidence %#", (input, reason) => {
   expect(codexContainerEligibility(input, options)).toEqual({ kind: "ineligible", reason });
  });
 
