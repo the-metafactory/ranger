@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { z } from "zod";
 
 export const OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys";
-export const PASS_KEY_NAME_PREFIX = "ranger-pass-";
+const PASS_KEY_NAME_PREFIX = "ranger-pass-";
 const REQUEST_TIMEOUT_MS = 15_000;
 const PENDING_MINT_GRACE_MS = 120_000;
 const PASS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -96,7 +96,7 @@ export interface PassKeyOperator {
  sweep(): Promise<string[]>;
 }
 
-export function passKeyName(pass: string): string {
+function passKeyName(pass: string): string {
  if (!PASS_ID.test(pass)) throw new PassKeyRefused("Pass id must be 1-128 characters of letters, digits, '.', '_' or '-'");
  return `${PASS_KEY_NAME_PREFIX}${pass}-${crypto.randomUUID()}`;
 }
