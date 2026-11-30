@@ -20,7 +20,7 @@ The container's base URL is plain HTTP on `127.0.0.1:<port>`. `bridgeProgram({ s
 
 `maxRequests` (default 2000) and `maxBytes` (default 256 MiB) bound one pass. Body bytes are counted in both directions. The ceiling is checked before each request, so a pass already over it refuses further requests with `429` (`reason: "requests"`) or `413` (`reason: "bytes"`). A request body that would cross the byte budget is refused before it is forwarded; the socket server also bounds body size. A response that crosses the budget while streaming is cut with a stream error, so the worker's request fails instead of receiving a silently truncated body. An upstream transport failure answers `502` and is not a policy refusal.
 
-`accounting()` returns the receipt's `egress` object: `upstreamHost`, forwarded `requests`, forwarded `bytes` and `refused`. The V1 receipt carries it as an optional field, following `evidence`: older receipts stay readable without it, and a strict V1 reader must accept the field before it consumes a worker receipt.
+`accounting()` returns the receipt's `egress` object: `upstreamHost`, forwarded `requests`, forwarded `bytes` and `refused`. The V1 receipt carries it as an optional field, following `evidence`: older receipts stay readable without it, and a strict V1 reader must accept the field before it consumes a worker receipt. The worker receipt nests that V1 receipt, so it carries `egress` unchanged. `WORKER_AGENTS` is the one declaration of the two agents; the proxy and the probe take their agent enum from it.
 
 ## The negative egress probe
 

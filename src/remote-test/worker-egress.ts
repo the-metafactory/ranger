@@ -2,9 +2,9 @@ import { lstat, rm } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { EgressAccountingSchema, type EgressAccounting } from "./contract.ts";
+import { WORKER_AGENTS } from "./worker-contract.ts";
 
-export const EGRESS_AGENT_NAMES = ["pi", "codex"] as const;
-export type EgressAgent = (typeof EGRESS_AGENT_NAMES)[number];
+export type EgressAgent = (typeof WORKER_AGENTS)[number];
 
 /** One upstream per substrate, and only that host's API path prefixes. */
 export const WORKER_EGRESS_UPSTREAMS = {
@@ -32,7 +32,7 @@ function refusedDial(value: string): boolean {
 }
 
 const OptionsSchema = z.object({
- agent: z.enum(EGRESS_AGENT_NAMES),
+ agent: z.enum(WORKER_AGENTS),
  socketPath: SocketPathSchema,
  credential: z.string().min(1).max(4096).regex(PRINTABLE),
  maxRequests: z.number().int().positive().safe().default(EGRESS_CEILINGS.requests),

@@ -86,7 +86,7 @@ export const EgressAccountingSchema = z.object({
 }).strict();
 export type EgressAccounting = z.infer<typeof EgressAccountingSchema>;
 
-const ReceiptSchema = z.object({
+export const RemoteTestReceiptSchema = z.object({
  version: VersionSchema,
  identity: RemoteTestJobSchema,
  executorId: NameSchema,
@@ -118,7 +118,7 @@ const ReceiptSchema = z.object({
 
 export type RemoteTestJob = z.infer<typeof RemoteTestJobSchema>;
 export type ProfileManifest = z.infer<typeof ProfileManifestSchema>;
-export type RemoteTestReceipt = z.infer<typeof ReceiptSchema>;
+export type RemoteTestReceipt = z.infer<typeof RemoteTestReceiptSchema>;
 export type RemoteTestStatus = RemoteTestReceipt["status"];
 
 /** Structural validation for the private ledger; profile approval remains at admission. */
@@ -163,7 +163,7 @@ function sameIdentity(receipt: RemoteTestReceipt, request: RemoteTestJob): boole
 /** False for malformed or mismatched inputs. True only establishes attribution;
  * it says nothing about success, transport authentication or current gate state. */
 export function receiptMatchesJob(input: unknown, expectedJob: unknown): boolean {
- const receipt = ReceiptSchema.safeParse(input);
+ const receipt = RemoteTestReceiptSchema.safeParse(input);
  const job = RemoteTestJobSchema.safeParse(expectedJob);
  return receipt.success && job.success && sameIdentity(receipt.data, job.data);
 }
@@ -173,7 +173,7 @@ export function receiptMatchesJob(input: unknown, expectedJob: unknown): boolean
  * before using a passed receipt as gate evidence. Completion is never success.
  * Throws ZodError for malformed input, Error for identity mismatch. */
 export function validateRemoteTestReceipt(input: unknown, expectedJob: unknown): RemoteTestReceipt {
- const receipt = ReceiptSchema.parse(input);
+ const receipt = RemoteTestReceiptSchema.parse(input);
  const job = RemoteTestJobSchema.parse(expectedJob);
  if (!sameIdentity(receipt, job)) throw new Error("Remote-test receipt identity does not match request");
  return receipt;

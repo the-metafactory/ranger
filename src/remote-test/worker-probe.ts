@@ -2,7 +2,8 @@ import { lookup } from "node:dns/promises";
 import { connect } from "node:net";
 import { z } from "zod";
 import { GitHubApiBaseUrlSchema } from "../github-api-base.ts";
-import { EGRESS_AGENT_NAMES, WORKER_EGRESS_UPSTREAMS, type EgressAgent } from "./worker-egress.ts";
+import { WORKER_AGENTS } from "./worker-contract.ts";
+import { WORKER_EGRESS_UPSTREAMS, type EgressAgent } from "./worker-egress.ts";
 
 export const EGRESS_PROBE_CLASSES = ["dns", "tcp", "forge", "model"] as const;
 export type EgressProbeClass = (typeof EGRESS_PROBE_CLASSES)[number];
@@ -26,7 +27,7 @@ const CheckSchema = z.object({
 }).strict();
 
 export const EgressProbeSchema = z.object({
- agent: z.enum(EGRESS_AGENT_NAMES),
+ agent: z.enum(WORKER_AGENTS),
  checks: z.object({ dns: CheckSchema, tcp: CheckSchema, forge: CheckSchema, model: CheckSchema }).strict(),
 }).strict();
 export type EgressProbe = z.infer<typeof EgressProbeSchema>;
@@ -39,7 +40,7 @@ export interface EgressProbeDependencies {
 }
 
 const ProbeOptionsSchema = z.object({
- agent: z.enum(EGRESS_AGENT_NAMES),
+ agent: z.enum(WORKER_AGENTS),
  baseUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:(?:[1-9][0-9]{0,4})$/),
  model: z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/),
 }).strict();

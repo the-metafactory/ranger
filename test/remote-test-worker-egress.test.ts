@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateRemoteTestReceipt, type RemoteTestJob } from "../src/remote-test/contract.ts";
+import { validateWorkerReceipt, workerReceipt } from "../src/remote-test/worker-contract.ts";
 import { BRIDGE_READY_MARKER, bridgeProgram, startWorkerEgress, type WorkerEgress } from "../src/remote-test/worker-egress.ts";
 import { EGRESS_PROBE_FORGE_URL, egressProbeStatus, runEgressProbe } from "../src/remote-test/worker-probe.ts";
 
@@ -11,7 +12,7 @@ const digest = (hex: string) => `sha256:${hex.repeat(64)}`;
 const job = (): RemoteTestJob => ({
  version: 1, jobId: "6c7e8091-1234-4234-8234-123456789abc", correlationId: "8c7e8091-1234-4234-8234-123456789abc",
  repositoryId: "github:github.com/the-metafactory/ranger", commitDigest: "d".repeat(40), treeDigest: "e".repeat(40),
- bundleDigest: digest("f"), profileId: "worker-unit-v1", profileDigest: digest("a"), lockDigest: digest("b"),
+ bundleDigest: digest("f"), profileId: "worker-unit-pi", profileDigest: digest("a"), lockDigest: digest("b"),
  imageDigest: digest("c"), platform: "linux-arm64", deadline: 1_900_000_000_000, generation: 1,
 });
 const receipt = (egress: unknown) => ({
@@ -111,6 +112,9 @@ describe("worker egress proxy", () => {
 
   const accepted = validateRemoteTestReceipt(receipt(accounting), job());
   expect(accepted.egress).toEqual(accounting);
+  const worker = { version: 1, agent: "pi", identity: job() } as const;
+  const bound = workerReceipt(worker, accepted);
+  expect(validateWorkerReceipt(bound, worker).receipt.egress).toEqual(accounting);
   expect(validateRemoteTestReceipt(receipt(undefined), job()).egress).toBeUndefined();
   expect(() => validateRemoteTestReceipt(receipt({ ...accounting, credential: CREDENTIAL }), job())).toThrow();
  });
