@@ -1,7 +1,7 @@
 import { chmod, lstat, rm } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 import { z } from "zod";
-import { WORKER_AGENTS, EgressAccountingSchema, type EgressAccounting } from "./worker-contract.ts";
+import { WORKER_AGENTS, EgressAccountingSchema, OpenAIProjectIdSchema, type EgressAccounting } from "./worker-contract.ts";
 
 export type EgressAgent = (typeof WORKER_AGENTS)[number];
 
@@ -30,14 +30,17 @@ function refusedDial(value: string): boolean {
  } catch { return true; }
 }
 
-const OptionsSchema = z.object({
- agent: z.enum(WORKER_AGENTS),
+const CommonOptionsSchema = z.object({
  socketPath: SocketPathSchema,
  credential: z.string().min(1).max(4096).regex(PRINTABLE),
  maxRequests: z.number().int().positive().safe().default(EGRESS_CEILINGS.requests),
  maxBytes: z.number().int().positive().safe().default(EGRESS_CEILINGS.bytes),
  dial: z.string().max(512).refine((value) => !refusedDial(value), { message: "Expected http://host[:port] or https://host[:port]" }).optional(),
 }).strict();
+const OptionsSchema = z.discriminatedUnion("agent", [
+ CommonOptionsSchema.extend({ agent: z.literal("pi") }).strict(),
+ CommonOptionsSchema.extend({ agent: z.literal("codex"), projectId: OpenAIProjectIdSchema }).strict(),
+]);
 export type WorkerEgressOptions = z.infer<typeof OptionsSchema>;
 
 export interface WorkerEgress {
@@ -83,16 +86,17 @@ const HOP_BY_HOP_HEADERS = [
  "connection", "content-length", "keep-alive", "proxy-authorization", "proxy-connection",
  "te", "trailer", "transfer-encoding", "upgrade",
 ];
-const REFUSED_REQUEST_HEADERS = new Set([...HOP_BY_HOP_HEADERS, "authorization", "x-api-key", "host"]);
+const REFUSED_REQUEST_HEADERS = new Set([...HOP_BY_HOP_HEADERS, "authorization", "x-api-key", "host", "openai-project", "openai-organization"]);
 const REFUSED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding"];
 const SOCKET_MODE = 0o666;
 
-function upstreamHeaders(request: Request, credential: string): Headers {
+function upstreamHeaders(request: Request, options: WorkerEgressOptions): Headers {
  const headers = new Headers();
  for (const [name, value] of request.headers) {
   if (!REFUSED_REQUEST_HEADERS.has(name.toLowerCase())) headers.set(name, value);
  }
- headers.set("authorization", `Bearer ${credential}`);
+ headers.set("authorization", `Bearer ${options.credential}`);
+ if (options.agent === "codex") headers.set("openai-project", options.projectId);
  return headers;
 }
 
@@ -206,7 +210,7 @@ export async function startWorkerEgress(input: unknown): Promise<WorkerEgress> {
    try {
     response = await fetch(`${dial}${url.pathname}${url.search}`, {
      method: request.method,
-     headers: upstreamHeaders(request, options.credential),
+     headers: upstreamHeaders(request, options),
      body,
      redirect: "manual",
     });
