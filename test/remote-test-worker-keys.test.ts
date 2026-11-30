@@ -1,0 +1,168 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readOpenRouterCredit } from "../src/substrate.ts";
+import { StaleKeyOperator, createPassKeyOperator, openKeyLedger, withPassKey } from "../src/remote-test/worker-keys.ts";
+
+const MANAGEMENT = "sk-or-management";
+interface Call { method: string; url: string; auth: string | null; body: unknown }
+
+let dir: string;
+let calls: Call[];
+let live: Map<string, string>;
+let counter: number;
+let failDelete: boolean;
+let failMintAfterCreate: boolean;
+beforeEach(() => {
+ dir = mkdtempSync(join(tmpdir(), "worker-keys-"));
+ calls = [];
+ live = new Map();
+ counter = 0;
+ failDelete = false;
+ failMintAfterCreate = false;
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+ const url = input instanceof Request ? input.url : input.toString();
+ const method = init?.method ?? "GET";
+ const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+ calls.push({ method, url, auth: new Headers(init?.headers).get("authorization"), body });
+ if (method === "POST") {
+  counter += 1;
+  live.set(`hash${counter}`, body.name);
+  if (failMintAfterCreate) throw new Error("connection lost");
+  return Response.json({ key: `sk-or-child-secret-${counter}`, data: { hash: `hash${counter}`, name: body.name, limit: body.limit } });
+ }
+ if (method === "DELETE") {
+  if (failDelete) return new Response("no", { status: 500 });
+  const hash = decodeURIComponent(url.split("/").pop()!);
+  const existed = live.delete(hash);
+  return existed ? Response.json({ deleted: true }) : new Response("gone", { status: 404 });
+ }
+ return Response.json({ data: [...live].map(([hash, name]) => ({ hash, name })) });
+}) as typeof fetch;
+
+const operator = (path = join(dir, "keys.sqlite")) => {
+ const ledger = openKeyLedger(path);
+ return { ledger, op: createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, fake) };
+};
+
+describe("per-pass OpenRouter key", () => {
+ test("mints a child key limited to the pass budget and deletes it at pass end", async () => {
+  const { op, ledger } = operator();
+  const seenKey = await withPassKey(op, "pass-1", 2.5, async (key) => {
+   expect(live.size).toBe(1);
+   return key;
+  });
+  expect(seenKey).toBe("sk-or-child-secret-1");
+  expect(calls[0]).toMatchObject({ method: "POST", url: "https://openrouter.ai/api/v1/keys", auth: `Bearer ${MANAGEMENT}`, body: { name: "ranger-pass-pass-1", limit: 2.5 } });
+  expect(calls[1]).toMatchObject({ method: "DELETE", url: "https://openrouter.ai/api/v1/keys/hash1" });
+  expect(live.size).toBe(0);
+  expect(ledger.rows()[0]).toMatchObject({ pass: "pass-1", hash: "hash1", state: "deleted" });
+ });
+
+ test("each pass gets a new key and the secret never reaches the ledger file", async () => {
+  const path = join(dir, "keys.sqlite");
+  const { op, ledger } = operator(path);
+  const first = await withPassKey(op, "a", 1, async (key) => key);
+  const second = await withPassKey(op, "b", 1, async (key) => key);
+  expect(first).not.toBe(second);
+  ledger.close();
+  const raw = readFileSync(path).toString("latin1");
+  expect(raw).not.toContain("sk-or-child-secret");
+  expect(raw).not.toContain(MANAGEMENT);
+ });
+
+ test("deletes the key even when the pass fails", async () => {
+  const { op } = operator();
+  await expect(withPassKey(op, "boom", 1, async () => { throw new Error("pass failed"); })).rejects.toThrow("pass failed");
+  expect(live.size).toBe(0);
+ });
+
+ test("a crash after mint leaves a ledger row that sweep deletes", async () => {
+  const path = join(dir, "keys.sqlite");
+  const first = operator(path);
+  await first.op.mint("crashed", 1);
+  first.ledger.close();
+  expect(live.size).toBe(1);
+  const second = operator(path);
+  expect(await second.op.sweep()).toEqual(["crashed"]);
+  expect(live.size).toBe(0);
+  expect(second.ledger.outstanding()).toEqual([]);
+ });
+
+ test("a crash between the mint request and its response is found by name", async () => {
+  const path = join(dir, "keys.sqlite");
+  const first = operator(path);
+  failMintAfterCreate = true;
+  await expect(first.op.mint("lost", 1)).rejects.toThrow("connection lost");
+  first.ledger.close();
+  expect(live.size).toBe(1);
+  const second = operator(path);
+  expect(await second.op.sweep()).toEqual(["lost"]);
+  expect(live.size).toBe(0);
+ });
+
+ test("a failed delete keeps the row outstanding so sweep retries", async () => {
+  const { op, ledger } = operator();
+  failDelete = true;
+  await expect(withPassKey(op, "stuck", 1, async () => "ok")).rejects.toThrow("HTTP 500");
+  expect(ledger.outstanding()).toHaveLength(1);
+  failDelete = false;
+  expect(await op.sweep()).toEqual(["stuck"]);
+  expect(live.size).toBe(0);
+ });
+
+ test("sweep treats an already deleted key as done", async () => {
+  const { op } = operator();
+  await op.mint("gone", 1);
+  live.clear();
+  expect(await op.sweep()).toEqual(["gone"]);
+ });
+
+ test("a newer operator fences the older one", async () => {
+  const path = join(dir, "keys.sqlite");
+  const old = operator(path);
+  const minted = await old.op.mint("old", 1);
+  const fresh = operator(path);
+  await expect(old.op.mint("late", 1)).rejects.toBeInstanceOf(StaleKeyOperator);
+  await expect(minted.release()).rejects.toBeInstanceOf(StaleKeyOperator);
+  expect(await fresh.op.sweep()).toEqual(["old"]);
+  expect(live.size).toBe(0);
+ });
+
+ test("a stale operator deletes the key it just minted instead of leaking it", async () => {
+  const path = join(dir, "keys.sqlite");
+  const old = operator(path);
+  const slowFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+   const response = await fake(input, init);
+   if (init?.method === "POST") operator(path);
+   return response;
+  }) as typeof fetch;
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger: old.ledger }, slowFetch);
+  await expect(op.mint("race", 1)).rejects.toBeInstanceOf(StaleKeyOperator);
+  expect(live.size).toBe(0);
+ });
+
+ test("refuses a bad budget, a bad pass id and a repeated pass", async () => {
+  const { op } = operator();
+  await expect(op.mint("ok", 0)).rejects.toThrow("positive");
+  await expect(op.mint("bad id", 1)).rejects.toThrow("Pass id");
+  await op.mint("dup", 1);
+  await expect(op.mint("dup", 1)).rejects.toThrow("already has");
+  expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+ });
+
+ test("the parent key is still the one readOpenRouterCredit reads", async () => {
+  const auth: string[] = [];
+  const reader = (async (_input: string | URL | Request, init?: RequestInit) => {
+   auth.push(new Headers(init?.headers).get("authorization") ?? "");
+   return Response.json({ data: { limit: 100, limit_remaining: 40, limit_reset: "monthly" } });
+  }) as typeof fetch;
+  const reading = await readOpenRouterCredit("sk-or-parent", reader);
+  expect(auth).toEqual(["Bearer sk-or-parent"]);
+  expect(reading.windows[0].usedPct).toBe(60);
+ });
+});

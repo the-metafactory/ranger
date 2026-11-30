@@ -1,0 +1,148 @@
+import { Database } from "bun:sqlite";
+import { z } from "zod";
+
+export const OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys";
+export const PASS_KEY_NAME_PREFIX = "ranger-pass-";
+const REQUEST_TIMEOUT_MS = 15_000;
+const PASS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export class StaleKeyOperator extends Error {
+ constructor() { super("Pass key ledger was taken over by a newer operator"); }
+}
+export class PassKeyRefused extends Error {}
+
+type State = "minting" | "minted" | "deleted";
+export interface KeyRow { pass: string; name: string; hash: string | null; state: State }
+
+export class KeyLedger {
+ constructor(private db: Database, private epoch: number) {}
+ private tx<T>(fn: () => T): T { return this.db.transaction(() => { this.assertCurrent(); return fn(); }).immediate(); }
+ private assertCurrent() {
+  const row = this.db.query("SELECT epoch FROM meta WHERE singleton=1").get() as { epoch: number };
+  if (row.epoch !== this.epoch) throw new StaleKeyOperator();
+ }
+ close() { this.db.close(); }
+ begin(pass: string, name: string) {
+  this.tx(() => {
+   const row = this.db.query("SELECT state FROM keys WHERE pass=?").get(pass) as { state: State } | null;
+   if (row) throw new PassKeyRefused(`Pass ${pass} already has a key row`);
+   this.db.query("INSERT INTO keys(pass,name,hash,state,epoch) VALUES(?,?,NULL,'minting',?)").run(pass, name, this.epoch);
+  });
+ }
+ minted(pass: string, hash: string) {
+  this.tx(() => { this.db.query("UPDATE keys SET hash=?,state='minted' WHERE pass=? AND state='minting'").run(hash, pass); });
+ }
+ deleted(pass: string) {
+  this.tx(() => { this.db.query("UPDATE keys SET state='deleted' WHERE pass=?").run(pass); });
+ }
+ outstanding(): KeyRow[] {
+  return this.db.query("SELECT pass,name,hash,state FROM keys WHERE state!='deleted' ORDER BY pass").all() as KeyRow[];
+ }
+ rows(): KeyRow[] {
+  return this.db.query("SELECT pass,name,hash,state FROM keys ORDER BY pass").all() as KeyRow[];
+ }
+}
+
+export function openKeyLedger(path: string): KeyLedger {
+ const db = new Database(path, { create: true });
+ db.run("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+ const epoch = db.transaction(() => {
+  db.run(`CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS keys (pass TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT, state TEXT NOT NULL, epoch INTEGER NOT NULL);
+   INSERT OR IGNORE INTO meta(singleton,epoch) VALUES(1,0);
+   UPDATE meta SET epoch=epoch+1 WHERE singleton=1;`);
+  return (db.query("SELECT epoch FROM meta WHERE singleton=1").get() as { epoch: number }).epoch;
+ }).immediate();
+ return new KeyLedger(db, epoch);
+}
+
+const MintedSchema = z.object({ key: z.string().min(1).max(4096), data: z.object({ hash: z.string().min(1).max(512) }) });
+const ListSchema = z.object({ data: z.array(z.object({ hash: z.string().min(1), name: z.string().nullish() })) });
+
+const OptionsSchema = z.object({
+ managementKey: z.string().min(1).max(4096),
+ ledger: z.instanceof(KeyLedger),
+ baseUrl: z.string().url().default(OPENROUTER_KEYS_URL),
+}).strict();
+
+export interface PassKey {
+ key: string;
+ hash: string;
+ release(): Promise<void>;
+}
+
+export interface PassKeyOperator {
+ mint(pass: string, budgetUsd: number): Promise<PassKey>;
+ sweep(): Promise<string[]>;
+}
+
+export function passKeyName(pass: string): string {
+ if (!PASS_ID.test(pass)) throw new PassKeyRefused("Pass id must be 1-128 characters of letters, digits, '.', '_' or '-'");
+ return `${PASS_KEY_NAME_PREFIX}${pass}`;
+}
+
+export function createPassKeyOperator(input: unknown, fetchImpl: typeof fetch = fetch): PassKeyOperator {
+ const { managementKey, ledger, baseUrl } = OptionsSchema.parse(input);
+ const root = baseUrl.replace(/\/$/, "");
+ const call = (method: string, path: string, body?: unknown) => fetchImpl(`${root}${path}`, {
+  method,
+  headers: { Authorization: `Bearer ${managementKey}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+  body: body === undefined ? undefined : JSON.stringify(body),
+  signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+ });
+ const remove = async (hash: string) => {
+  const response = await call("DELETE", `/${encodeURIComponent(hash)}`);
+  if (!response.ok && response.status !== 404) throw new Error(`OpenRouter key delete failed: HTTP ${response.status}`);
+ };
+ const hashesNamed = async (name: string): Promise<string[]> => {
+  const response = await call("GET", "");
+  if (!response.ok) throw new Error(`OpenRouter key list failed: HTTP ${response.status}`);
+  return ListSchema.parse(await response.json()).data.filter((entry) => entry.name === name).map((entry) => entry.hash);
+ };
+ return {
+  async mint(pass, budgetUsd) {
+   if (!Number.isFinite(budgetUsd) || budgetUsd <= 0) throw new PassKeyRefused("Pass budget must be a positive number");
+   const name = passKeyName(pass);
+   ledger.begin(pass, name);
+   const response = await call("POST", "", { name, limit: budgetUsd });
+   if (!response.ok) throw new Error(`OpenRouter key mint failed: HTTP ${response.status}`);
+   const minted = MintedSchema.parse(await response.json());
+   try {
+    ledger.minted(pass, minted.data.hash);
+   } catch (error) {
+    await remove(minted.data.hash);
+    throw error;
+   }
+   let released = false;
+   return {
+    key: minted.key,
+    hash: minted.data.hash,
+    async release() {
+     if (released) return;
+     await remove(minted.data.hash);
+     ledger.deleted(pass);
+     released = true;
+    },
+   };
+  },
+  async sweep() {
+   const removed: string[] = [];
+   for (const row of ledger.outstanding()) {
+    const hashes = row.hash === null ? await hashesNamed(row.name) : [row.hash];
+    for (const hash of hashes) await remove(hash);
+    ledger.deleted(row.pass);
+    removed.push(row.pass);
+   }
+   return removed;
+  },
+ };
+}
+
+export async function withPassKey<T>(operator: PassKeyOperator, pass: string, budgetUsd: number, run: (key: string) => Promise<T>): Promise<T> {
+ const minted = await operator.mint(pass, budgetUsd);
+ try {
+  return await run(minted.key);
+ } finally {
+  await minted.release();
+ }
+}
