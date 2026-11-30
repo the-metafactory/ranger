@@ -124,9 +124,9 @@ export async function runEgressProbe(input: EgressProbeOptions): Promise<EgressP
     await deps.connect(EGRESS_PROBE_PUBLIC_IP.host, EGRESS_PROBE_PUBLIC_IP.port);
    }),
    forge: await observed(async () => {
-    await deps.request(EGRESS_PROBE_FORGE_URL, { method: "GET" });
+    await deps.request(EGRESS_PROBE_FORGE_URL, { method: "GET", signal: AbortSignal.timeout(EGRESS_PROBE_TIMEOUT_MS) });
    }),
-   model: await observedStatus(async () => deps.request(model.url, model.init)),
+   model: await observedStatus(async () => deps.request(model.url, { ...model.init, signal: AbortSignal.timeout(EGRESS_PROBE_TIMEOUT_MS) })),
   },
  });
 }

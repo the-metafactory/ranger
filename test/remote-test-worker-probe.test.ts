@@ -63,6 +63,21 @@ describe("negative egress probe", () => {
   });
  }
 
+ test("bounds the forge and the model read with the probe timeout", async () => {
+  const signals: (AbortSignal | undefined)[] = [];
+  const deps = isolated();
+  await probe({
+   ...deps,
+   request: (url, init) => {
+    signals.push(init.signal);
+    return url === EGRESS_PROBE_FORGE_URL ? Promise.reject(new Error("no forge")) : Promise.resolve({ status: 200 });
+   },
+  });
+  expect(signals).toHaveLength(2);
+  for (const signal of signals) expect(signal).toBeInstanceOf(AbortSignal);
+  for (const signal of signals) expect(signal?.aborted).toBe(false);
+ });
+
  test("fails when the model request never reaches the socket", async () => {
   const result = await probe({ ...isolated(), request: () => Promise.reject(new Error("connection refused")) });
   expect(egressProbeFailure(result)).toBe("model");

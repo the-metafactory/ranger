@@ -1,8 +1,7 @@
-import { lstat, rm } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { chmod, lstat, rm } from "node:fs/promises";
+import { dirname, isAbsolute } from "node:path";
 import { z } from "zod";
-import { EgressAccountingSchema, type EgressAccounting } from "./contract.ts";
-import { WORKER_AGENTS } from "./worker-contract.ts";
+import { WORKER_AGENTS, EgressAccountingSchema, type EgressAccounting } from "./worker-contract.ts";
 
 export type EgressAgent = (typeof WORKER_AGENTS)[number];
 
@@ -17,7 +16,7 @@ export const EGRESS_CEILINGS = { requests: 2000, bytes: 268_435_456 } as const;
 export type EgressRefusalReason = "host" | "path" | "requests" | "bytes";
 export interface EgressRefusal { status: 403 | 413 | 429; reason: EgressRefusalReason }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const PRINTABLE = /^[!-~]+$/;
 
 const SocketPathSchema = z.string().min(1).max(4096)
@@ -80,11 +79,13 @@ export function egressCeilingRefusal(input: {
  return null;
 }
 
-const REFUSED_REQUEST_HEADERS = new Set([
- "authorization", "x-api-key", "host", "connection", "keep-alive", "proxy-authorization", "proxy-connection",
- "te", "trailer", "transfer-encoding", "upgrade", "content-length",
-]);
+const HOP_BY_HOP_HEADERS = [
+ "connection", "content-length", "keep-alive", "proxy-authorization", "proxy-connection",
+ "te", "trailer", "transfer-encoding", "upgrade",
+];
+const REFUSED_REQUEST_HEADERS = new Set([...HOP_BY_HOP_HEADERS, "authorization", "x-api-key", "host"]);
 const REFUSED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding"];
+const SOCKET_MODE = 0o666;
 
 function upstreamHeaders(request: Request, credential: string): Headers {
  const headers = new Headers();
@@ -105,7 +106,15 @@ function refusalResponse(refusal: EgressRefusal): Response {
  return Response.json({ error: "ranger_egress_refused", reason: refusal.reason }, { status: refusal.status });
 }
 
+async function requirePrivateDirectory(socketPath: string): Promise<void> {
+ const directory = await lstat(dirname(socketPath));
+ const uid = process.getuid?.();
+ const privateDirectory = uid !== undefined && directory.isDirectory() && directory.uid === uid && (directory.mode & 0o077) === 0;
+ if (!privateDirectory) throw Error("Egress socket must sit in an operator-owned directory with mode 0700");
+}
+
 async function prepareSocket(socketPath: string): Promise<void> {
+ await requirePrivateDirectory(socketPath);
  let existing;
  try {
   existing = await lstat(socketPath);
@@ -186,6 +195,7 @@ export async function startWorkerEgress(input: unknown): Promise<WorkerEgress> {
    });
   },
  });
+ await chmod(options.socketPath, SOCKET_MODE);
  return {
   socketPath: options.socketPath,
   accounting: () => EgressAccountingSchema.parse({ upstreamHost: upstream.host, requests: stats.requests, bytes: stats.bytes, refused: stats.refused }),
@@ -199,22 +209,19 @@ export async function startWorkerEgress(input: unknown): Promise<WorkerEgress> {
 export const BRIDGE_READY_MARKER = "ranger_egress_bridge_ready";
 
 const BridgeOptionsSchema = z.object({ socketPath: SocketPathSchema, port: z.number().int().min(0).max(65535) }).strict();
-const DROPPED_BRIDGE_HEADERS = ["connection", "content-length", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
-
 /** The in-container half: a Bun program listening on loopback that forwards
  * every request over the bind-mounted socket. It holds no credential. */
 export function bridgeProgram(input: unknown): string {
  const options = BridgeOptionsSchema.parse(input);
- return `const dropped = new Set(${JSON.stringify(DROPPED_BRIDGE_HEADERS)});
+ return `const dropped = new Set(${JSON.stringify(HOP_BY_HOP_HEADERS)});
+const rewritten = ${JSON.stringify(REFUSED_RESPONSE_HEADERS)};
 const listener = Bun.serve({ hostname: "127.0.0.1", port: ${options.port}, idleTimeout: 0, fetch: async (request) => {
  const headers = new Headers();
  for (const [name, value] of request.headers) if (!dropped.has(name.toLowerCase())) headers.set(name, value);
  const body = request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
  const response = await fetch(request.url, { method: request.method, headers, body, redirect: "manual", unix: ${JSON.stringify(options.socketPath)} });
  const outbound = new Headers(response.headers);
- outbound.delete("content-encoding");
- outbound.delete("content-length");
- outbound.delete("transfer-encoding");
+ for (const name of rewritten) outbound.delete(name);
  return new Response(response.body, { status: response.status, headers: outbound });
 }});
 console.log(${JSON.stringify(BRIDGE_READY_MARKER)} + " " + listener.port);

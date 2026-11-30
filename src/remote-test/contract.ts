@@ -76,16 +76,6 @@ const EvidenceSchema = z.object({
  }).strict().refine(o => o.state === "captured" ? o.artifact !== null : o.artifact === null && !o.truncated),
 }).strict();
 
-/** The only egress a bounded worker pass has: one upstream host, what the proxy
- * forwarded and what it refused. Older V1 producers remain readable. */
-export const EgressAccountingSchema = z.object({
- upstreamHost: z.string().min(1).max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/),
- requests: z.number().int().nonnegative().safe(),
- bytes: z.number().int().nonnegative().safe(),
- refused: z.number().int().nonnegative().safe(),
-}).strict();
-export type EgressAccounting = z.infer<typeof EgressAccountingSchema>;
-
 export const RemoteTestReceiptSchema = z.object({
  version: VersionSchema,
  identity: RemoteTestJobSchema,
@@ -99,7 +89,6 @@ export const RemoteTestReceiptSchema = z.object({
  evidence: EvidenceSchema.optional(),
  /** Required-test skips are coverage failure, never accepted success. */
  coverage: z.object({ requiredSkippedTests: z.number().int().nonnegative().safe().nullable() }).strict().optional(),
- egress: EgressAccountingSchema.optional(),
 }).strict().superRefine((value, ctx) => {
  if (value.evidence && value.evidence.startedAt + value.evidence.durationMs !== value.completedAt) {
   ctx.addIssue({ code: "custom", path: ["evidence"], message: "Receipt timing is inconsistent" });

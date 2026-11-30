@@ -29,9 +29,20 @@ export const WorkerProfileSchema = z.object({
  tools: z.array(z.enum(WORKER_IMAGE_TOOLS)).refine(tools => WORKER_IMAGE_TOOLS.every(tool => tools.includes(tool))),
 }).strict();
 
+/** The only egress a bounded worker pass has: one upstream host, what the proxy
+ * forwarded and what it refused. */
+export const EgressAccountingSchema = z.object({
+ upstreamHost: z.string().min(1).max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/),
+ requests: z.number().int().nonnegative().safe(),
+ bytes: z.number().int().nonnegative().safe(),
+ refused: z.number().int().nonnegative().safe(),
+}).strict();
+export type EgressAccounting = z.infer<typeof EgressAccountingSchema>;
+
 export const WorkerReceiptSchema = z.object({
  version: z.literal(1),
  agent: AgentSchema,
+ egress: EgressAccountingSchema.optional(),
  receipt: RemoteTestReceiptSchema,
 }).strict();
 
@@ -64,8 +75,8 @@ export function validateWorkerJob(input: unknown, operatorProfile: unknown): Wor
  return job;
 }
 
-export const workerReceipt = (job: WorkerJob, receipt: RemoteTestReceipt): WorkerReceipt =>
- validateWorkerReceipt({ version: 1, agent: job.agent, receipt }, job);
+export const workerReceipt = (job: WorkerJob, receipt: RemoteTestReceipt, egress?: EgressAccounting): WorkerReceipt =>
+ validateWorkerReceipt({ version: 1, agent: job.agent, ...(egress === undefined ? {} : { egress }), receipt }, job);
 
 export function validateWorkerReceipt(input: unknown, expectedJob: unknown): WorkerReceipt {
  const job = WorkerJobSchema.parse(expectedJob);

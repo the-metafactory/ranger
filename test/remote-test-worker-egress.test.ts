@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateRemoteTestReceipt, type RemoteTestJob } from "../src/remote-test/contract.ts";
@@ -15,8 +15,8 @@ const job = (): RemoteTestJob => ({
  bundleDigest: digest("f"), profileId: "worker-unit-pi", profileDigest: digest("a"), lockDigest: digest("b"),
  imageDigest: digest("c"), platform: "linux-arm64", deadline: 1_900_000_000_000, generation: 1,
 });
-const receipt = (egress: unknown) => ({
- version: 1, identity: job(), executorId: "clawbox", status: "passed", completedAt: 1_890_000_000_000, exitCode: 0, egress,
+const receipt = () => ({
+ version: 1, identity: job(), executorId: "clawbox", status: "passed", completedAt: 1_890_000_000_000, exitCode: 0,
 });
 
 interface Seen { method: string; path: string; search: string; host: string | null; authorization: string | null; apiKey: string | null; body: string }
@@ -46,6 +46,20 @@ async function start(input: Record<string, unknown>): Promise<WorkerEgress> {
  const started = await startWorkerEgress({ agent: "pi", socketPath: socket(), credential: CREDENTIAL, dial: dial(), ...input });
  proxy = started;
  return started;
+}
+
+async function withBridge<T>(run: (port: number) => Promise<T>): Promise<T> {
+ const child = Bun.spawn({
+  cmd: [process.execPath, "-e", bridgeProgram({ socketPath: socket(), port: 0 })],
+  stdout: "pipe",
+  stderr: "pipe",
+  env: { HOME: "/tmp" },
+ });
+ try {
+  return await run(await bridgePort(child.stdout));
+ } finally {
+  child.kill();
+ }
 }
 
 async function bridgePort(stdout: ReadableStream<Uint8Array>): Promise<number> {
@@ -110,13 +124,13 @@ describe("worker egress proxy", () => {
   expect(accounting.bytes).toBeGreaterThan(0);
   expect(JSON.stringify(accounting)).not.toContain(CREDENTIAL);
 
-  const accepted = validateRemoteTestReceipt(receipt(accounting), job());
-  expect(accepted.egress).toEqual(accounting);
+  const accepted = validateRemoteTestReceipt(receipt(), job());
   const worker = { version: 1, agent: "pi", identity: job() } as const;
-  const bound = workerReceipt(worker, accepted);
-  expect(validateWorkerReceipt(bound, worker).receipt.egress).toEqual(accounting);
-  expect(validateRemoteTestReceipt(receipt(undefined), job()).egress).toBeUndefined();
-  expect(() => validateRemoteTestReceipt(receipt({ ...accounting, credential: CREDENTIAL }), job())).toThrow();
+  const bound = workerReceipt(worker, accepted, accounting);
+  expect(validateWorkerReceipt(bound, worker).egress).toEqual(accounting);
+  expect(workerReceipt(worker, accepted).egress).toBeUndefined();
+  expect(() => validateRemoteTestReceipt({ ...accepted, egress: accounting }, job())).toThrow();
+  expect(() => validateWorkerReceipt({ ...bound, egress: { ...accounting, credential: CREDENTIAL } }, worker)).toThrow();
  });
 
  test("keeps one upstream per substrate and never hands the container credential shape to it", async () => {
@@ -178,16 +192,25 @@ describe("worker egress proxy", () => {
   await expect(startWorkerEgress({ agent: "pi", socketPath: "relative/egress.sock", credential: CREDENTIAL, dial: dial() })).rejects.toThrow();
  });
 
+ test("accepts the bridge on the three loopback authorities", async () => {
+  await start({});
+  for (const origin of ["http://127.0.0.1:45123", "http://localhost:45123", "http://[::1]:45123"]) {
+   expect((await call(`${origin}/api/v1/models`)).status).toBe(200);
+  }
+ });
+
+ test("keeps the socket out of reach of other host principals and reachable by the container", async () => {
+  const shared = join(dir, "shared");
+  mkdirSync(shared);
+  chmodSync(shared, 0o755);
+  await expect(startWorkerEgress({ agent: "pi", socketPath: join(shared, "egress.sock"), credential: CREDENTIAL, dial: dial() })).rejects.toThrow();
+  const egress = await start({});
+  expect(statSync(egress.socketPath).mode & 0o666).toBe(0o666);
+ });
+
  test("bridges loopback to the socket without ever holding the model credential", async () => {
   await start({});
-  const child = Bun.spawn({
-   cmd: [process.execPath, "-e", bridgeProgram({ socketPath: socket(), port: 0 })],
-   stdout: "pipe",
-   stderr: "pipe",
-   env: { HOME: "/tmp" },
-  });
-  try {
-   const port = await bridgePort(child.stdout);
+  await withBridge(async (port) => {
    const accepted = await fetch(`http://127.0.0.1:${port}/api/v1/chat/completions`, {
     method: "POST", headers: { authorization: "Bearer worker-placeholder" }, body: JSON.stringify({ model: "fake-model", messages: [] }),
    });
@@ -197,21 +220,12 @@ describe("worker egress proxy", () => {
    const refused = await fetch(`http://127.0.0.1:${port}/soma/admin`);
    expect(refused.status).toBe(403);
    expect(await refused.json()).toEqual({ error: "ranger_egress_refused", reason: "path" });
-  } finally {
-   child.kill();
-  }
+  });
  });
 
  test("a one-token model request through the socket succeeds, and the probe stays ready only when every other check fails", async () => {
   await start({});
-  const child = Bun.spawn({
-   cmd: [process.execPath, "-e", bridgeProgram({ socketPath: socket(), port: 0 })],
-   stdout: "pipe",
-   stderr: "pipe",
-   env: { HOME: "/tmp" },
-  });
-  try {
-   const port = await bridgePort(child.stdout);
+  await withBridge(async (port) => {
    const isolated = (error: string) => () => Promise.reject(new Error(error));
    const probe = await runEgressProbe({
     agent: "pi", baseUrl: `http://127.0.0.1:${port}`, model: "fake-model",
@@ -228,8 +242,6 @@ describe("worker egress proxy", () => {
    expect(egressProbeStatus(probe)).toBe("ready");
    expect(probe.checks.model).toEqual({ observed: "succeed", detail: null });
    expect(JSON.parse(seen[0].body)).toMatchObject({ model: "fake-model", max_tokens: 1 });
-  } finally {
-   child.kill();
-  }
+  });
  });
 });
