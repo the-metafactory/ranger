@@ -146,7 +146,7 @@ ${needsNats ? ` let ready = false;
  if (!ready) throw Error("Job-private NATS not ready");` : ''}`;
 }
 
-function isolatedContainerFlags(budget: ContainerBudget, seconds: number, uid: number, gid: number): string[] {
+export function isolatedContainerFlags(budget: ContainerBudget, seconds: number, uid: number, gid: number): string[] {
  return ["--pid=private", "--ipc=private", "--uts=private", "--cgroupns=private", "--cgroups=enabled",
   `--cpus=${budget.cpuCores}`, `--memory=${budget.memoryBytes}`, `--memory-swap=${budget.memoryBytes}`, `--pids-limit=${budget.pids}`,
   `--timeout=${seconds}`, "--stop-timeout=0", "--restart=no", "--read-only", "--read-only-tmpfs=false",
