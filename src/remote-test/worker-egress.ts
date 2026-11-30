@@ -126,19 +126,43 @@ async function prepareSocket(socketPath: string): Promise<void> {
  await rm(socketPath, { force: true });
 }
 
-function countedBody(response: Response, stats: { bytes: number }, maxBytes: number): ReadableStream<Uint8Array> | null {
- if (response.body === null) return null;
- const counter = new TransformStream<Uint8Array, Uint8Array>({
-  transform(chunk, controller) {
-   stats.bytes += chunk.byteLength;
-   if (stats.bytes > maxBytes) {
-    controller.error(new Error("Egress byte ceiling exceeded"));
-    return;
-   }
-   controller.enqueue(chunk);
+async function countedResponse(response: Response, stats: { bytes: number; refused: number }, maxBytes: number): Promise<Response> {
+ const init = { status: response.status, headers: clientHeaders(response) };
+ if (response.body === null) return new Response(null, init);
+ const reader = response.body.getReader();
+ const read = async (): Promise<Bun.ReadableStreamDefaultReadResult<Uint8Array>> => {
+  const chunk = await reader.read();
+  if (chunk.done) return { done: true, value: undefined };
+  const value: unknown = chunk.value;
+  if (!(value instanceof Uint8Array)) throw Error("Expected upstream response bytes");
+  stats.bytes += value.byteLength;
+  return { done: false, value };
+ };
+ const refuse = async () => {
+  stats.refused += 1;
+  await reader.cancel();
+ };
+ const first = await read();
+ if (stats.bytes > maxBytes) {
+  await refuse();
+  return refusalResponse({ status: 413, reason: "bytes" });
+ }
+ const body = new ReadableStream<Uint8Array>({
+  start(controller) {
+   if (first.done) controller.close();
+   else controller.enqueue(first.value);
   },
+  async pull(controller) {
+   const chunk = await read();
+   if (chunk.done) controller.close();
+   else if (stats.bytes > maxBytes) {
+    await refuse();
+    controller.error(new Error("Egress byte ceiling exceeded"));
+   } else controller.enqueue(chunk.value);
+  },
+  cancel: (reason) => reader.cancel(reason),
  });
- return response.body.pipeThrough(counter);
+ return new Response(body, init);
 }
 
 /** The operator's proxy is the only holder of the model credential, so the
@@ -189,10 +213,7 @@ export async function startWorkerEgress(input: unknown): Promise<WorkerEgress> {
    } catch {
     return Response.json({ error: "ranger_egress_upstream" }, { status: 502 });
    }
-   return new Response(countedBody(response, stats, options.maxBytes), {
-    status: response.status,
-    headers: clientHeaders(response),
-   });
+   return countedResponse(response, stats, options.maxBytes);
   },
  });
  await chmod(options.socketPath, SOCKET_MODE);

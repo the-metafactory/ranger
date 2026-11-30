@@ -178,7 +178,7 @@ describe("worker egress proxy", () => {
  });
 
  test("cuts an active response stream when a later chunk exceeds the byte ceiling", async () => {
-  const release = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<undefined>();
   responder = () => new Response(new ReadableStream<Uint8Array>({
    async start(controller) {
     controller.enqueue(new TextEncoder().encode("allowed"));
@@ -195,7 +195,7 @@ describe("worker egress proxy", () => {
     if (response.body === null) throw Error("Missing streamed response");
     const reader = response.body.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("allowed");
-    release.resolve();
+    release.resolve(undefined);
     const ended = await reader.read().then((chunk) => chunk.done, () => true);
     expect(ended).toBe(true);
     expect(egress.accounting()).toMatchObject({ bytes: 507, requests: 1, refused: 1 });
@@ -205,7 +205,7 @@ describe("worker egress proxy", () => {
     expect(seen).toHaveLength(1);
    });
   } finally {
-   release.resolve();
+   release.resolve(undefined);
   }
  });
 
