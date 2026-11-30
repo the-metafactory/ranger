@@ -34,7 +34,7 @@ import {
  workerFixableCi,
 } from "../src/implement.ts";
 import { FencedError, openJournal } from "../src/journal.ts";
-import { probeFailureSummary, probesFailedOutcome } from "../src/outcomes.ts";
+import { parseFailedProbes, parseFailedSteps, probeFailureSummary, probesFailedOutcome } from "../src/outcomes.ts";
 import { evaluateMergeGate } from "../src/merge-gate.ts";
 import { parseVerdictBlock, ReviewError } from "../src/review.ts";
 import { classify } from "../src/route.ts";
@@ -742,6 +742,28 @@ describe("failing probes lead the summary (node #107)", () => {
   expect(probeFailureSummary("selected: 2\n12 assertions, 1 failed\n", 1)).toEqual([
    "names unavailable: the run (exit 1) printed no failing probe names ranger reads",
   ]);
+ });
+
+ test("a runner that fails a named step, not a probe file, names that step", () => {
+  const stdout = [
+   "probe:ui start",
+   "CORTEX_DIR (v6.37.1) has no tag v6.38.0, so its version is unknown: fetch tags in CORTEX_DIR.",
+   'error: script "dev:stack" exited with code 1',
+   "FAILED: dev:stack",
+   'error: script "probe:ui" exited with code 1',
+  ].join("\n");
+  expect(probeFailureSummary(stdout, 1)).toEqual(["dev:stack (kind not printed)"]);
+  expect(probeFailureSummary("FAILED: verify:ui · explore:ui\n", 1)).toEqual(["verify:ui (kind not printed)", "explore:ui (kind not printed)"]);
+ });
+
+ test("a step name with shell metacharacters is not read as a name", () => {
+  expect(parseFailedSteps("FAILED: dev:stack · $(touch x)\n")).toEqual([]);
+  expect(parseFailedProbes("FAILED: verify:ui\n")).toEqual([]);
+ });
+
+ test("a run that names nothing reports its last error line", () => {
+  const stdout = '$ bun run probe:ui\nerror: Script not found "probe:ui"\n';
+  expect(probeFailureSummary(stdout, 1)).toEqual(['names unavailable (exit 1); last error: error: Script not found "probe:ui"']);
  });
 
  test("a run killed before it named failures lists the selected probes it had not passed", () => {
