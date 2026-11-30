@@ -163,7 +163,6 @@ describe("per-pass OpenRouter key", () => {
   const path = join(dir, "keys.sqlite");
   let clock = 1_000;
   const ledger = openKeyLedger(path);
-  let op: ReturnType<typeof createPassKeyOperator>;
   const late = (async (input: string | URL | Request, init?: RequestInit) => {
    if (init?.method === "POST") {
     clock += 200_000;
@@ -171,7 +170,7 @@ describe("per-pass OpenRouter key", () => {
    }
    return fake(input, init);
   }) as typeof fetch;
-  op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, late, () => clock);
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, late, () => clock);
   await expect(op.mint("pending", 1)).rejects.toBeInstanceOf(PassKeyRefused);
   expect(live.size).toBe(0);
  });
