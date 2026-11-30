@@ -432,6 +432,27 @@ describe("intake gate: the principal's 👍 files the draft (node #251)", () => 
   } finally { r.close(); }
  });
 
+ test("a research draft whose close probe reads a file at main is refused at filing", async () => {
+  const answer = {
+   title: "Survey the third-party API",
+   parent: 1,
+   checkpoint: "api-surveyed",
+   kind: "research",
+   autonomy: "propose",
+   probes: [{ type: "artifact-exists", path: "docs/api.md", atRef: "main" }],
+  };
+  const claude: ClaudeOneShot = async () =>
+   ({ code: 0, stdout: claudeEnvelope(answer), stderr: "" });
+  const r = await rig({ claude });
+  try {
+   r.discord.react(r.card(), "👍", PRINCIPAL);
+   const result = await r.tick();
+   expect(gateOf(result).refused[0].reason).toContain("artifact-exists");
+   expect(r.issues()).toHaveLength(0);
+   expect(r.journal.getIntakeDraft(MESSAGE)!.status).toBe("draft");
+  } finally { r.close(); }
+ });
+
  test("a failed reaction read or marker lookup files nothing that tick (failure case)", async () => {
   const r = await rig();
   try {

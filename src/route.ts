@@ -3,6 +3,7 @@ import { approvalVersion, executableApproval, principalFiled, proposeApprovable 
 import { parseForgeRef } from "./forge-ref.ts";
 import type { BriefAudit, FrontierEntry } from "./graph.ts";
 import type { WalkMode } from "./config.ts";
+import type { ProbeRecord } from "./close-probes.ts";
 
 /**
  * Frontier classification — design §3 routing table, first match wins.
@@ -79,6 +80,7 @@ export interface ClassifiedNode {
   blockedProbes?: BlockedProbe[];
   /** The node question/prose body — rendered on grilling cards (design §5). */
   body?: string;
+  probes?: readonly ProbeRecord[];
 }
 
 /** Per-map walk scope beyond the walk mode (#23). */
@@ -297,6 +299,7 @@ function classifyRoute(
       proposeApprovable(node, opts.botIdentity, opts.principal),
     registryBlocked: false,
     body: node.body,
+    probes: node.node.probes,
   };
 
   // Class 4 — untyped block (fail-safe approve). Reported as needs-typing.

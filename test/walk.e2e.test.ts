@@ -1,9 +1,11 @@
 import { activeRecovery, resetRecovery, nodeRecoveryScope } from "../src/recovery.ts";
 import { describe, expect, test } from "bun:test";
 import {
+ copyFileSync,
  mkdirSync,
  mkdtempSync,
  readFileSync,
+ readdirSync,
  realpathSync,
  rmSync,
  writeFileSync,
@@ -511,6 +513,67 @@ describe("ranger run-node — research worker full loop (node #13 acceptance)", 
    rmSync(dir, { recursive: true, force: true });
   }
  }, 10_000);
+
+ test("a close probe at a branch reads the branch after fetching it from the forge", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ranger-research-branch-probe-"));
+  try {
+   const { origin, canonical } = await createCanonicalRepo(dir);
+   const config = writeConfig(dir);
+   const statePath = writeState(dir, {
+    "10": { ...RESEARCH_NODE_STATE, assignees: ["ivy-bot"], probes: [{ type: "git-ref-exists", ref: "research/survey" }, { type: "git-ref-exists", ref: "release/2026" }] },
+   });
+   const somaDir = join(dir, "soma");
+   mkdirSync(somaDir);
+   for (const file of readdirSync(dataDir)) {
+    if (file.startsWith("acme__widgets")) copyFileSync(join(dataDir, file), join(somaDir, file));
+   }
+   const nodePath = join(somaDir, "acme__widgets-node-10.json");
+   const node = JSON.parse(readFileSync(nodePath, "utf8"));
+   node.node.probes = [{ type: "git-ref-exists", ref: "research/survey" }, { type: "git-ref-exists", ref: "release/2026" }];
+   writeFileSync(nodePath, JSON.stringify(node));
+   const git = (args: string[]) => runCmd("git", args, { cwd: canonical, env: { ...process.env, ...GIT_ENV } });
+   expect((await git(["checkout", "-b", "release/2026"])).code).toBe(0);
+   writeFileSync(join(canonical, "release.md"), "release\n");
+   expect((await git(["add", "-A"])).code).toBe(0);
+   expect((await git(["commit", "-m", "release"])).code).toBe(0);
+   expect((await git(["push", "origin", "release/2026"])).code).toBe(0);
+   expect((await git(["checkout", "main"])).code).toBe(0);
+   expect((await git(["branch", "-D", "release/2026"])).code).toBe(0);
+   const worker = join(dir, "research-worker");
+   writeFileSync(worker, [
+    "#!/usr/bin/env bash",
+    "set -euo pipefail",
+    "cd \"$(git rev-parse --show-toplevel)\"",
+    "cat > findings.md <<'FINDINGS'",
+    "# Research findings: survey",
+    "",
+    "The branch probe close reads the forge, not a stale local branch.",
+    "FINDINGS",
+    "git add findings.md",
+    "git commit -m \"research findings: survey\"",
+   ].join("\n"), { mode: 0o755 });
+   const result = await runCli(
+    ["run-node", "10", "--map", "acme/widgets", "-c", config],
+    {
+     ...process.env,
+     ...GIT_ENV,
+     PATH: `${fixturesBin}:${process.env.PATH ?? ""}`,
+     FAKE_SOMA_DIR: somaDir,
+     FAKE_SOMA_STATE: statePath,
+     FAKE_SOMA_REPO_DIR: origin,
+     RANGER_WRITE_TEST: "ghp_write",
+     RANGER_WORKER_CMD: worker,
+     RANGER_DISCORD_TOKEN: "unused",
+    },
+   );
+   expect(result.code).toBe(0);
+   expect(JSON.parse(result.stdout).status).toBe("success");
+   expect(JSON.parse(readFileSync(statePath, "utf8")).nodes["10"].status).toBe("closed");
+   expect((await runCmd("git", ["rev-parse", "--verify", "release/2026^{commit}"], { cwd: canonical, env: { ...process.env, ...GIT_ENV } })).code).toBe(0);
+  } finally {
+   rmSync(dir, { recursive: true, force: true });
+  }
+ }, 30_000);
 
  // Node #108: a failed map-index write records decisions-failed only; the
  // close stands and the worker still finishes as success.

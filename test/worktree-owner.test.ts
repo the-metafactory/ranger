@@ -32,9 +32,12 @@ const WORKTREE_PRIMITIVES = [
 const CANONICAL_BASE_FAST_FORWARD = '["merge", "--ff-only", `origin/${base}`]';
 const SAVED_CHECKPOINT_RECOVERY = '["merge", "--ff-only", target]';
 
+const CLOSE_PROBE_BRANCH_FAST_FORWARD = '["merge", "--ff-only", remote]';
+
 const ALLOWED_CALLS: Record<string, string[]> = {
  "git-ops.ts": [CANONICAL_BASE_FAST_FORWARD],
  "node-progress.ts": [SAVED_CHECKPOINT_RECOVERY],
+ "close-probes.ts": [CLOSE_PROBE_BRANCH_FAST_FORWARD],
 };
 
 function withoutFunction(source: string, name: string): string {
