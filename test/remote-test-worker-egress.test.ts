@@ -162,19 +162,51 @@ describe("worker egress proxy", () => {
   expect(seen).toHaveLength(1);
  });
 
- test("refuses further requests once the pass is over its byte ceiling and cuts a response that crosses it", async () => {
+ test("refuses first-chunk byte overflow before sending success headers and refuses further requests", async () => {
   responder = () => new Response("y".repeat(500));
   const egress = await start({ maxBytes: 200 });
-  const outcome = await call("http://127.0.0.1:45123/api/v1/models")
-   .then((response) => response.text().then(() => "complete"), () => "failed")
-   .catch(() => "failed");
-  expect(outcome).toBe("failed");
-  expect(egress.accounting().bytes).toBeGreaterThan(200);
+  const first = await call("http://127.0.0.1:45123/api/v1/models");
+  expect(first.status).toBe(413);
+  expect(await first.json()).toEqual({ error: "ranger_egress_refused", reason: "bytes" });
+  expect(egress.accounting()).toMatchObject({ bytes: 500, requests: 1, refused: 1 });
 
   const over = await call("http://127.0.0.1:45123/api/v1/models");
   expect(over.status).toBe(413);
   expect(await over.json()).toEqual({ error: "ranger_egress_refused", reason: "bytes" });
+  expect(egress.accounting().refused).toBe(2);
   expect(seen).toHaveLength(1);
+ });
+
+ test("cuts an active response stream when a later chunk exceeds the byte ceiling", async () => {
+  const release = Promise.withResolvers<void>();
+  responder = () => new Response(new ReadableStream<Uint8Array>({
+   async start(controller) {
+    controller.enqueue(new TextEncoder().encode("allowed"));
+    await release.promise;
+    controller.enqueue(new TextEncoder().encode("y".repeat(500)));
+    controller.close();
+   },
+  }));
+  const egress = await start({ maxBytes: 200 });
+  try {
+   await withBridge(async (port) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/models`);
+    expect(response.status).toBe(200);
+    if (response.body === null) throw Error("Missing streamed response");
+    const reader = response.body.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("allowed");
+    release.resolve();
+    const ended = await reader.read().then((chunk) => chunk.done, () => true);
+    expect(ended).toBe(true);
+    expect(egress.accounting()).toMatchObject({ bytes: 507, requests: 1, refused: 1 });
+    const over = await call("http://127.0.0.1:45123/api/v1/models");
+    expect(over.status).toBe(413);
+    expect(await over.json()).toEqual({ error: "ranger_egress_refused", reason: "bytes" });
+    expect(seen).toHaveLength(1);
+   });
+  } finally {
+   release.resolve();
+  }
  });
 
  test("refuses a request body that would cross the byte ceiling before it reaches the upstream", async () => {
