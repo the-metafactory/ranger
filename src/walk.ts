@@ -26,6 +26,7 @@ import type { Journal, WorkerRow } from "./journal.ts";
 import { ClaimLockBusy, withClaimLock } from "./claim-lock.ts";
 import type { OwnedCheck } from "./lock.ts";
 import { classifyFrontier, loadProbeRegistry } from "./route.ts";
+import { researchCloseProbeRefusal, type ProbeRecord } from "./close-probes.ts";
 import type { ForgePort, ForgeReadPort } from "./forge.ts";
 import { vsaGate } from "./vsa-gate.ts";
 import { probeRequeueCandidates, requeueProbes, type ProbeRequeueResult } from "./probe-requeue.ts";
@@ -112,7 +113,7 @@ export interface ClaimNodeArgs extends DispatchDeps {
  config?: RangerConfig;
  journal: Journal;
  map: RangerMapConfig;
- node: { id: string; title: string; kind: string; body?: string };
+ node: { id: string; title: string; kind: string; body?: string; probes?: readonly ProbeRecord[] };
  lane: "implement" | "research";
  botIdentity: string;
  token: string;
@@ -155,13 +156,19 @@ export async function claimNode(args: ClaimNodeArgs): Promise<ClaimNodeOutcome> 
   error: `map ${mapKey(map)} fresh claims held after worker start failure on #${startHold.nodeId}; resume or release that node before claiming more work` };
  const refusal = freshClaimRefusal(map, node.id, previous);
  if (refusal !== null) return { claimed: false, messageId: null, error: refusal };
- const vsa = await vsaGate({ config: args.config, map, node, token, forge: args.forge, cache: journal });
  const journalOnce = (kind: "refused" | "vsa-waived", detail: string) => {
   const journaled = detail.slice(0, 400);
   if (journal.lastEventDetail(kind, map.repo, node.id) !== journaled) {
    journal.recordEvent(kind, { nodeId: node.id, repo: map.repo, detail: journaled });
   }
  };
+ const probeRefusal = researchCloseProbeRefusal(node.kind, node.probes, map.base);
+ if (probeRefusal !== null) {
+  const detail = `#${node.id} claim refused: ${probeRefusal}`;
+  journalOnce("refused", detail);
+  return { claimed: false, messageId: null, error: detail };
+ }
+ const vsa = await vsaGate({ config: args.config, map, node, token, forge: args.forge, cache: journal });
  if (vsa !== null && "refused" in vsa) {
   const detail = `#${node.id} claim refused by the VSA gate: ${vsa.refused}`;
   journalOnce("refused", detail);
