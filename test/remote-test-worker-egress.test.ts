@@ -19,7 +19,7 @@ const receipt = () => ({
  version: 1, identity: job(), executorId: "clawbox", status: "passed", completedAt: 1_890_000_000_000, exitCode: 0,
 });
 
-interface Seen { method: string; path: string; search: string; host: string | null; authorization: string | null; apiKey: string | null; body: string }
+interface Seen { method: string; path: string; search: string; host: string | null; authorization: string | null; apiKey: string | null; project: string | null; organization: string | null; body: string }
 const seen: Seen[] = [];
 const okResponse = () => Response.json({ model: "fake-model", choices: [] });
 let responder: () => Response = okResponse;
@@ -30,7 +30,8 @@ const upstream = Bun.serve({
   const url = new URL(request.url);
   seen.push({
    method: request.method, path: url.pathname, search: url.search, host: request.headers.get("host"),
-   authorization: request.headers.get("authorization"), apiKey: request.headers.get("x-api-key"), body: await request.text(),
+   authorization: request.headers.get("authorization"), apiKey: request.headers.get("x-api-key"),
+   project: request.headers.get("openai-project"), organization: request.headers.get("openai-organization"), body: await request.text(),
   });
   return responder();
  },
@@ -134,10 +135,12 @@ describe("worker egress proxy", () => {
  });
 
  test("keeps one upstream per substrate and never hands the container credential shape to it", async () => {
-  const egress = await start({ agent: "codex" });
-  const accepted = await call("http://127.0.0.1:5000/v1/responses", { method: "POST", headers: { "x-api-key": "worker-placeholder" }, body: "{}" });
+  const egress = await start({ agent: "codex", projectId: "proj_worker" });
+  const accepted = await call("http://127.0.0.1:5000/v1/responses", {
+   method: "POST", headers: { "x-api-key": "worker-placeholder", "openai-project": "proj_attacker", "openai-organization": "org-attacker" }, body: "{}",
+  });
   expect(accepted.status).toBe(200);
-  expect(seen[0]).toMatchObject({ path: "/v1/responses", authorization: `Bearer ${CREDENTIAL}`, apiKey: null });
+  expect(seen[0]).toMatchObject({ path: "/v1/responses", authorization: `Bearer ${CREDENTIAL}`, apiKey: null, project: "proj_worker", organization: null });
 
   const piPath = await call("http://127.0.0.1:5000/api/v1/chat/completions", { method: "POST", body: "{}" });
   expect(piPath.status).toBe(403);
@@ -150,6 +153,24 @@ describe("worker egress proxy", () => {
   expect(program).not.toContain("set(\"authorization\"");
   expect(() => bridgeProgram({ socketPath: "relative.sock", port: 0 })).toThrow();
   expect(() => bridgeProgram({ socketPath: socket(), port: 70000 })).toThrow();
+ });
+
+ test("Codex requires an operator project; Pi does not accept an OpenAI project", async () => {
+  await expect(start({ agent: "codex" })).rejects.toThrow();
+  await expect(start({ agent: "codex", projectId: "proj_worker\r\nInjected: bad" })).rejects.toThrow();
+  await expect(start({ projectId: "proj_worker" })).rejects.toThrow();
+  expect(seen).toHaveLength(0);
+ });
+
+ test("passes the provider's project hard-cap refusal back through the bridge", async () => {
+  responder = () => Response.json({ error: { code: "project_spend_limit_exceeded", message: "Project budget exhausted" } }, { status: 429 });
+  await start({ agent: "codex", projectId: "proj_worker" });
+  await withBridge(async (port) => {
+   const result = await fetch(`http://127.0.0.1:${port}/v1/responses`, { method: "POST", body: "{}" });
+   expect(result.status).toBe(429);
+   expect(await result.json()).toMatchObject({ error: { code: "project_spend_limit_exceeded" } });
+  });
+  expect(seen[0]).toMatchObject({ project: "proj_worker", authorization: `Bearer ${CREDENTIAL}` });
  });
 
  test("refuses further requests once the pass is over its request ceiling", async () => {

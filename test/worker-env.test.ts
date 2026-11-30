@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCmd } from "../src/exec.ts";
-import { workerEnv } from "../src/worker-env.ts";
+import { workerEnv, workerHostEnv } from "../src/worker-env.ts";
 import { runNode } from "../src/worker.ts";
 import { BOT, implementWorker, restoreEnv, rig } from "./implement-rig.ts";
 import { GIT_ENV } from "./support.ts";
@@ -174,4 +174,10 @@ test("worker git sees hydrated LFS content as clean and detects an actual edit",
  expect(await git(["status", "--porcelain"], env)).toBe("");
  writeFileSync(join(cwd, "asset.bin"), "different bytes");
  expect(await git(["status", "--porcelain"], env)).toBe("M asset.bin");
+});
+
+test("the worker env drops SSH_AUTH_SOCK and keeps other allowed names", () => {
+ const env = workerHostEnv({ SSH_AUTH_SOCK: "/tmp/agent.sock", PATH: "/usr/bin" });
+ expect(env.SSH_AUTH_SOCK).toBeUndefined();
+ expect(env.PATH).toBe("/usr/bin");
 });
