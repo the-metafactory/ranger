@@ -39,6 +39,9 @@ export class KeyLedger {
  deleted(pass: string) {
   this.tx(() => { this.db.query("UPDATE keys SET state='deleted' WHERE pass=?").run(pass); });
  }
+ retirePending(pass: string): boolean {
+  return this.tx(() => this.db.query("UPDATE keys SET state='deleted' WHERE pass=? AND state='minting' AND hash IS NULL").run(pass).changes === 1);
+ }
  outstanding(): KeyRow[] {
   return this.tx(() => this.db.query("SELECT pass,name,hash,state,created FROM keys WHERE state!='deleted' ORDER BY pass").all() as KeyRow[]);
  }
@@ -51,6 +54,10 @@ export function openKeyLedger(path: string): KeyLedger {
  const db = new Database(path, { create: true });
  db.run("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
  const epoch = db.transaction(() => {
+  const legacy = db.query("SELECT name FROM pragma_table_info('keys')").all() as { name: string }[];
+  if (legacy.length > 0 && !legacy.some((column) => column.name === "created")) {
+   db.run(`ALTER TABLE keys ADD COLUMN created INTEGER NOT NULL DEFAULT ${Math.trunc(Date.now())}`);
+  }
   db.run(`CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS keys (pass TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT, state TEXT NOT NULL, created INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS keys_outstanding ON keys(pass) WHERE state!='deleted';
@@ -99,7 +106,7 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
   const response = await call("DELETE", `/${encodeURIComponent(hash)}`);
   if (!response.ok && response.status !== 404) throw new Error(`OpenRouter key delete failed: HTTP ${response.status}`);
  };
- const listByName = async (): Promise<Map<string, string[]>> => {
+ const listByName = async (wanted: Set<string>): Promise<Map<string, string[]>> => {
   const byName = new Map<string, string[]>();
   const seen = new Set<string>();
   for (let offset = 0; ; ) {
@@ -110,7 +117,7 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
    if (fresh.length === 0) return byName;
    for (const entry of fresh) {
     seen.add(entry.hash);
-    if (entry.name) byName.set(entry.name, [...(byName.get(entry.name) ?? []), entry.hash]);
+    if (entry.name && wanted.has(entry.name)) byName.set(entry.name, [...(byName.get(entry.name) ?? []), entry.hash]);
    }
    offset += page.length;
   }
@@ -145,19 +152,25 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
    const removed: string[] = [];
    const rows = ledger.outstanding();
    let listing: Map<string, string[]> | null = null;
+   let listedAt = 0;
    for (const row of rows) {
     let hashes: string[];
     if (row.hash !== null) hashes = [row.hash];
     else {
-     listing ??= await listByName();
+     if (!listing) {
+      listedAt = now();
+      listing = await listByName(new Set(rows.filter((candidate) => candidate.hash === null).map((candidate) => candidate.name)));
+     }
      hashes = listing.get(row.name) ?? [];
-     if (hashes.length === 0 && now() - row.created < PENDING_MINT_GRACE_MS) continue;
+     if (hashes.length === 0 && listedAt - row.created < PENDING_MINT_GRACE_MS) continue;
     }
     for (const hash of hashes) {
      ledger.assertCurrent();
      await remove(hash);
     }
-    ledger.deleted(row.pass);
+    if (row.hash === null) {
+     if (!ledger.retirePending(row.pass)) continue;
+    } else ledger.deleted(row.pass);
     removed.push(row.pass);
    }
    return removed;

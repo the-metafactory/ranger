@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readOpenRouterCredit } from "../src/substrate.ts";
-import { StaleKeyOperator, createPassKeyOperator, openKeyLedger, withPassKey } from "../src/remote-test/worker-keys.ts";
+import { Database } from "bun:sqlite";
+import { PassKeyRefused, StaleKeyOperator, createPassKeyOperator, openKeyLedger, withPassKey } from "../src/remote-test/worker-keys.ts";
 
 const MANAGEMENT = "sk-or-management";
 interface Call { method: string; url: string; auth: string | null; body: unknown }
@@ -160,18 +161,48 @@ describe("per-pass OpenRouter key", () => {
 
  test("a sweep that retires a pending mint makes the late key get deleted", async () => {
   const path = join(dir, "keys.sqlite");
-  const first = operator(path);
+  let clock = 1_000;
+  const ledger = openKeyLedger(path);
+  let op: ReturnType<typeof createPassKeyOperator>;
   const late = (async (input: string | URL | Request, init?: RequestInit) => {
    if (init?.method === "POST") {
-    const second = operator(path);
-    await second.op.sweep();
-    second.ledger.close();
+    clock += 200_000;
+    expect(await op.sweep()).toEqual(["pending"]);
    }
    return fake(input, init);
   }) as typeof fetch;
-  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger: first.ledger }, late);
-  await expect(op.mint("pending", 1)).rejects.toBeInstanceOf(Error);
+  op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, late, () => clock);
+  await expect(op.mint("pending", 1)).rejects.toBeInstanceOf(PassKeyRefused);
   expect(live.size).toBe(0);
+ });
+
+ test("sweep does not retire a pending row whose key was recorded during the sweep", async () => {
+  const path = join(dir, "keys.sqlite");
+  let clock = 1_000;
+  const ledger = openKeyLedger(path);
+  ledger.begin("p", "ranger-pass-p-x", clock);
+  clock += 200_000;
+  const racing = (async (input: string | URL | Request, init?: RequestInit) => {
+   const response = await fake(input, init);
+   if (!init?.method || init.method === "GET") ledger.minted("p", "hashX");
+   return response;
+  }) as typeof fetch;
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, racing, () => clock);
+  expect(await op.sweep()).toEqual([]);
+  expect(ledger.outstanding()).toMatchObject([{ pass: "p", hash: "hashX" }]);
+ });
+
+ test("opens a ledger from the prior schema and gives pending mints a fresh grace period", async () => {
+  const path = join(dir, "keys.sqlite");
+  const old = new Database(path, { create: true });
+  old.run("CREATE TABLE meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL); INSERT INTO meta VALUES(1,3); CREATE TABLE keys (pass TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT, state TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0); INSERT INTO keys(pass,name,hash,state) VALUES('a','ranger-pass-a-x','h1','minted'),('b','ranger-pass-b-x',NULL,'minting');");
+  old.close();
+  live.set("h1", "ranger-pass-a-x");
+  const ledger = openKeyLedger(path);
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, fake);
+  expect(await op.sweep()).toEqual(["a"]);
+  expect(live.size).toBe(0);
+  expect(ledger.outstanding().map((row) => row.pass)).toEqual(["b"]);
  });
 
  test("sweep keeps a pending mint with no key yet until the grace period ends", async () => {
