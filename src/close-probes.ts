@@ -1,24 +1,52 @@
 import { parseForgeRef, qualifiedRepo, repoIdentity } from "./forge-ref.ts";
-import { GitSafetyError, fetchRemoteBranch, safeGit, type GitCredential } from "./git-ops.ts";
+import { fetchRemoteBranch, fastForwardBranch, forgetBranch, type GitCredential } from "./git-ops.ts";
 
 export type ProbeRecord = Record<string, unknown> & { type: string };
 
 const SHA = /^[0-9a-f]{7,40}$/i;
+const REF_PREFIXES = ["refs/heads/", "refs/remotes/origin/", "origin/"];
+const REF_FORBIDDEN = new Set([" ", "\t", "~", "^", ":", "?", "*", "[", "\\"]);
+const REF_KEYS = new Map<string, readonly string[]>([
+ ["artifact-exists", ["atRef"]],
+ ["git-ref-exists", ["ref"]],
+ ["git-merged-into", ["ref", "into"]],
+]);
 
 function text(probe: ProbeRecord, key: string): string | undefined {
  const value = probe[key];
  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function isBranchName(name: string): boolean {
+ if (name.length === 0 || name.startsWith("-") || name.endsWith("/") || name.endsWith(".")) return false;
+ if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
+ for (const part of name.split("/")) {
+  if (part.length === 0 || part.startsWith(".") || part.endsWith(".lock")) return false;
+ }
+ for (const char of name) {
+  const code = char.codePointAt(0) ?? 0;
+  if (code < 0x20 || code === 0x7f || REF_FORBIDDEN.has(char)) return false;
+ }
+ return true;
+}
+
+function stripRefPrefix(value: string): string | null {
+ for (const prefix of REF_PREFIXES) {
+  if (value.startsWith(prefix)) return value.slice(prefix.length);
+ }
+ return value.startsWith("refs/") ? null : value;
+}
+
 export function branchRefName(ref: string | undefined): string | null {
- if (ref === undefined) return null;
- const value = ref.trim();
+ const value = ref?.trim() ?? "";
  if (value.length === 0 || SHA.test(value)) return null;
- if (value.startsWith("refs/heads/")) return value.slice("refs/heads/".length);
- if (value.startsWith("refs/remotes/origin/")) return value.slice("refs/remotes/origin/".length);
- if (value.startsWith("refs/")) return null;
- if (value.startsWith("origin/")) return value.slice("origin/".length);
- return value;
+ const name = stripRefPrefix(value);
+ return name !== null && isBranchName(name) ? name : null;
+}
+
+function baseRefName(ref: string | undefined, base: string): string | null {
+ const branch = branchRefName(ref);
+ return branch !== null && (branch === base || branch === "main") ? branch : null;
 }
 
 export function closeProbeRefs(probes: readonly ProbeRecord[] | undefined, repo: string): string[] {
@@ -28,15 +56,8 @@ export function closeProbeRefs(probes: readonly ProbeRecord[] | undefined, repo:
  for (const probe of probes ?? []) {
   const probeRepo = text(probe, "repo");
   if (probeRepo !== undefined && !identities.has(probeRepo)) continue;
-  const named = probe.type === "artifact-exists"
-   ? [text(probe, "atRef")]
-   : probe.type === "git-ref-exists"
-    ? [text(probe, "ref")]
-    : probe.type === "git-merged-into"
-     ? [text(probe, "ref"), text(probe, "into")]
-     : [];
-  for (const ref of named) {
-   const branch = branchRefName(ref);
+  for (const key of REF_KEYS.get(probe.type) ?? []) {
+   const branch = branchRefName(text(probe, key));
    if (branch !== null && !refs.includes(branch)) refs.push(branch);
   }
  }
@@ -49,39 +70,19 @@ export function researchCloseProbeRefusal(
  base: string,
 ): string | null {
  if (kind !== "research") return null;
- const baseRefs = new Set([base, "main", `origin/${base}`, "origin/main", `refs/heads/${base}`, "refs/heads/main"]);
  for (const probe of probes ?? []) {
-  if (probe.type !== "artifact-exists") continue;
-  const atRef = text(probe, "atRef");
-  if (atRef === undefined || !baseRefs.has(atRef)) continue;
-  const path = text(probe, "path") ?? "(unnamed)";
-  return `research close probe artifact-exists ${path} at ${atRef} can never pass: the research lane writes findings.md to a draft branch that stays unmerged, so no file lands on ${atRef}`;
+  const atBase = probe.type === "artifact-exists" ? baseRefName(text(probe, "atRef"), base) : null;
+  if (atBase !== null) {
+   const path = text(probe, "path") ?? "(unnamed)";
+   return `research close probe artifact-exists ${path} at ${atBase} can never pass: the research lane writes findings.md to a draft branch that stays unmerged, so no file lands on ${atBase}`;
+  }
+  const intoBase = probe.type === "git-merged-into" ? baseRefName(text(probe, "into"), base) : null;
+  if (intoBase !== null) {
+   const ref = text(probe, "ref") ?? "(unnamed)";
+   return `research close probe git-merged-into ${ref} into ${intoBase} can never pass: the research lane writes findings.md to a draft branch that stays unmerged, so ${ref} is never merged into ${intoBase}`;
+  }
  }
  return null;
-}
-
-async function checkedOutWorktree(canonical: string, branch: string): Promise<string | null> {
- const result = await safeGit(["worktree", "list", "--porcelain"], { cwd: canonical, timeoutMs: 10_000 });
- if (result.code !== 0) {
-  throw new GitSafetyError(`cannot list worktrees in ${canonical}: ${result.stderr.trim()}`);
- }
- let current: string | null = null;
- for (const line of result.stdout.split("\n")) {
-  if (line.startsWith("worktree ")) current = line.slice("worktree ".length);
-  else if (line === `branch refs/heads/${branch}`) return current;
- }
- return null;
-}
-
-async function fastForwardLocal(canonical: string, branch: string, remote: string): Promise<void> {
- const worktree = await checkedOutWorktree(canonical, branch);
- const args = worktree === null
-  ? ["fetch", ".", `${remote}:refs/heads/${branch}`]
-  : ["merge", "--ff-only", remote];
- const result = await safeGit(args, { cwd: worktree ?? canonical, timeoutMs: 120_000 });
- if (result.code !== 0) {
-  throw new GitSafetyError(`cannot refresh close probe ref ${branch} from ${remote}: ${result.stderr.trim()}`);
- }
 }
 
 export async function refreshCloseProbeRefs(
@@ -89,10 +90,16 @@ export async function refreshCloseProbeRefs(
  probes: readonly ProbeRecord[] | undefined,
  repo: string,
  credential: GitCredential,
+ opts: { skip?: readonly string[] } = {},
 ): Promise<void> {
+ const skip = new Set(opts.skip ?? []);
  for (const branch of closeProbeRefs(probes, repo)) {
+  if (skip.has(branch)) continue;
   const remote = await fetchRemoteBranch(canonical, branch, credential);
-  if (remote === null) continue;
-  await fastForwardLocal(canonical, branch, remote);
+  if (remote === null) {
+   await forgetBranch(canonical, branch);
+   continue;
+  }
+  await fastForwardBranch(canonical, branch, remote);
  }
 }

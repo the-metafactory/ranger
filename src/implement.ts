@@ -3315,7 +3315,7 @@ async function closeAfterMerge(
  if (liveNode.status === "closed") return finishClosedElsewhere({ ...ctx, node: liveNode, pr });
 
  await fastForwardCanonical(ctx.canonical, map.base, gitCredential(repo, token));
- await refreshCloseProbeRefs(ctx.canonical, node.node.probes, repo, gitCredential(repo, token));
+ await refreshCloseProbeRefs(ctx.canonical, node.node.probes, repo, gitCredential(repo, token), { skip: [map.base] });
 
  const success = await github.ciVerdictFor(repo, pr.headSha, token, "close");
  if (success.state !== "green") {

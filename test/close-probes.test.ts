@@ -12,8 +12,9 @@ import { gitCredential } from "../src/git-ops.ts";
 import { loadConfig } from "../src/config.ts";
 import { Journal } from "../src/journal.ts";
 import { claimNode } from "../src/walk.ts";
-import { createCanonicalRepo, GIT_ENV, gitIn } from "./support.ts";
-import { runCmd } from "../src/exec.ts";
+import { createCanonicalRepo, gitIn, pushRemoteOnlyBranch } from "./support.ts";
+
+const CREDENTIAL = gitCredential("acme/widgets", "placeholder");
 
 describe("branchRefName", () => {
  test("names a branch from a ref, a remote ref and a local branch", () => {
@@ -28,6 +29,17 @@ describe("branchRefName", () => {
   expect(branchRefName("refs/tags/v1")).toBeNull();
   expect(branchRefName("refs/pull/1/head")).toBeNull();
   expect(branchRefName("")).toBeNull();
+ });
+
+ test("refuses a name git would not accept, before it reaches a git command", () => {
+  expect(branchRefName("-D")).toBeNull();
+  expect(branchRefName("origin/--upload-pack=evil")).toBeNull();
+  expect(branchRefName("research/../main")).toBeNull();
+  expect(branchRefName("research/x.lock")).toBeNull();
+  expect(branchRefName("research/x y")).toBeNull();
+  expect(branchRefName("research/@{}")).toBeNull();
+  expect(branchRefName(".hidden")).toBeNull();
+  expect(branchRefName("research/x")).toBe("research/x");
  });
 });
 
@@ -47,13 +59,28 @@ describe("closeProbeRefs", () => {
    { type: "git-ref-exists", ref: "main", repo: "github:github.com/acme/widgets" },
   ], "acme/widgets")).toEqual(["main"]);
  });
+
+ test("skips a ref git would refuse", () => {
+  expect(closeProbeRefs([{ type: "git-ref-exists", ref: "-D" }], "acme/widgets")).toEqual([]);
+ });
 });
 
 describe("researchCloseProbeRefusal", () => {
- test("refuses a research node's artifact-exists at the base", () => {
+ test("refuses a research node's artifact-exists at every form of the base ref", () => {
+  for (const atRef of ["main", "origin/main", "refs/heads/main", "refs/remotes/origin/main"]) {
+   expect(researchCloseProbeRefusal("research", [
+    { type: "artifact-exists", path: "docs/research/x.md", atRef },
+   ], "main")).toContain("artifact-exists");
+  }
+ });
+
+ test("refuses a research node's git-merged-into the base", () => {
   expect(researchCloseProbeRefusal("research", [
-   { type: "artifact-exists", path: "docs/research/x.md", atRef: "main" },
-  ], "main")).toContain("artifact-exists");
+   { type: "git-merged-into", ref: "research/x", into: "origin/main" },
+  ], "main")).toContain("git-merged-into");
+  expect(researchCloseProbeRefusal("research", [
+   { type: "git-merged-into", ref: "research/x", into: "research/base" },
+  ], "main")).toBeNull();
  });
 
  test("accepts a research node's artifact-exists at a draft branch", () => {
@@ -81,13 +108,13 @@ describe("refreshCloseProbeRefs", () => {
    await git(["commit", "-m", "research findings"]);
    await git(["push", "origin", "HEAD:main"]);
    await git(["reset", "--hard", before]);
-   expect((await runCmd("git", ["cat-file", "-e", "main:docs-research.md"], { cwd: canonical, env: { ...process.env, ...GIT_ENV } })).code).not.toBe(0);
+   await expect(git(["cat-file", "-e", "main:docs-research.md"])).rejects.toThrow();
 
    await refreshCloseProbeRefs(canonical, [
     { type: "artifact-exists", path: "docs-research.md", atRef: "main" },
-   ], "acme/widgets", gitCredential("acme/widgets", "placeholder"));
+   ], "acme/widgets", CREDENTIAL);
 
-   expect((await runCmd("git", ["cat-file", "-e", "main:docs-research.md"], { cwd: canonical, env: { ...process.env, ...GIT_ENV } })).code).toBe(0);
+   expect(await git(["cat-file", "-e", "main:docs-research.md"])).toBe("");
   } finally {
    rmSync(dir, { recursive: true, force: true });
   }
@@ -98,20 +125,50 @@ describe("refreshCloseProbeRefs", () => {
   try {
    const { canonical } = await createCanonicalRepo(dir);
    const git = gitIn(canonical);
-   await git(["checkout", "-b", "release/2026"]);
-   writeFileSync(join(canonical, "release.md"), "release\n");
-   await git(["add", "-A"]);
-   await git(["commit", "-m", "release"]);
-   await git(["push", "origin", "release/2026"]);
-   await git(["checkout", "main"]);
-   await git(["branch", "-D", "release/2026"]);
-   expect((await runCmd("git", ["rev-parse", "--verify", "--quiet", "release/2026^{commit}"], { cwd: canonical, env: { ...process.env, ...GIT_ENV } })).code).not.toBe(0);
+   await pushRemoteOnlyBranch(canonical, "release/2026");
+   await expect(git(["rev-parse", "--verify", "--quiet", "release/2026^{commit}"])).rejects.toThrow();
 
    await refreshCloseProbeRefs(canonical, [
     { type: "git-ref-exists", ref: "release/2026" },
-   ], "acme/widgets", gitCredential("acme/widgets", "placeholder"));
+   ], "acme/widgets", CREDENTIAL);
 
-   expect((await runCmd("git", ["rev-parse", "--verify", "--quiet", "release/2026^{commit}"], { cwd: canonical, env: { ...process.env, ...GIT_ENV } })).code).toBe(0);
+   expect(await git(["rev-parse", "--verify", "release/2026^{commit}"])).toMatch(/^[0-9a-f]{40}$/);
+  } finally {
+   rmSync(dir, { recursive: true, force: true });
+  }
+ }, 30_000);
+
+ test("skips a ref whose base the close already fast-forwarded", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ranger-close-probe-skip-"));
+  try {
+   const { canonical } = await createCanonicalRepo(dir);
+   await pushRemoteOnlyBranch(canonical, "release/2026");
+
+   await refreshCloseProbeRefs(canonical, [
+    { type: "git-ref-exists", ref: "release/2026" },
+   ], "acme/widgets", CREDENTIAL, { skip: ["release/2026"] });
+
+   await expect(gitIn(canonical)(["rev-parse", "--verify", "--quiet", "release/2026^{commit}"])).rejects.toThrow();
+  } finally {
+   rmSync(dir, { recursive: true, force: true });
+  }
+ }, 30_000);
+
+ test("forgets a local branch the forge no longer has, so a probe cannot pass on it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ranger-close-probe-gone-"));
+  try {
+   const { canonical } = await createCanonicalRepo(dir);
+   const git = gitIn(canonical);
+   const probes = [{ type: "git-ref-exists", ref: "release/2026" }];
+   await pushRemoteOnlyBranch(canonical, "release/2026");
+   await refreshCloseProbeRefs(canonical, probes, "acme/widgets", CREDENTIAL);
+   expect(await git(["rev-parse", "--verify", "release/2026^{commit}"])).toMatch(/^[0-9a-f]{40}$/);
+
+   await git(["push", "origin", "--delete", "release/2026"]);
+   await refreshCloseProbeRefs(canonical, probes, "acme/widgets", CREDENTIAL);
+
+   await expect(git(["rev-parse", "--verify", "--quiet", "release/2026^{commit}"])).rejects.toThrow();
+   expect(await git(["rev-parse", "--verify", "refs/ranger/forgotten/release/2026^{commit}"])).toMatch(/^[0-9a-f]{40}$/);
   } finally {
    rmSync(dir, { recursive: true, force: true });
   }

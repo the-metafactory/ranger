@@ -1278,3 +1278,65 @@ export async function fetchRemoteBranch(
  );
  return present.code === 0 ? remoteRef : null;
 }
+
+async function checkedOutWorktree(canonical: string, branch: string): Promise<string | null> {
+ const result = await safeGit(["worktree", "list", "--porcelain"], { cwd: canonical, timeoutMs: 10_000 });
+ if (result.code !== 0) {
+  throw new GitSafetyError(`cannot list worktrees in ${canonical}: ${result.stderr.trim()}`);
+ }
+ let current: string | null = null;
+ for (const line of result.stdout.split("\n")) {
+  if (line.startsWith("worktree ")) current = line.slice("worktree ".length);
+  else if (line === `branch refs/heads/${branch}`) return current;
+ }
+ return null;
+}
+
+/**
+ * Move the canonical checkout's local `branch` to the tip `remote` names, in
+ * the worktree that has it checked out when one does, so a close probe that
+ * reads the branch reads the forge's tip rather than a stale local ref.
+ */
+export async function fastForwardBranch(canonical: string, branch: string, remote: string): Promise<void> {
+ const worktree = await checkedOutWorktree(canonical, branch);
+ const args = worktree === null
+  ? ["fetch", ".", `${remote}:refs/heads/${branch}`]
+  : ["merge", "--ff-only", remote];
+ const result = await safeGit(args, { cwd: worktree ?? canonical, timeoutMs: 120_000 });
+ if (result.code !== 0) {
+  throw new GitSafetyError(`cannot refresh branch ${branch} from ${remote}: ${result.stderr.trim()}`);
+ }
+}
+
+/**
+ * Drop the canonical checkout's local copy of a branch the remote no longer
+ * has, so a probe that reads it fails instead of passing on a stale ref. The
+ * local tip is kept under `refs/ranger/forgotten/<branch>` so no commit is
+ * lost, and a branch a worktree has checked out is refused rather than yanked
+ * from under it.
+ */
+export async function forgetBranch(canonical: string, branch: string): Promise<void> {
+ const ref = `refs/heads/${branch}`;
+ const present = await safeGit(["show-ref", "--verify", "--quiet", ref], { cwd: canonical, timeoutMs: 10_000 });
+ if (present.code !== 0 && present.code !== 1) {
+  throw new GitSafetyError(`cannot read the local branch ${branch}: ${present.stderr.trim()}`);
+ }
+ if (present.code === 1) return;
+ const worktree = await checkedOutWorktree(canonical, branch);
+ if (worktree !== null) {
+  throw new GitSafetyError(`origin no longer has branch ${branch}, but ${worktree} has it checked out — a close probe cannot read it fresh`);
+ }
+ const tip = await safeGit(["rev-parse", "--verify", `${ref}^{commit}`], { cwd: canonical, timeoutMs: 10_000 });
+ const sha = tip.stdout.trim();
+ if (tip.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) {
+  throw new GitSafetyError(`cannot resolve the local branch ${branch}: ${tip.stderr.trim()}`);
+ }
+ const kept = await safeGit(["update-ref", `refs/ranger/forgotten/${branch}`, sha], { cwd: canonical, timeoutMs: 10_000 });
+ if (kept.code !== 0) {
+  throw new GitSafetyError(`cannot keep the local branch ${branch} before forgetting it: ${kept.stderr.trim()}`);
+ }
+ const dropped = await safeGit(["update-ref", "-d", ref], { cwd: canonical, timeoutMs: 10_000 });
+ if (dropped.code !== 0) {
+  throw new GitSafetyError(`cannot forget the stale branch ${branch}: ${dropped.stderr.trim()}`);
+ }
+}

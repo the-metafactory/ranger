@@ -28,6 +28,8 @@ import {
  createCanonicalRepo,
  fakeDiscord,
  GIT_ENV,
+ gitIn,
+ pushRemoteOnlyBranch,
  bun,
  cliPath,
  testCliEnv,
@@ -531,14 +533,7 @@ describe("ranger run-node — research worker full loop (node #13 acceptance)", 
    const node = JSON.parse(readFileSync(nodePath, "utf8"));
    node.node.probes = [{ type: "git-ref-exists", ref: "research/survey" }, { type: "git-ref-exists", ref: "release/2026" }];
    writeFileSync(nodePath, JSON.stringify(node));
-   const git = (args: string[]) => runCmd("git", args, { cwd: canonical, env: { ...process.env, ...GIT_ENV } });
-   expect((await git(["checkout", "-b", "release/2026"])).code).toBe(0);
-   writeFileSync(join(canonical, "release.md"), "release\n");
-   expect((await git(["add", "-A"])).code).toBe(0);
-   expect((await git(["commit", "-m", "release"])).code).toBe(0);
-   expect((await git(["push", "origin", "release/2026"])).code).toBe(0);
-   expect((await git(["checkout", "main"])).code).toBe(0);
-   expect((await git(["branch", "-D", "release/2026"])).code).toBe(0);
+   await pushRemoteOnlyBranch(canonical, "release/2026");
    const worker = join(dir, "research-worker");
    writeFileSync(worker, [
     "#!/usr/bin/env bash",
@@ -569,7 +564,7 @@ describe("ranger run-node — research worker full loop (node #13 acceptance)", 
    expect(result.code).toBe(0);
    expect(JSON.parse(result.stdout).status).toBe("success");
    expect(JSON.parse(readFileSync(statePath, "utf8")).nodes["10"].status).toBe("closed");
-   expect((await runCmd("git", ["rev-parse", "--verify", "release/2026^{commit}"], { cwd: canonical, env: { ...process.env, ...GIT_ENV } })).code).toBe(0);
+   expect(await gitIn(canonical)(["rev-parse", "--verify", "release/2026^{commit}"])).toMatch(/^[0-9a-f]{40}$/);
   } finally {
    rmSync(dir, { recursive: true, force: true });
   }
