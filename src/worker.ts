@@ -75,6 +75,7 @@ import { HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
 import { implementLane } from "./lanes.ts";
 import { journalOutcome, policyBlockedOutcome } from "./outcomes.ts";
 import { assertResearchFindingsOnly, researchCi, type ResearchCiTiming } from "./research-ci.ts";
+import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { proposalMarker } from "./ratify.ts";
 import { closeGraphEscalation } from "./card-sync.ts";
 
@@ -1262,6 +1263,7 @@ async function runResearch(
  // walk's working tree. Design §4 / node #9: probes run in the canonical
  // checkout.
  const probeCwd = canonical;
+ await refreshCloseProbeRefs(canonical, node.node.probes, repo, gitCredential(repo, token));
  fence("close the node");
  const close = await graphClose(
   repo,
@@ -1372,6 +1374,7 @@ async function closeRatified(
  assertNotPrincipal(config, botIdentity, repo);
  const canonical = canonicalDir(config, map);
  journal.assertGeneration(nodeId, repo, generation, "close the ratified proposal");
+ await refreshCloseProbeRefs(canonical, node.node.probes, repo, gitCredential(repo, token));
  const close = await graphClose(repo, nodeId, botIdentity, token, {
   proposalComment: commentId,
   checkpointId: node.node.checkpointId,

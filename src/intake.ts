@@ -34,6 +34,7 @@ import { type OwnedCheck, withOwnedLease } from "./lock.ts";
 import { mapKey } from "./maps.ts";
 import { loadProbeRegistry, registeredCommands, type ProbeRegistry, type RegisteredCommand } from "./route.ts";
 import { filedIscLine } from "./vsa-gate.ts";
+import { researchCloseProbeRefusal } from "./close-probes.ts";
 
 /**
  * Human-observation intake, slice 1 (node #247; #21 rulings D3, D11, D12, D17).
@@ -1489,7 +1490,13 @@ async function fileDraft(args: GateArgs, row: IntakeDraftRow): Promise<void> {
     return refuse(`autonomy ${autonomy} — a node ranger files is ${FILABLE_AUTONOMY.join(" or ")} (#9); nothing filed`);
   }
   const commands = closeCommands(map.repo, args.registry);
-  const unclosable = (row.probes === null ? [] : (JSON.parse(row.probes) as DraftProbe[]))
+  const probes = row.probes === null ? [] : (JSON.parse(row.probes) as DraftProbe[]);
+  const researchRefusal = researchCloseProbeRefusal(row.kind ?? undefined, probes, map.base);
+  if (researchRefusal !== null) {
+    refuse(`${researchRefusal} — nothing filed; reply to the card with a correction to change its probes`);
+    return;
+  }
+  const unclosable = probes
     .map((probe) => (probe.type === "command" ? unclosableCommand(probe, commands) : null))
     .find((reason) => reason !== null);
   if (unclosable !== undefined) {

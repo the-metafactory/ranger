@@ -79,6 +79,7 @@ import { GraphAddUnattached, closeTimeoutForNode, graphAdd, graphClose, graphDec
 import { FixNodeLockBusy, withFixNodeLock } from "./fix-node-lock.ts";
 import { assertFilable, codeCommentSpec, fileBlockedPrerequisite, foundByProbeSpec, landminesInDiff, parkIdentity, scribeFile, splitOutOfReviewSpec, withIscLine, type PrerequisiteFiling, type Provenance, type ScribeGraph } from "./scribe.ts";
 import { filedIscLine } from "./vsa-gate.ts";
+import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { FencedError, type EventKind, type ImplementPhase, type Journal } from "./journal.ts";
 import { assembleImplementPrompt } from "./prompt.ts";
 import { branchDefaults, defaultsFromBody, defaultsSection } from "./defaults.ts";
@@ -3314,6 +3315,7 @@ async function closeAfterMerge(
  if (liveNode.status === "closed") return finishClosedElsewhere({ ...ctx, node: liveNode, pr });
 
  await fastForwardCanonical(ctx.canonical, map.base, gitCredential(repo, token));
+ await refreshCloseProbeRefs(ctx.canonical, node.node.probes, repo, gitCredential(repo, token), { skip: [map.base] });
 
  const success = await github.ciVerdictFor(repo, pr.headSha, token, "close");
  if (success.state !== "green") {

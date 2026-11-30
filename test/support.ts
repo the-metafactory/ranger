@@ -67,6 +67,19 @@ export async function createCanonicalRepo(
  return { origin, canonical };
 }
 
+/** Commit a file on a new branch in `canonical`, push it to origin, and delete the local branch: the forge has `name`, the clone does not. */
+export async function pushRemoteOnlyBranch(canonical: string, name: string): Promise<void> {
+ const git = gitIn(canonical);
+ const here = await git(["symbolic-ref", "--short", "HEAD"]);
+ await git(["checkout", "-b", name]);
+ writeFileSync(join(canonical, `${name.replaceAll("/", "-")}.md`), `${name}\n`);
+ await git(["add", "-A"]);
+ await git(["commit", "-m", `branch ${name}`]);
+ await git(["push", "origin", name]);
+ await git(["checkout", here]);
+ await git(["branch", "-D", name]);
+}
+
 /** Commit `text` as `VSA.md` in `canonical`, push it to origin's main and fetch, so `origin/main` has it. */
 export async function commitVsaToOrigin(canonical: string, text: string): Promise<void> {
  const git = gitIn(canonical);
