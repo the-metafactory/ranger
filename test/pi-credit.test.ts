@@ -47,6 +47,16 @@ describe("readOpenRouterCredit", () => {
   });
  });
 
+ test("sends the key it is given as the bearer token", async () => {
+  const auth: string[] = [];
+  const reader = (async (_input: string | URL | Request, init?: RequestInit) => {
+   auth.push(new Headers(init?.headers).get("authorization") ?? "");
+   return Response.json({ data: { limit: 100, limit_remaining: 40, limit_reset: "monthly" } });
+  }) as typeof fetch;
+  await readOpenRouterCredit("sk-or-parent", reader, NOW);
+  expect(auth).toEqual(["Bearer sk-or-parent"]);
+ });
+
  test("an exhausted allowance is capped until the month resets", async () => {
   const r = await readOpenRouterCredit("sk-or-test", keyResponse({ limit: 50, limit_remaining: -0.2, limit_reset: "monthly" }), NOW);
   expect(r.capped).toBe(true);

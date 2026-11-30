@@ -5,6 +5,7 @@ export const OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys";
 export const PASS_KEY_NAME_PREFIX = "ranger-pass-";
 const REQUEST_TIMEOUT_MS = 15_000;
 const PENDING_MINT_GRACE_MS = 120_000;
+const PENDING_MINT_RETAIN_MS = 3_600_000;
 const PASS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export class StaleKeyOperator extends Error {
@@ -12,7 +13,7 @@ export class StaleKeyOperator extends Error {
 }
 export class PassKeyRefused extends Error {}
 
-type State = "minting" | "minted" | "deleted";
+type State = "minting" | "revoking" | "minted" | "deleted";
 export interface KeyRow { pass: string; name: string; hash: string | null; state: State; created: number }
 
 export class KeyLedger {
@@ -40,7 +41,15 @@ export class KeyLedger {
   this.tx(() => { this.db.query("UPDATE keys SET state='deleted' WHERE pass=?").run(pass); });
  }
  retirePending(pass: string): boolean {
-  return this.tx(() => this.db.query("UPDATE keys SET state='deleted' WHERE pass=? AND state='minting' AND hash IS NULL").run(pass).changes === 1);
+  return this.tx(() => this.db.query("UPDATE keys SET state='deleted' WHERE pass=? AND state IN ('minting','revoking') AND hash IS NULL").run(pass).changes === 1);
+ }
+ claimPending(pass: string): boolean {
+  return this.tx(() => {
+   const row = this.db.query("SELECT state,hash FROM keys WHERE pass=?").get(pass) as { state: State; hash: string | null } | null;
+   if (row?.hash !== null) return false;
+   if (row.state === "minting") this.db.query("UPDATE keys SET state='revoking' WHERE pass=? AND state='minting' AND hash IS NULL").run(pass);
+   return true;
+  });
  }
  outstanding(): KeyRow[] {
   return this.tx(() => this.db.query("SELECT pass,name,hash,state,created FROM keys WHERE state!='deleted' ORDER BY pass").all() as KeyRow[]);
@@ -128,7 +137,10 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
    const name = passKeyName(pass);
    ledger.begin(pass, name, now());
    const response = await call("POST", "", { name, limit: budgetUsd });
-   if (!response.ok) throw new Error(`OpenRouter key mint failed: HTTP ${response.status}`);
+   if (!response.ok) {
+    if (response.status >= 400 && response.status < 500) ledger.retirePending(pass);
+    throw new Error(`OpenRouter key mint failed: HTTP ${response.status}`);
+   }
    const minted = MintedSchema.parse(await response.json());
    try {
     ledger.minted(pass, minted.data.hash);
@@ -163,6 +175,8 @@ export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetc
      }
      hashes = listing.get(row.name) ?? [];
      if (hashes.length === 0 && listedAt - row.created < PENDING_MINT_GRACE_MS) continue;
+     if (!ledger.claimPending(row.pass)) continue;
+     if (hashes.length === 0 && listedAt - row.created < PENDING_MINT_RETAIN_MS) continue;
     }
     for (const hash of hashes) {
      ledger.assertCurrent();

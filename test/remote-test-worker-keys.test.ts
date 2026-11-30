@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readOpenRouterCredit } from "../src/substrate.ts";
 import { Database } from "bun:sqlite";
 import { PassKeyRefused, StaleKeyOperator, createPassKeyOperator, openKeyLedger, withPassKey } from "../src/remote-test/worker-keys.ts";
 
@@ -166,6 +165,8 @@ describe("per-pass OpenRouter key", () => {
   const late = (async (input: string | URL | Request, init?: RequestInit) => {
    if (init?.method === "POST") {
     clock += 200_000;
+    expect(await op.sweep()).toEqual([]);
+    clock += 4_000_000;
     expect(await op.sweep()).toEqual(["pending"]);
    }
    return fake(input, init);
@@ -213,7 +214,29 @@ describe("per-pass OpenRouter key", () => {
   expect(await op.sweep()).toEqual([]);
   expect(ledger.outstanding()).toHaveLength(1);
   clock += 200_000;
+  expect(await op.sweep()).toEqual([]);
+  expect(ledger.outstanding()).toHaveLength(1);
+  clock += 4_000_000;
   expect(await op.sweep()).toEqual(["p"]);
+ });
+
+ test("sweep does not revoke a listed key whose hash the mint recorded during the listing", async () => {
+  const path = join(dir, "keys.sqlite");
+  let clock = 1_000;
+  const ledger = openKeyLedger(path);
+  ledger.begin("p", "ranger-pass-p-x", clock);
+  live.set("hashX", "ranger-pass-p-x");
+  clock += 200_000;
+  let recorded = false;
+  const racing = (async (input: string | URL | Request, init?: RequestInit) => {
+   const response = await fake(input, init);
+   if (!recorded && (!init?.method || init.method === "GET")) { recorded = true; ledger.minted("p", "hashX"); }
+   return response;
+  }) as typeof fetch;
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, racing, () => clock);
+  expect(await op.sweep()).toEqual([]);
+  expect(live.has("hashX")).toBe(true);
+  expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(0);
  });
 
  test("crash recovery finds a lost key on a later list page and spares same-pass keys of other ledgers", async () => {
@@ -238,16 +261,5 @@ describe("per-pass OpenRouter key", () => {
   await op.mint("dup", 1);
   await expect(op.mint("dup", 1)).rejects.toThrow("already has");
   expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
- });
-
- test("the parent key is still the one readOpenRouterCredit reads", async () => {
-  const auth: string[] = [];
-  const reader = (async (_input: string | URL | Request, init?: RequestInit) => {
-   auth.push(new Headers(init?.headers).get("authorization") ?? "");
-   return Response.json({ data: { limit: 100, limit_remaining: 40, limit_reset: "monthly" } });
-  }) as typeof fetch;
-  const reading = await readOpenRouterCredit("sk-or-parent", reader);
-  expect(auth).toEqual(["Bearer sk-or-parent"]);
-  expect(reading.windows[0].usedPct).toBe(60);
  });
 });
