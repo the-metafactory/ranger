@@ -33,6 +33,7 @@ The local test backend is the default. These pages cover the operator-only `remo
 - [Remote-test shadow reporting](remote-test-shadow.md): `testBackend.kind: shadow`.
 - [Accepted private shadow pilot](remote-test-pilot.md): the pilot decision and its evidence.
 - [Private ci-test bus runbook and contracts](remote-test-bus.md): the bus worker, the check reporter, and the PR head submitter.
+- [Worker egress proxy and probe](remote-test-worker-egress.md): the Unix-socket proxy, the loopback bridge and the negative egress probe.
 
 ## Records
 
