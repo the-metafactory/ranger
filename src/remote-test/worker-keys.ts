@@ -4,6 +4,7 @@ import { z } from "zod";
 export const OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys";
 export const PASS_KEY_NAME_PREFIX = "ranger-pass-";
 const REQUEST_TIMEOUT_MS = 15_000;
+const PENDING_MINT_GRACE_MS = 120_000;
 const PASS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export class StaleKeyOperator extends Error {
@@ -12,34 +13,37 @@ export class StaleKeyOperator extends Error {
 export class PassKeyRefused extends Error {}
 
 type State = "minting" | "minted" | "deleted";
-export interface KeyRow { pass: string; name: string; hash: string | null; state: State }
+export interface KeyRow { pass: string; name: string; hash: string | null; state: State; created: number }
 
 export class KeyLedger {
  constructor(private db: Database, private epoch: number) {}
  private tx<T>(fn: () => T): T { return this.db.transaction(() => { this.assertCurrent(); return fn(); }).immediate(); }
- private assertCurrent() {
+ assertCurrent() {
   const row = this.db.query("SELECT epoch FROM meta WHERE singleton=1").get() as { epoch: number };
   if (row.epoch !== this.epoch) throw new StaleKeyOperator();
  }
  close() { this.db.close(); }
- begin(pass: string, name: string) {
+ begin(pass: string, name: string, created: number) {
   this.tx(() => {
    const row = this.db.query("SELECT state FROM keys WHERE pass=?").get(pass) as { state: State } | null;
    if (row) throw new PassKeyRefused(`Pass ${pass} already has a key row`);
-   this.db.query("INSERT INTO keys(pass,name,hash,state,epoch) VALUES(?,?,NULL,'minting',?)").run(pass, name, this.epoch);
+   this.db.query("INSERT INTO keys(pass,name,hash,state,created) VALUES(?,?,NULL,'minting',?)").run(pass, name, created);
   });
  }
  minted(pass: string, hash: string) {
-  this.tx(() => { this.db.query("UPDATE keys SET hash=?,state='minted' WHERE pass=? AND state='minting'").run(hash, pass); });
+  this.tx(() => {
+   const result = this.db.query("UPDATE keys SET hash=?,state='minted' WHERE pass=? AND state='minting'").run(hash, pass);
+   if (result.changes !== 1) throw new PassKeyRefused(`Pass ${pass} was closed before its key was recorded`);
+  });
  }
  deleted(pass: string) {
   this.tx(() => { this.db.query("UPDATE keys SET state='deleted' WHERE pass=?").run(pass); });
  }
  outstanding(): KeyRow[] {
-  return this.db.query("SELECT pass,name,hash,state FROM keys WHERE state!='deleted' ORDER BY pass").all() as KeyRow[];
+  return this.tx(() => this.db.query("SELECT pass,name,hash,state,created FROM keys WHERE state!='deleted' ORDER BY pass").all() as KeyRow[]);
  }
  rows(): KeyRow[] {
-  return this.db.query("SELECT pass,name,hash,state FROM keys ORDER BY pass").all() as KeyRow[];
+  return this.db.query("SELECT pass,name,hash,state,created FROM keys ORDER BY pass").all() as KeyRow[];
  }
 }
 
@@ -48,7 +52,8 @@ export function openKeyLedger(path: string): KeyLedger {
  db.run("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
  const epoch = db.transaction(() => {
   db.run(`CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL);
-   CREATE TABLE IF NOT EXISTS keys (pass TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT, state TEXT NOT NULL, epoch INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS keys (pass TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT, state TEXT NOT NULL, created INTEGER NOT NULL);
+   CREATE INDEX IF NOT EXISTS keys_outstanding ON keys(pass) WHERE state!='deleted';
    INSERT OR IGNORE INTO meta(singleton,epoch) VALUES(1,0);
    UPDATE meta SET epoch=epoch+1 WHERE singleton=1;`);
   return (db.query("SELECT epoch FROM meta WHERE singleton=1").get() as { epoch: number }).epoch;
@@ -78,10 +83,10 @@ export interface PassKeyOperator {
 
 export function passKeyName(pass: string): string {
  if (!PASS_ID.test(pass)) throw new PassKeyRefused("Pass id must be 1-128 characters of letters, digits, '.', '_' or '-'");
- return `${PASS_KEY_NAME_PREFIX}${pass}`;
+ return `${PASS_KEY_NAME_PREFIX}${pass}-${crypto.randomUUID()}`;
 }
 
-export function createPassKeyOperator(input: unknown, fetchImpl: typeof fetch = fetch): PassKeyOperator {
+export function createPassKeyOperator(input: z.input<typeof OptionsSchema>, fetchImpl: typeof fetch = fetch, now: () => number = Date.now): PassKeyOperator {
  const { managementKey, ledger, baseUrl } = OptionsSchema.parse(input);
  const root = baseUrl.replace(/\/$/, "");
  const call = (method: string, path: string, body?: unknown) => fetchImpl(`${root}${path}`, {
@@ -94,16 +99,27 @@ export function createPassKeyOperator(input: unknown, fetchImpl: typeof fetch = 
   const response = await call("DELETE", `/${encodeURIComponent(hash)}`);
   if (!response.ok && response.status !== 404) throw new Error(`OpenRouter key delete failed: HTTP ${response.status}`);
  };
- const hashesNamed = async (name: string): Promise<string[]> => {
-  const response = await call("GET", "");
-  if (!response.ok) throw new Error(`OpenRouter key list failed: HTTP ${response.status}`);
-  return ListSchema.parse(await response.json()).data.filter((entry) => entry.name === name).map((entry) => entry.hash);
+ const listByName = async (): Promise<Map<string, string[]>> => {
+  const byName = new Map<string, string[]>();
+  const seen = new Set<string>();
+  for (let offset = 0; ; ) {
+   const response = await call("GET", `?offset=${offset}`);
+   if (!response.ok) throw new Error(`OpenRouter key list failed: HTTP ${response.status}`);
+   const page = ListSchema.parse(await response.json()).data;
+   const fresh = page.filter((entry) => !seen.has(entry.hash));
+   if (fresh.length === 0) return byName;
+   for (const entry of fresh) {
+    seen.add(entry.hash);
+    if (entry.name) byName.set(entry.name, [...(byName.get(entry.name) ?? []), entry.hash]);
+   }
+   offset += page.length;
+  }
  };
  return {
   async mint(pass, budgetUsd) {
    if (!Number.isFinite(budgetUsd) || budgetUsd <= 0) throw new PassKeyRefused("Pass budget must be a positive number");
    const name = passKeyName(pass);
-   ledger.begin(pass, name);
+   ledger.begin(pass, name, now());
    const response = await call("POST", "", { name, limit: budgetUsd });
    if (!response.ok) throw new Error(`OpenRouter key mint failed: HTTP ${response.status}`);
    const minted = MintedSchema.parse(await response.json());
@@ -127,9 +143,20 @@ export function createPassKeyOperator(input: unknown, fetchImpl: typeof fetch = 
   },
   async sweep() {
    const removed: string[] = [];
-   for (const row of ledger.outstanding()) {
-    const hashes = row.hash === null ? await hashesNamed(row.name) : [row.hash];
-    for (const hash of hashes) await remove(hash);
+   const rows = ledger.outstanding();
+   let listing: Map<string, string[]> | null = null;
+   for (const row of rows) {
+    let hashes: string[];
+    if (row.hash !== null) hashes = [row.hash];
+    else {
+     listing ??= await listByName();
+     hashes = listing.get(row.name) ?? [];
+     if (hashes.length === 0 && now() - row.created < PENDING_MINT_GRACE_MS) continue;
+    }
+    for (const hash of hashes) {
+     ledger.assertCurrent();
+     await remove(hash);
+    }
     ledger.deleted(row.pass);
     removed.push(row.pass);
    }

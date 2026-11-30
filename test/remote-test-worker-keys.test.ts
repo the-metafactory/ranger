@@ -12,6 +12,7 @@ let dir: string;
 let calls: Call[];
 let live: Map<string, string>;
 let counter: number;
+let pageSize: number;
 let failDelete: boolean;
 let failMintAfterCreate: boolean;
 beforeEach(() => {
@@ -19,6 +20,7 @@ beforeEach(() => {
  calls = [];
  live = new Map();
  counter = 0;
+ pageSize = 100;
  failDelete = false;
  failMintAfterCreate = false;
 });
@@ -41,7 +43,8 @@ const fake = (async (input: string | URL | Request, init?: RequestInit) => {
   const existed = live.delete(hash);
   return existed ? Response.json({ deleted: true }) : new Response("gone", { status: 404 });
  }
- return Response.json({ data: [...live].map(([hash, name]) => ({ hash, name })) });
+ const offset = Number(new URL(url).searchParams.get("offset") ?? 0);
+ return Response.json({ data: [...live].map(([hash, name]) => ({ hash, name })).slice(offset, offset + pageSize) });
 }) as typeof fetch;
 
 const operator = (path = join(dir, "keys.sqlite")) => {
@@ -57,7 +60,7 @@ describe("per-pass OpenRouter key", () => {
    return key;
   });
   expect(seenKey).toBe("sk-or-child-secret-1");
-  expect(calls[0]).toMatchObject({ method: "POST", url: "https://openrouter.ai/api/v1/keys", auth: `Bearer ${MANAGEMENT}`, body: { name: "ranger-pass-pass-1", limit: 2.5 } });
+  expect(calls[0]).toMatchObject({ method: "POST", url: "https://openrouter.ai/api/v1/keys", auth: `Bearer ${MANAGEMENT}`, body: { name: expect.stringMatching(/^ranger-pass-pass-1-[0-9a-f-]{36}$/), limit: 2.5 } });
   expect(calls[1]).toMatchObject({ method: "DELETE", url: "https://openrouter.ai/api/v1/keys/hash1" });
   expect(live.size).toBe(0);
   expect(ledger.rows()[0]).toMatchObject({ pass: "pass-1", hash: "hash1", state: "deleted" });
@@ -144,6 +147,58 @@ describe("per-pass OpenRouter key", () => {
   const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger: old.ledger }, slowFetch);
   await expect(op.mint("race", 1)).rejects.toBeInstanceOf(StaleKeyOperator);
   expect(live.size).toBe(0);
+ });
+
+ test("a stale operator's sweep revokes nothing", async () => {
+  const path = join(dir, "keys.sqlite");
+  const old = operator(path);
+  const fresh = operator(path);
+  await fresh.op.mint("current", 1);
+  await expect(old.op.sweep()).rejects.toBeInstanceOf(StaleKeyOperator);
+  expect(live.size).toBe(1);
+ });
+
+ test("a sweep that retires a pending mint makes the late key get deleted", async () => {
+  const path = join(dir, "keys.sqlite");
+  const first = operator(path);
+  const late = (async (input: string | URL | Request, init?: RequestInit) => {
+   if (init?.method === "POST") {
+    const second = operator(path);
+    await second.op.sweep();
+    second.ledger.close();
+   }
+   return fake(input, init);
+  }) as typeof fetch;
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger: first.ledger }, late);
+  await expect(op.mint("pending", 1)).rejects.toBeInstanceOf(Error);
+  expect(live.size).toBe(0);
+ });
+
+ test("sweep keeps a pending mint with no key yet until the grace period ends", async () => {
+  const path = join(dir, "keys.sqlite");
+  let clock = 1_000;
+  const ledger = openKeyLedger(path);
+  const op = createPassKeyOperator({ managementKey: MANAGEMENT, ledger }, fake, () => clock);
+  ledger.begin("p", "ranger-pass-p-x", clock);
+  expect(await op.sweep()).toEqual([]);
+  expect(ledger.outstanding()).toHaveLength(1);
+  clock += 200_000;
+  expect(await op.sweep()).toEqual(["p"]);
+ });
+
+ test("crash recovery finds a lost key on a later list page and spares same-pass keys of other ledgers", async () => {
+  pageSize = 1;
+  const a = operator(join(dir, "a.sqlite"));
+  const b = operator(join(dir, "b.sqlite"));
+  const bKey = await b.op.mint("same", 1);
+  failMintAfterCreate = true;
+  await expect(a.op.mint("same", 1)).rejects.toThrow("connection lost");
+  failMintAfterCreate = false;
+  a.ledger.close();
+  const a2 = operator(join(dir, "a.sqlite"));
+  expect(await a2.op.sweep()).toEqual(["same"]);
+  expect(live.has(bKey.hash)).toBe(true);
+  expect(live.size).toBe(1);
  });
 
  test("refuses a bad budget, a bad pass id and a repeated pass", async () => {
