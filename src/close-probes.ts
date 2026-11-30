@@ -11,6 +11,10 @@ const REF_KEYS = new Map<string, readonly string[]>([
  ["git-ref-exists", ["ref"]],
  ["git-merged-into", ["ref", "into"]],
 ]);
+const PRESENCE_KEYS = new Map<string, readonly string[]>([
+ ["artifact-exists", ["atRef"]],
+ ["git-ref-exists", ["ref"]],
+]);
 
 function text(probe: ProbeRecord, key: string): string | undefined {
  const value = probe[key];
@@ -49,19 +53,27 @@ function baseRefName(ref: string | undefined, base: string): string | null {
  return branch !== null && (branch === base || branch === "main") ? branch : null;
 }
 
-export function closeProbeRefs(probes: readonly ProbeRecord[] | undefined, repo: string): string[] {
+function probeRefs(
+ probes: readonly ProbeRecord[] | undefined,
+ repo: string,
+ keys: ReadonlyMap<string, readonly string[]>,
+): string[] {
  const own = parseForgeRef(repo);
  const identities = new Set([repo, repoIdentity(own), qualifiedRepo(own)]);
  const refs: string[] = [];
  for (const probe of probes ?? []) {
   const probeRepo = text(probe, "repo");
   if (probeRepo !== undefined && !identities.has(probeRepo)) continue;
-  for (const key of REF_KEYS.get(probe.type) ?? []) {
+  for (const key of keys.get(probe.type) ?? []) {
    const branch = branchRefName(text(probe, key));
    if (branch !== null && !refs.includes(branch)) refs.push(branch);
   }
  }
  return refs;
+}
+
+export function closeProbeRefs(probes: readonly ProbeRecord[] | undefined, repo: string): string[] {
+ return probeRefs(probes, repo, REF_KEYS);
 }
 
 export function researchCloseProbeRefusal(
@@ -93,13 +105,14 @@ export async function refreshCloseProbeRefs(
  opts: { skip?: readonly string[] } = {},
 ): Promise<void> {
  const skip = new Set(opts.skip ?? []);
+ const mustExist = new Set(probeRefs(probes, repo, PRESENCE_KEYS));
  for (const branch of closeProbeRefs(probes, repo)) {
   if (skip.has(branch)) continue;
   const remote = await fetchRemoteBranch(canonical, branch, credential);
-  if (remote === null) {
-   await forgetBranch(canonical, branch);
+  if (remote !== null) {
+   await fastForwardBranch(canonical, branch, remote);
    continue;
   }
-  await fastForwardBranch(canonical, branch, remote);
+  if (mustExist.has(branch)) await forgetBranch(canonical, branch);
  }
 }

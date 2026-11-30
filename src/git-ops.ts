@@ -1279,6 +1279,12 @@ export async function fetchRemoteBranch(
  return present.code === 0 ? remoteRef : null;
 }
 
+async function gitOrThrow(canonical: string, args: string[], what: string): Promise<string> {
+ const result = await safeGit(args, { cwd: canonical, timeoutMs: 10_000 });
+ if (result.code !== 0) throw new GitSafetyError(`cannot ${what}: ${result.stderr.trim()}`);
+ return result.stdout;
+}
+
 async function checkedOutWorktree(canonical: string, branch: string): Promise<string | null> {
  const result = await safeGit(["worktree", "list", "--porcelain"], { cwd: canonical, timeoutMs: 10_000 });
  if (result.code !== 0) {
@@ -1326,17 +1332,10 @@ export async function forgetBranch(canonical: string, branch: string): Promise<v
  if (worktree !== null) {
   throw new GitSafetyError(`origin no longer has branch ${branch}, but ${worktree} has it checked out — a close probe cannot read it fresh`);
  }
- const tip = await safeGit(["rev-parse", "--verify", `${ref}^{commit}`], { cwd: canonical, timeoutMs: 10_000 });
- const sha = tip.stdout.trim();
- if (tip.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) {
-  throw new GitSafetyError(`cannot resolve the local branch ${branch}: ${tip.stderr.trim()}`);
+ const sha = (await gitOrThrow(canonical, ["rev-parse", "--verify", `${ref}^{commit}`], `resolve the local branch ${branch}`)).trim();
+ if (!/^[0-9a-f]{40,64}$/.test(sha)) {
+  throw new GitSafetyError(`cannot resolve the local branch ${branch}: git returned ${sha}`);
  }
- const kept = await safeGit(["update-ref", `refs/ranger/forgotten/${branch}`, sha], { cwd: canonical, timeoutMs: 10_000 });
- if (kept.code !== 0) {
-  throw new GitSafetyError(`cannot keep the local branch ${branch} before forgetting it: ${kept.stderr.trim()}`);
- }
- const dropped = await safeGit(["update-ref", "-d", ref], { cwd: canonical, timeoutMs: 10_000 });
- if (dropped.code !== 0) {
-  throw new GitSafetyError(`cannot forget the stale branch ${branch}: ${dropped.stderr.trim()}`);
- }
+ await gitOrThrow(canonical, ["update-ref", `refs/ranger/forgotten/${branch}`, sha], `keep the local branch ${branch} before forgetting it`);
+ await gitOrThrow(canonical, ["update-ref", "-d", ref], `forget the stale branch ${branch}`);
 }

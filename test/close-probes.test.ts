@@ -154,6 +154,29 @@ describe("refreshCloseProbeRefs", () => {
   }
  }, 30_000);
 
+ test("keeps a merged head branch the forge auto-deleted, even while a worktree has it checked out", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ranger-close-probe-merged-"));
+  try {
+   const { canonical } = await createCanonicalRepo(dir);
+   const git = gitIn(canonical);
+   const head = "node/7-merged";
+   await git(["branch", head, "main"]);
+   await git(["push", "origin", head]);
+   await git(["worktree", "add", join(canonical, ".worktrees", "node-7"), head]);
+   await git(["push", "origin", "--delete", head]);
+
+   await refreshCloseProbeRefs(canonical, [
+    { type: "git-merged-into", ref: head, into: "main" },
+   ], "acme/widgets", CREDENTIAL);
+
+   expect(await git(["rev-parse", "--verify", `${head}^{commit}`])).toMatch(/^[0-9a-f]{40}$/);
+   expect(await git(["merge-base", "--is-ancestor", head, "main"])).toBe("");
+   await expect(git(["rev-parse", "--verify", "--quiet", `refs/ranger/forgotten/${head}^{commit}`])).rejects.toThrow();
+  } finally {
+   rmSync(dir, { recursive: true, force: true });
+  }
+ }, 30_000);
+
  test("forgets a local branch the forge no longer has, so a probe cannot pass on it", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ranger-close-probe-gone-"));
   try {
