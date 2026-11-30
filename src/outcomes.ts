@@ -52,6 +52,18 @@ export function parseFailedProbes(stdout: string): string[] {
  return names.length > 0 && names.every((n) => PROBE_FILE.test(n)) ? names : [];
 }
 
+const FAILED_STEP = /^[\w.:-]+$/;
+
+export function parseFailedSteps(stdout: string): string[] {
+ const line = /^FAILED: (.+)$/m.exec(stdout)?.[1];
+ if (line === undefined) return [];
+ const names = line.split("·").map((n) => n.trim()).filter(Boolean);
+ return names.length > 0 && names.every((n) => FAILED_STEP.test(n)) ? names : [];
+}
+
+const lastErrorLine = (stdout: string): string | undefined =>
+ stdout.split("\n").map((l) => l.trim()).filter((l) => /^(?:error|\w*Error):\s/.test(l)).at(-1);
+
 export function parkedProbeNames(outcome: string): string[] {
  const failed = parseFailedProbes(outcome);
  if (failed.length > 0) return failed;
@@ -296,12 +308,16 @@ const SUMMARY_LINE = 300;
 export function probeFailureSummary(stdout: string, exit: number): string[] {
  if (exit === 0) return [];
  const runs = parseFailedChecks(stdout);
- const names = [...new Set([...runs.keys(), ...parseFailedProbes(stdout)])];
+ const names = [...new Set([...runs.keys(), ...parseFailedProbes(stdout), ...parseFailedSteps(stdout)])];
  if (names.length === 0) {
   const unfinished = unfinishedProbes(stdout);
-  return unfinished.length > 0
-   ? [`stopped (exit ${exit}) before passing ${unfinished.slice(0, SUMMARY_PROBES).join(", ")}`.slice(0, SUMMARY_LINE)]
-   : [`names unavailable: the run (exit ${exit}) printed no failing probe names ranger reads`];
+  if (unfinished.length > 0) {
+   return [`stopped (exit ${exit}) before passing ${unfinished.slice(0, SUMMARY_PROBES).join(", ")}`.slice(0, SUMMARY_LINE)];
+  }
+  const error = lastErrorLine(stdout);
+  return error === undefined
+   ? [`names unavailable: the run (exit ${exit}) printed no failing probe names ranger reads`]
+   : [`names unavailable (exit ${exit}); last error: ${error}`.slice(0, SUMMARY_LINE)];
  }
  const lines = names.slice(0, SUMMARY_PROBES).map((name) => {
   const run = runs.get(name);
