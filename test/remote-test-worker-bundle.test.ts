@@ -1,33 +1,35 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { loadConfig, type RangerConfig, type RangerMapConfig } from "../src/config.ts";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
-import { bundlePrerequisites, containerWorkerRun, verifyReturnBundle, type ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
+import { bundlePrerequisites, containerWorkerRun, createSourceBundle, verifyReturnBundle, type ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
 
 const bot = { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" };
 const upstream = { name: "Upstream Dev", email: "dev@example.org" };
 const roots: string[] = [];
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });
 
-const env = (who: { name: string; email: string }) => ({
+const env = (who: { name: string; email: string }, overrides: Record<string, string> = {}) => ({
  PATH: process.env.PATH ?? "", HOME: "/nonexistent", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
  GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email,
+ ...overrides,
 });
-function git(cwd: string, args: string[], who = bot): string {
- const r = spawnSync("git", args, { cwd, env: env(who), encoding: "utf8" });
+function git(cwd: string, args: string[], who = bot, overrides: Record<string, string> = {}): string {
+ const r = spawnSync("git", args, { cwd, env: env(who, overrides), encoding: "utf8" });
  if (r.status !== 0) throw Error(`git ${args.join(" ")}: ${r.stderr}`);
  return r.stdout.trim();
 }
-function commit(cwd: string, file: string, who = bot): string {
+function commit(cwd: string, file: string, who = bot, overrides: Record<string, string> = {}): string {
  writeFileSync(join(cwd, file), `${file}\n`);
  git(cwd, ["add", file], who);
- git(cwd, ["commit", "-m", file], who);
+ git(cwd, ["commit", "-m", file], who, overrides);
  return git(cwd, ["rev-parse", "HEAD"]);
 }
-const tmp = () => { const d = mkdtempSync(join(tmpdir(), "bundle-test-")); roots.push(d); return d; }
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), "bundle-test-")); roots.push(d); return d; };
 
 function scene() {
  const root = tmp();
@@ -98,9 +100,7 @@ describe("return bundle verification", () => {
   const src = join(s.root, "src.bundle");
   git(s.worktree, ["bundle", "create", src, "HEAD"]);
   const c = container(s.root, src);
-  writeFileSync(join(c, "z"), "z");
-  git(c, ["add", "z"]);
-  spawnSync("git", ["commit", "-m", "z"], { cwd: c, env: { ...env(bot), GIT_COMMITTER_NAME: "other" } });
+  commit(c, "z", bot, { GIT_COMMITTER_NAME: "other" });
   const out = join(s.root, "out.bundle");
   bundle(c, out, `${s.recorded}..HEAD`);
   await expect(verifyReturnBundle({ worktree: s.worktree, bundlePath: out, recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot })).rejects.toMatchObject({ code: "author" });
@@ -139,18 +139,42 @@ describe("return bundle verification", () => {
  });
 });
 
+describe("source bundle cache", () => {
+ test("reuses the cached bundle for an unchanged tip and packs a moved tip only once", async () => {
+  const s = scene(), cache = join(s.root, "cache");
+  const first = join(s.root, "first.bundle"), again = join(s.root, "again.bundle");
+  await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: first, cacheDir: cache });
+  const packed = readdirSync(cache).filter(name => name.endsWith(".bundle"));
+  expect(packed).toHaveLength(1);
+  await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: again, cacheDir: cache });
+  expect(readdirSync(cache).filter(name => name.endsWith(".bundle"))).toEqual(packed);
+  expect(statSync(again).ino).toBe(statSync(join(cache, packed[0])).ino);
+  expect(await bundlePrerequisites(again)).toEqual([]);
+
+  commit(s.worktree, "moved");
+  const moved = join(s.root, "moved.bundle");
+  await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: moved, cacheDir: cache });
+  expect(readdirSync(cache).filter(name => name.endsWith(".bundle"))).toHaveLength(2);
+ });
+
+ test("refuses a fetched tip that is not the supervisor's origin ref", async () => {
+  const s = scene(), cache = join(s.root, "cache");
+  await expect(createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: "f".repeat(40), outPath: join(s.root, "x.bundle"), cacheDir: cache })).rejects.toThrow(/origin\/main/);
+ });
+});
+
 describe("container worker run", () => {
- const transport = (work: (c: string) => void): ContainerWorkerTransport & { saw: string[] } => {
+ const transport = (work: (c: string) => void, code = 0): ContainerWorkerTransport & { saw: string[] } => {
   const saw: string[] = [];
   return {
    saw,
-   async run({ sourceBundle, returnBundle }) {
+   async run({ sourceBundle, returnBundle, recordedBase }) {
     const root = tmp();
     const c = container(root, sourceBundle);
     saw.push(git(c, ["ls-remote", sourceBundle]));
     work(c);
-    git(c, ["bundle", "create", returnBundle, `${git(c, ["rev-parse", "HEAD~1"])}..HEAD`]);
-    return { code: 0, stdout: "ok", stderr: "" };
+    if (code === 0) git(c, ["bundle", "create", returnBundle, `${recordedBase}..HEAD`]);
+    return { code, stdout: code === 0 ? "ok" : "failed", stderr: "" };
    },
   };
  };
@@ -174,15 +198,54 @@ describe("container worker run", () => {
   expect(result.stderr).toContain("return bundle refused");
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
  });
+
+ test("a successful transport that writes no return bundle fails the pass", async () => {
+  const s = scene();
+  const t: ContainerWorkerTransport & { saw: string[] } = { saw: [], async run() { return { code: 0, stdout: "ok", stderr: "" }; } };
+  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
+  const result = await run("do it", {});
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("no return bundle");
+  expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
+ });
+
+ test("a directory in place of the return bundle fails the pass", async () => {
+  const s = scene();
+  const t: ContainerWorkerTransport & { saw: string[] } = { saw: [], async run({ returnBundle }) { mkdirSync(returnBundle); return { code: 0, stdout: "", stderr: "" }; } };
+  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
+  const result = await run("do it", {});
+  expect(result.code).toBe(1);
+  expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
+ });
 });
 
 describe("worker backend selection", () => {
  const local = async () => ({ code: 0, stdout: "", stderr: "" });
- const base = { config: {} as never, worktree: "/x", commitAuthor: undefined, workerRun: local };
+ function loaded(extra: string): { config: RangerConfig; map: RangerMapConfig } {
+  const dir = tmp();
+  writeFileSync(join(dir, "ranger.yaml"), `bot:\n  identity: ivy-agent\nmaps:\n  - repo: acme/widgets\n    root: 1\n${extra}`);
+  const { config } = loadConfig(join(dir, "ranger.yaml"), {});
+  const map = config.maps[0];
+  if (map === undefined) throw Error("fixture map is missing");
+  return { config, map };
+ }
+ const pass = { recordedBase: "a".repeat(40), fetchedBaseTip: null };
+
  test("defaults to the local worker", () => {
-  expect(workerRunFor({ ...base, map: {} as never }, { recordedBase: "a".repeat(40), fetchedBaseTip: null })).toBe(local);
+  const { config, map } = loaded("");
+  expect(map.workerBackend).toBeUndefined();
+  expect(workerRunFor({ map, config, worktree: "/x", commitAuthor: undefined, workerRun: local }, pass)).toBe(local);
  });
- test("an opted-in map with no container transport refuses instead of running locally", () => {
-  expect(() => workerRunFor({ ...base, map: { workerBackend: { kind: "container" } } as never }, { recordedBase: "a".repeat(40), fetchedBaseTip: null })).toThrow(GitSafetyError);
+
+ test("an opted-in map runs the container transport instead of the local worker", () => {
+  const { config, map } = loaded("    workerBackend:\n      kind: container\n      configFile: /private/worker.json\n      stateRoot: /private/state\n");
+  expect(map.workerBackend).toEqual({ kind: "container", configFile: "/private/worker.json", stateRoot: "/private/state" });
+  const run = workerRunFor({ map, config, worktree: "/x", commitAuthor: undefined, workerRun: local }, pass);
+  expect(run).not.toBe(local);
+ });
+
+ test("an opted-in map without a machine commit identity refuses instead of running locally", () => {
+  const { config, map } = loaded("    workerBackend:\n      kind: container\n      configFile: /private/worker.json\n      stateRoot: /private/state\n");
+  expect(() => workerRunFor({ map, config: { ...config, bot: {} }, worktree: "/x", commitAuthor: undefined, workerRun: local }, pass)).toThrow(GitSafetyError);
  });
 });

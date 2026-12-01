@@ -1,6 +1,6 @@
 # Container Codex commands and eligibility
 
-`src/remote-test/worker-codex.ts` supplies the Codex adapter for the container backend. The backend integration is slice S5 of node #550; this adapter does not activate a worker lane.
+`src/remote-test/worker-codex.ts` supplies the Codex adapter for the container backend. [The container worker backend](remote-test-worker-container.md) integrates it: it admits the pass against the project budget, builds this command and runs it behind the egress bridge. Activating the lane on the Clawbox stays the pilot checkpoint.
 
 `containerCodexCommandFor(config, bridgePort)` returns `codex exec --sandbox danger-full-access` with `approval_policy="never"` and no `--add-dir`. The outer container provides isolation. The model and reasoning effort use the same helper as local `workerCommandFor`.
 

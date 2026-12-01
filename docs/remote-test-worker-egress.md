@@ -1,6 +1,6 @@
 # Worker egress proxy and negative egress probe
 
-A bounded worker pass runs in a container with `--network=none`. Its only way out is a Unix socket the operator's proxy listens on, so the model credential never enters the container. `src/remote-test/worker-egress.ts` is that proxy, the in-container bridge and the receipt accounting; `src/remote-test/worker-probe.ts` is the probe that must pass before the worker starts. Nothing loads them from a CLI yet: the container worker backend wires them in a later slice. This page records the contract those callers must hold to.
+A bounded worker pass runs in a container with `--network=none`. Its only way out is a Unix socket the operator's proxy listens on, so the model credential never enters the container. `src/remote-test/worker-egress.ts` is that proxy, the in-container bridge and the receipt accounting; `src/remote-test/worker-probe.ts` is the probe that must pass before the worker starts. [The container worker backend](remote-test-worker-container.md) loads them: it starts this proxy, bind-mounts only its socket into the pass and runs the probe before the agent. This page records the contract that backend holds to.
 
 ## One upstream per substrate
 

@@ -105,6 +105,7 @@ import { captureViews, redactViewsReason, saveViewsRecord, viewsComment, viewsDi
 import { NEEDS_EYE_LABEL } from "./labels.ts";
 import { resolveSageReviewToken } from "./sage-auth.ts";
 import { containerWorkerRun, type ContainerWorkerTransport } from "./remote-test/worker-bundle.ts";
+import { createContainerWorkerTransport } from "./remote-test/worker-container.ts";
 import { createShadowTestBackend, measureShadowTests, runShadowMeasured } from "./remote-test/shadow.ts";
 import { assertTestEvidence, assertTestSource, createSshTestBackend, localTestBackend, runTestBackend, testCorrelationId, type TestBackend, type TestRequest, type TestResult } from "./remote-test/supervisor-backend.ts";
 
@@ -246,11 +247,12 @@ function testBackendFor(ctx: ImplementContext): TestBackend {
  return backend;
 }
 export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "worktree" | "commitAuthor" | "workerRun" | "workerTransport">, pass: { recordedBase: string; fetchedBaseTip: string | null }): WorkerRun {
- if (ctx.map.workerBackend?.kind !== "container") return ctx.workerRun;
- if (ctx.workerTransport === undefined) throw new GitSafetyError("container worker map has no container transport; no local fallback");
+ const selection = ctx.map.workerBackend;
+ if (selection === undefined) return ctx.workerRun;
  const author = commitAuthorFor(ctx.config, ctx.map.repo, ctx.commitAuthor);
  if (author === undefined) throw new GitSafetyError("container worker map has no machine commit identity to check the return bundle against");
- return containerWorkerRun({ worktree: ctx.worktree, base: ctx.map.base, author, transport: ctx.workerTransport, ...pass });
+ const transport = ctx.workerTransport ?? createContainerWorkerTransport(selection, { config: ctx.config });
+ return containerWorkerRun({ worktree: ctx.worktree, base: ctx.map.base, author, transport, cacheDir: join(selection.stateRoot, "source-bundles"), ...pass });
 }
 function remoteTests(ctx: ImplementContext): boolean { return testBackendFor(ctx).kind === "ssh"; }
 function testRequest(ctx: ImplementContext, sha: string): TestRequest {
