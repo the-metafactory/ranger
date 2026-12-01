@@ -4,7 +4,7 @@ import { mkdir, open, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import type { RangerConfig, RangerMapConfig } from "../config.ts";
-import { runCmd, type RunResult } from "../exec.ts";
+import { runCmd } from "../exec.ts";
 import { privateOperatorPath } from "./baseline.ts";
 import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
 import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
@@ -14,7 +14,7 @@ import { OpenAIProjectIdSchema, WORKER_USER } from "./worker-contract.ts";
 import { containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
 import { bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
 import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus } from "./worker-probe.ts";
-import type { CommitIdentity, ContainerWorkerTransport } from "./worker-bundle.ts";
+import type { CommitIdentity, ContainerWorkerTransport, ContainerWorkerTransportResult } from "./worker-bundle.ts";
 
 export const WORKER_RESULT_MARKER = "RANGER_WORKER_RESULT";
 export const WORKER_BRIDGE_PORT = 45123;
@@ -51,9 +51,31 @@ export interface ContainerWorkerOptions {
 const WorkerOutcomeSchema = z.object({
  status: z.enum(["ran", "infra_failed"]),
  exitCode: z.number().int().min(0).max(255).nullish(),
+ head: z.string().regex(/^[0-9a-f]{40}$/).nullish(),
  reason: z.string().max(512).optional(),
  probe: z.unknown().optional(),
 }).strict();
+type WorkerOutcome = z.infer<typeof WorkerOutcomeSchema>;
+
+interface EngineState { Status?: unknown; ExitCode?: unknown; OOMKilled?: unknown }
+
+function workerReport(stdout: string): WorkerOutcome | null {
+ const line = stdout.split("\n").reverse().find(candidate => candidate.startsWith(WORKER_RESULT_MARKER));
+ if (line === undefined) return null;
+ return WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()));
+}
+
+function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string): ContainerWorkerTransportResult {
+ const fail = (detail: string): ContainerWorkerTransportResult => ({ code: 1, stdout, stderr: `${stderr}\n${detail}`.trim() });
+ if (state?.OOMKilled === true) return fail("container worker was OOM-killed");
+ if (state?.Status !== "exited" && state?.Status !== "stopped") return fail("container worker did not exit");
+ const reported = workerReport(stdout);
+ if (reported?.status === "infra_failed") return fail(`container worker infra_failed: ${reported.reason ?? "unspecified"}`);
+ if (state.ExitCode !== 0) return fail(`container worker exited ${String(state.ExitCode)}${reported?.reason === undefined ? "" : `: ${reported.reason}`}`);
+ if (reported === null) return fail("container worker printed no result");
+ if (egressProbeStatus(reported.probe) !== "ready") return fail("container egress probe is not ready");
+ return { code: reported.exitCode ?? 1, stdout, stderr, ...(typeof reported.head === "string" ? { workerHead: reported.head } : {}) };
+}
 
 function message(error: unknown): string {
  return error instanceof Error ? error.message : String(error);
@@ -169,8 +191,12 @@ const run = async () => {
   const prompt = await Bun.file(${JSON.stringify(containerPath("prompt.txt"))}).text();
   const worker = spawn([...${JSON.stringify(input.agentArgv)}, prompt], "/work/repo");
   const [exitCode] = await Promise.all([worker.exited, pipe(worker.stdout, process.stdout), pipe(worker.stderr, process.stderr)]);
-  if (exitCode === 0) await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
-  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, probe: { agent: "codex", checks } }) + "\\n");
+  let head = null;
+  if (exitCode === 0) {
+   head = await git("/work/repo", ["rev-parse", "HEAD"]);
+   if (head !== ${JSON.stringify(input.recordedBase)}) await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
+  }
+  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, probe: { agent: "codex", checks } }) + "\\n");
  } finally { bridge.kill(); }
 };
 run().catch(async (error) => { await fail(message(error)); });
@@ -211,7 +237,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     return result.stdout;
    };
    let container: string | null = null;
-   let outcome: RunResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
+   let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
    let cleanupFailure: string | null = null;
    try {
     const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
@@ -251,20 +277,8 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      logBytes += chunk.byteLength;
     });
     const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
-    const state = (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: { Status?: unknown; ExitCode?: unknown; OOMKilled?: unknown } }[])[0]?.State;
-    if (state?.OOMKilled === true) outcome = { code: 1, stdout, stderr: `${stderr}\ncontainer worker was OOM-killed`.trim() };
-    else if (state?.Status !== "exited" && state?.Status !== "stopped") outcome = { code: 1, stdout, stderr: `${stderr}\ncontainer worker did not exit`.trim() };
-    else if (state.ExitCode !== 0) outcome = { code: 1, stdout, stderr: `${stderr}\ncontainer worker exited ${String(state.ExitCode)}`.trim() };
-    else {
-     const line = stdout.split("\n").reverse().find(candidate => candidate.startsWith(WORKER_RESULT_MARKER));
-     if (line === undefined) outcome = { code: 1, stdout, stderr: `${stderr}\ncontainer worker printed no result`.trim() };
-     else {
-      const reported = WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()));
-      if (reported.status === "infra_failed") outcome = { code: 1, stdout, stderr: `${stderr}\ncontainer worker infra_failed: ${reported.reason ?? "unspecified"}`.trim() };
-      else if (egressProbeStatus(reported.probe) !== "ready") outcome = { code: 1, stdout, stderr: `${stderr}\ncontainer egress probe is not ready`.trim() };
-      else outcome = { code: reported.exitCode ?? 1, stdout, stderr };
-     }
-    }
+    const state = (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
+    outcome = classifyOutcome(state, stdout, stderr);
    } catch (error) {
     outcome = { code: 1, stdout: outcome.stdout, stderr: `container worker failed: ${message(error)}` };
    } finally {

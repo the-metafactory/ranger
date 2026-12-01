@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, link, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { copyFile, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { safeGit } from "../git-ops.ts";
@@ -19,8 +20,12 @@ export class ReturnBundleRefusal extends Error {
  }
 }
 
+export interface ContainerWorkerTransportResult extends RunResult {
+ workerHead?: string;
+}
+
 export interface ContainerWorkerTransport {
- run(input: { prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<RunResult>;
+ run(input: { prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<ContainerWorkerTransportResult>;
 }
 
 export interface ContainerWorkerPass {
@@ -56,15 +61,23 @@ async function isFile(path: string): Promise<boolean> {
  }
 }
 
-async function publishBundle(source: string, destination: string): Promise<void> {
- await rm(destination, { force: true });
- try {
-  await link(source, destination);
+async function sha256File(path: string): Promise<string> {
+ const hash = createHash("sha256");
+ for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+ return hash.digest("hex");
+}
+
+async function cachedBundle(input: { worktree: string; cacheDir: string; key: string }): Promise<string | null> {
+ const prefix = `source-${input.key}-`;
+ const suffix = ".bundle";
+ for (const entry of await readdir(input.cacheDir, { withFileTypes: true })) {
+  if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.endsWith(suffix)) continue;
+  const path = join(input.cacheDir, entry.name);
+  if (await sha256File(path) !== entry.name.slice(prefix.length, -suffix.length)) continue;
+  if ((await git(input.worktree, ["bundle", "verify", path])).code !== 0) continue;
+  return path;
  }
- catch (error) {
-  if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-  await copyFile(source, destination);
- }
+ return null;
 }
 
 async function pruneCache(dir: string): Promise<void> {
@@ -94,9 +107,9 @@ export async function createSourceBundle(input: { worktree: string; base: string
  const head = await revParse(input.worktree, "HEAD");
  if (head === null) throw Error("worktree HEAD is not a commit");
  const key = createHash("sha256").update(JSON.stringify([head, input.fetchedBaseTip, input.base])).digest("hex");
- const cached = join(input.cacheDir, `source-${key}.bundle`);
- if (await isFile(cached) && (await git(input.worktree, ["bundle", "verify", cached])).code === 0) {
-  await publishBundle(cached, input.outPath);
+ const cached = await cachedBundle({ worktree: input.worktree, cacheDir: input.cacheDir, key });
+ if (cached !== null) {
+  await copyFile(cached, input.outPath);
   return;
  }
  const temporary = join(input.cacheDir, `source-pending-${randomUUID()}.bundle`);
@@ -104,12 +117,13 @@ export async function createSourceBundle(input: { worktree: string; base: string
   await build(temporary);
   if ((await git(input.worktree, ["bundle", "verify", temporary])).code !== 0) throw Error("source bundle does not verify");
   if (await revParse(input.worktree, "HEAD") !== head) throw Error("worktree HEAD moved while the source bundle was built");
-  await rename(temporary, cached);
+  const packed = join(input.cacheDir, `source-${key}-${await sha256File(temporary)}.bundle`);
+  await rename(temporary, packed);
+  await copyFile(packed, input.outPath);
  }
  finally {
   await rm(temporary, { force: true });
  }
- await publishBundle(cached, input.outPath);
  await pruneCache(input.cacheDir);
 }
 
@@ -196,11 +210,14 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    const result = await pass.transport.run({ prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
    const failed = (detail: string): RunResult => ({ ...result, code: 1, stderr: `${result.stderr}\n${detail}`.trim() });
    if (result.code !== 0) return result;
-   if (!await isFile(returnBundle)) return failed("return bundle refused: the container reported success and wrote no return bundle");
    const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);
    try {
     const head = await revParse(pass.worktree, "HEAD");
     if (head !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+    if (!await isFile(returnBundle)) {
+     if (result.workerHead === pass.recordedBase) return result;
+     throw new ReturnBundleRefusal("apply", "the container reported success and wrote no return bundle");
+    }
     const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
     const merged = await git(pass.worktree, ["merge", "--ff-only", tip]);
     if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -148,13 +148,30 @@ describe("source bundle cache", () => {
   expect(packed).toHaveLength(1);
   await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: again, cacheDir: cache });
   expect(readdirSync(cache).filter(name => name.endsWith(".bundle"))).toEqual(packed);
-  expect(statSync(again).ino).toBe(statSync(join(cache, packed[0])).ino);
+  const [cached] = packed;
+  if (cached === undefined) throw Error("the cache holds no bundle");
+  expect(statSync(again).ino).not.toBe(statSync(join(cache, cached)).ino);
+  expect(readFileSync(again)).toEqual(readFileSync(join(cache, cached)));
   expect(await bundlePrerequisites(again)).toEqual([]);
 
   commit(s.worktree, "moved");
   const moved = join(s.root, "moved.bundle");
   await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: moved, cacheDir: cache });
   expect(readdirSync(cache).filter(name => name.endsWith(".bundle"))).toHaveLength(2);
+ });
+
+ test("rebuilds a cached bundle whose bytes no longer match the digest in its name", async () => {
+  const s = scene(), cache = join(s.root, "cache");
+  await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: join(s.root, "first.bundle"), cacheDir: cache });
+  const [packed] = readdirSync(cache).filter(name => name.endsWith(".bundle"));
+  if (packed === undefined) throw Error("the cache holds no bundle");
+  writeFileSync(join(cache, packed), "tampered");
+  const again = join(s.root, "again.bundle");
+  await createSourceBundle({ worktree: s.worktree, base: "main", fetchedBaseTip: s.a, outPath: again, cacheDir: cache });
+  expect(readFileSync(again)).not.toEqual(Buffer.from("tampered"));
+  git(s.worktree, ["bundle", "verify", again]);
+  expect(readdirSync(cache).filter(name => name.endsWith(".bundle"))).toEqual([packed]);
+  expect(readFileSync(join(cache, packed))).toEqual(readFileSync(again));
  });
 
  test("refuses a fetched tip that is not the supervisor's origin ref", async () => {
@@ -196,6 +213,25 @@ describe("container worker run", () => {
   const result = await run("do it", {});
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("return bundle refused");
+  expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
+ });
+
+ test("a pass that commits nothing succeeds without a return bundle", async () => {
+  const s = scene();
+  const t: ContainerWorkerTransport = { async run() { return { code: 0, stdout: "ok", stderr: "", workerHead: s.recorded }; } };
+  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
+  const result = await run("do it", {});
+  expect(result.code).toBe(0);
+  expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
+ });
+
+ test("a worker head above the recorded base without a bundle fails the pass", async () => {
+  const s = scene();
+  const t: ContainerWorkerTransport = { async run() { return { code: 0, stdout: "ok", stderr: "", workerHead: "c".repeat(40) }; } };
+  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
+  const result = await run("do it", {});
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("no return bundle");
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
  });
 

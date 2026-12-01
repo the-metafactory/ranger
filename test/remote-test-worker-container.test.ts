@@ -11,6 +11,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 const tmp = () => { const dir = mkdtempSync(join(tmpdir(), "worker-container-")); roots.push(dir); return dir; };
 
 const NOW = 1_900_000_000_000;
+const RECORDED_BASE = "b".repeat(40);
 const DIGEST = "sha256:" + "a".repeat(64);
 const IMAGE = `localhost/worker@${DIGEST}`;
 
@@ -22,16 +23,20 @@ function config(): RangerConfig {
 
 const budget = () => ({ projectId: "proj_worker", hardLimitEnforced: true, limitUsd: 20, spentUsd: 4, readAt: NOW, periodStart: NOW - 86_400_000, resetsAt: NOW + 86_400_000 });
 
+interface EngineState { Status?: string; ExitCode?: number; OOMKilled?: boolean }
+
 interface Rig {
  root: string;
  selection: ContainerWorkerSelection;
  calls: string[][];
  work: string;
  setMarker: (marker: string | null) => void;
+ setStartFailure: (failure: boolean) => void;
+ setState: (state: EngineState) => void;
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: () => Promise<{ code: number; stdout: string; stderr: string }>;
+ run: () => Promise<{ code: number; stdout: string; stderr: string; workerHead?: string }>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -52,7 +57,9 @@ function rig(privateConfig: Record<string, unknown> = {}): Rig {
  mkdirSync(work, { mode: 0o700 });
  writeFileSync(join(work, "source.bundle"), "bundle");
  const calls: string[][] = [];
- let marker: string | null = `${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, probe: readyProbe() })}`;
+ let marker: string | null = `${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe() })}`;
+ let startFailure = false;
+ let state: EngineState = { Status: "exited", ExitCode: 0, OOMKilled: false };
  let mounts: { Type: string; Source?: string; Destination?: string }[] = [];
  let digest = DIGEST;
  const launcher: ExecutorLauncher = async (argv) => {
@@ -72,20 +79,24 @@ function rig(privateConfig: Record<string, unknown> = {}): Rig {
    mounts.push({ Type: "tmpfs", Destination: "/tmp" });
    return { code: 0, stdout: "c".repeat(64) };
   }
-  if (command === "inspect") return { code: 0, stdout: JSON.stringify([{ Mounts: mounts, State: { Status: "exited", ExitCode: 0, OOMKilled: false } }]) };
+  if (command === "inspect") return { code: 0, stdout: JSON.stringify([{ Mounts: mounts, State: state }]) };
   if (command === "start") {
-   if (marker === null) return { code: 1, stdout: "", logsAvailable: true };
-   return { code: 0, stdout: `worker output\n${marker}\n`, logsAvailable: true };
+   if (startFailure) return { code: 1, stdout: "", logsAvailable: true };
+   return { code: 0, stdout: marker === null ? "worker output\n" : `worker output\n${marker}\n`, logsAvailable: true };
   }
   return { code: 0, stdout: "" };
  };
  const selection: ContainerWorkerSelection = { kind: "container", configFile, stateRoot: join(secrets, "state") };
  const run = () => createContainerWorkerTransport(selection, { config: config(), launcher, now: () => NOW }).run({
   prompt: "do the node", sourceBundle: join(work, "source.bundle"), returnBundle: join(work, "out.bundle"), base: "main",
-  recordedBase: "b".repeat(40), fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
+  recordedBase: RECORDED_BASE, fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
  });
  return { root, selection, calls, work, launcher, run,
-  setMarker: (value) => { marker = value; }, setMounts: (value) => { mounts = value; }, setDigest: (value) => { digest = value; } };
+  setMarker: (value) => { marker = value; },
+  setStartFailure: (value) => { startFailure = value; },
+  setState: (value) => { state = value; },
+  setMounts: (value) => { mounts = value; },
+  setDigest: (value) => { digest = value; } };
 }
 
 function readyProbe() {
@@ -105,6 +116,18 @@ describe("container worker program", () => {
   expect(program).toContain(JSON.stringify(`${"b".repeat(40)}..HEAD`));
   expect(program).toContain("refs/remotes/origin/main");
   expect(program).toContain(JSON.stringify("a".repeat(40)));
+ });
+
+ test("the program bundles only a moved head and reports the head it reached", () => {
+  const program = workerContainerProgram({
+   sourceFile: "source.bundle", returnFile: "out.bundle", base: "main", recordedBase: "b".repeat(40), fetchedBaseTip: null,
+   author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, agentArgv: ["codex", "exec"],
+   env: { PATH: "/usr/bin", HOME: "/tmp" }, model: "gpt-5",
+  });
+  const line = program.split("\n").find(candidate => candidate.includes('["bundle", "create"'));
+  expect(line?.trim().startsWith(`if (head !== ${JSON.stringify("b".repeat(40))})`)).toBe(true);
+  expect(program).toContain("head = await git(\"/work/repo\", [\"rev-parse\", \"HEAD\"])");
+  expect(program).toContain('{ status: "ran", exitCode, head, probe:');
  });
 
  test("the program materializes the base ref only when the supervisor fetched a tip", () => {
@@ -139,15 +162,50 @@ describe("container worker transport", () => {
   expect(f.calls.some(call => call[1] === "rm" && call.includes("--force"))).toBe(true);
   expect(existsSync(join(f.root, "private", "egress"))).toBe(true);
   expect(f.calls.filter(call => call[1] === "rm")).toHaveLength(1);
+  expect(result.workerHead).toBe(RECORDED_BASE);
  });
 
- test("fails the pass when the container worker is OOM-killed or exits without a result", async () => {
+ test("fails the pass when the engine start fails", async () => {
   const f = rig();
-  f.setMarker(null);
+  f.setStartFailure(true);
   const result = await f.run();
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("container engine start");
   expect(f.calls.some(call => call[1] === "rm")).toBe(true);
+ });
+
+ test("fails the pass when the container worker was OOM-killed", async () => {
+  const f = rig();
+  f.setState({ Status: "exited", ExitCode: 137, OOMKilled: true });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("OOM-killed");
+ });
+
+ test("fails the pass when the container worker printed no result", async () => {
+  const f = rig();
+  f.setMarker(null);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("printed no result");
+ });
+
+ test("reports the in-container reason when the container exits non-zero", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "infra_failed", reason: "checkout does not match the recorded base" })}`);
+  f.setState({ Status: "exited", ExitCode: 3, OOMKilled: false });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("checkout does not match the recorded base");
+ });
+
+ test("reports the container exit code and the reason a failed worker report carries", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 1, head: RECORDED_BASE, reason: "agent gave up", probe: readyProbe() })}`);
+  f.setState({ Status: "exited", ExitCode: 1, OOMKilled: false });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("agent gave up");
  });
 
  test("refuses a container that adds a mount the worker pass never asked for", async () => {
