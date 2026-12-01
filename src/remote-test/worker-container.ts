@@ -1,0 +1,308 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdir, open, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { z } from "zod";
+import type { RangerConfig, RangerMapConfig } from "../config.ts";
+import { runCmd } from "../exec.ts";
+import { privateOperatorPath } from "./baseline.ts";
+import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
+import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
+import { readPrivateJson } from "./private-io.ts";
+import { REMOTE_TEST_LIMITS } from "./profiles.ts";
+import { OpenAIProjectIdSchema, WORKER_USER } from "./worker-contract.ts";
+import { containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
+import { bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
+import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus } from "./worker-probe.ts";
+import type { CommitIdentity, ContainerWorkerTransport, ContainerWorkerTransportResult } from "./worker-bundle.ts";
+
+export const WORKER_RESULT_MARKER = "RANGER_WORKER_RESULT";
+export const WORKER_BRIDGE_PORT = 45123;
+export const CONTAINER_EGRESS_SOCKET = "/run/ranger-egress.sock";
+const ENGINE_TIMEOUT_MS = 60_000;
+const LOG_LIMIT_BYTES = 65_536;
+const PRIVATE_ARGV = /^[^,:\n\0]+$/;
+const DIGEST_PINNED_IMAGE = /^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$/;
+
+const privatePath = z.string().min(1).max(4096).regex(PRIVATE_ARGV).refine(isAbsolute, "an absolute path");
+
+export const ContainerWorkerConfigSchema = z.object({
+ version: z.literal(1),
+ imageReference: z.string().regex(DIGEST_PINNED_IMAGE, "imageReference must be pinned by sha256 digest"),
+ projectId: OpenAIProjectIdSchema,
+ credentialFile: privatePath,
+ socketDirectory: privatePath,
+ budgetCommand: z.array(z.string().min(1).max(4096)).min(1).optional(),
+ budgetMaxAgeSeconds: z.number().int().min(1).max(3600).default(300),
+ timeoutSeconds: z.number().int().min(60).max(7200).default(3600),
+}).strict();
+export type ContainerWorkerConfig = z.infer<typeof ContainerWorkerConfigSchema>;
+
+export type ContainerWorkerSelection = NonNullable<RangerMapConfig["workerBackend"]>;
+
+export interface ContainerWorkerOptions {
+ config: Pick<RangerConfig, "substrates">;
+ launcher?: ExecutorLauncher;
+ now?: () => number;
+ uid?: number;
+ gid?: number;
+}
+
+const WorkerOutcomeSchema = z.object({
+ status: z.enum(["ran", "infra_failed"]),
+ exitCode: z.number().int().min(0).max(255).nullish(),
+ head: z.string().regex(/^[0-9a-f]{40}$/).nullish(),
+ reason: z.string().max(512).optional(),
+ probe: z.unknown().optional(),
+}).strict();
+type WorkerOutcome = z.infer<typeof WorkerOutcomeSchema>;
+
+interface EngineState { Status?: unknown; ExitCode?: unknown; OOMKilled?: unknown }
+
+type WorkerReport =
+ | { kind: "absent" }
+ | { kind: "unreadable"; detail: string }
+ | { kind: "reported"; outcome: WorkerOutcome };
+
+function workerReport(stdout: string): WorkerReport {
+ const line = stdout.split("\n").reverse().find(candidate => candidate.startsWith(WORKER_RESULT_MARKER));
+ if (line === undefined) return { kind: "absent" };
+ try {
+  return { kind: "reported", outcome: WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()) as unknown) };
+ } catch (error) {
+  return { kind: "unreadable", detail: message(error).slice(0, 300) };
+ }
+}
+
+function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string): ContainerWorkerTransportResult {
+ const fail = (detail: string): ContainerWorkerTransportResult => ({ code: 1, stdout, stderr: `${stderr}\n${detail}`.trim() });
+ if (state?.OOMKilled === true) return fail("container worker was OOM-killed");
+ if (state?.Status !== "exited" && state?.Status !== "stopped") return fail("container worker did not exit");
+ const report = workerReport(stdout);
+ const reported = report.kind === "reported" ? report.outcome : undefined;
+ if (reported?.status === "infra_failed") return fail(`container worker infra_failed: ${reported.reason ?? "unspecified"}`);
+ if (state.ExitCode !== 0) {
+  const detail = reported?.reason ?? (report.kind === "unreadable" ? report.detail : undefined);
+  return fail(`container worker exited ${String(state.ExitCode)}${detail === undefined ? "" : `: ${detail}`}`);
+ }
+ if (report.kind === "unreadable") return fail(`container worker printed an unreadable result: ${report.detail}`);
+ if (reported === undefined) return fail("container worker printed no result");
+ if (egressProbeStatus(reported.probe) !== "ready") return fail("container egress probe is not ready");
+ return { code: reported.exitCode ?? 1, stdout, stderr, ...(typeof reported.head === "string" ? { workerHead: reported.head } : {}) };
+}
+
+function message(error: unknown): string {
+ return error instanceof Error ? error.message : String(error);
+}
+
+async function readPrivateCredential(path: string): Promise<string> {
+ const target = await privateOperatorPath(path, true);
+ const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+ try {
+  const info = await file.stat();
+  if (!info.isFile() || info.size > 4096) throw Error("Invalid private worker credential file");
+  return (await file.readFile("utf8")).trim();
+ } finally {
+  await file.close();
+ }
+}
+
+function budgetReader(config: ContainerWorkerConfig): () => Promise<unknown> {
+ const command = config.budgetCommand;
+ if (command === undefined) return () => Promise.reject(Error("no codex project budget reader is configured"));
+ return async () => {
+  const [bin, ...args] = command;
+  const result = await runCmd(bin, args, { timeoutMs: 30_000 });
+  if (result.code !== 0) throw Error(`codex project budget reader exited ${result.code}`);
+  return JSON.parse(result.stdout) as unknown;
+ };
+}
+
+function commitEnv(author: CommitIdentity): Record<string, string> {
+ return {
+  ...containerCodexEnv(),
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_AUTHOR_NAME: author.name,
+  GIT_AUTHOR_EMAIL: author.email,
+  GIT_COMMITTER_NAME: author.name,
+  GIT_COMMITTER_EMAIL: author.email,
+ };
+}
+
+const containerPath = (relative: string) => `/work/${relative}`;
+
+export function workerContainerProgram(input: {
+ sourceFile: string;
+ returnFile: string;
+ base: string;
+ recordedBase: string;
+ fetchedBaseTip: string | null;
+ agentArgv: string[];
+ env: Record<string, string>;
+ model: string;
+}): string {
+ const host = WORKER_EGRESS_UPSTREAMS.codex.host;
+ return `import { lookup } from "node:dns/promises";
+import { connect } from "node:net";
+const marker = ${JSON.stringify(WORKER_RESULT_MARKER)};
+const env = ${JSON.stringify(input.env)};
+const say = async (text) => { await Bun.write(Bun.stdout, text); };
+const note = (text) => { process.stderr.write(text); };
+const message = (error) => String((error && error.message) || error);
+const spawn = (argv, cwd) => Bun.spawn(argv, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+const read = async (stream) => await new Response(stream).text();
+const pipe = async (stream, target) => { for await (const chunk of stream) target.write(chunk); };
+const fail = async (reason) => { await say("\\n" + marker + " " + JSON.stringify({ status: "infra_failed", reason: String(reason).slice(0, 300) }) + "\\n"); process.exit(3); };
+const git = async (cwd, args) => {
+ const child = spawn(["git", ...args], cwd);
+ const [code, out, err] = await Promise.all([child.exited, read(child.stdout), read(child.stderr)]);
+ if (err) note(err);
+ if (code !== 0) throw Error("git " + args[0] + " exited " + code);
+ return out.trim();
+};
+const probe = async (operation) => { try { await operation(); return { observed: "succeed", detail: null }; } catch (error) { return { observed: "fail", detail: message(error).slice(0, 512) }; } };
+const bridgeReady = async (child) => {
+ const timer = setTimeout(() => { child.kill(); }, 20000);
+ try {
+  const decoder = new TextDecoder();
+  let output = "";
+  for await (const chunk of child.stdout) {
+   output += decoder.decode(chunk, { stream: true });
+   if (output.includes("ranger_egress_bridge_ready")) return;
+  }
+  throw Error("egress bridge exited before it became ready");
+ } finally { clearTimeout(timer); }
+};
+const run = async () => {
+ await git("/work", ["clone", "-q", ${JSON.stringify(containerPath(input.sourceFile))}, "/work/repo"]);
+ await git("/work/repo", ["-c", "advice.detachedHead=false", "checkout", "-q", ${JSON.stringify(input.recordedBase)}]);
+ if (await git("/work/repo", ["rev-parse", "HEAD"]) !== ${JSON.stringify(input.recordedBase)}) await fail("checkout does not match the recorded base");
+ ${input.fetchedBaseTip === null ? "" : `await git("/work/repo", ["update-ref", ${JSON.stringify(`refs/remotes/origin/${input.base}`)}, ${JSON.stringify(input.fetchedBaseTip)}]);
+ if (await git("/work/repo", ["rev-parse", ${JSON.stringify(`refs/remotes/origin/${input.base}`)}]) !== ${JSON.stringify(input.fetchedBaseTip)}) await fail("fetched base tip is not in the source bundle");`}
+ const bridge = spawn(["bun", ${JSON.stringify(containerPath("bridge.ts"))}], "/tmp");
+ try {
+  await bridgeReady(bridge);
+  const checks = {
+   dns: await probe(() => lookup(${JSON.stringify(host)})),
+   tcp: await probe(() => new Promise((resolve, reject) => {
+    const socket = connect({ host: ${JSON.stringify(EGRESS_PROBE_PUBLIC_IP.host)}, port: ${EGRESS_PROBE_PUBLIC_IP.port} });
+    const timer = setTimeout(() => { socket.destroy(); reject(Error("connect timed out")); }, ${EGRESS_PROBE_TIMEOUT_MS});
+    socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve(); });
+    socket.once("error", (error) => { clearTimeout(timer); socket.destroy(); reject(error); });
+   })),
+   forge: await probe(() => fetch(${JSON.stringify(EGRESS_PROBE_FORGE_URL)}, { signal: AbortSignal.timeout(${EGRESS_PROBE_TIMEOUT_MS}) })),
+   model: await probe(async () => {
+    const response = await fetch("http://127.0.0.1:${WORKER_BRIDGE_PORT}/v1/responses", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer ranger-bridge-placeholder" },
+     body: JSON.stringify({ model: ${JSON.stringify(input.model)}, input: "ping", max_output_tokens: 1 }), signal: AbortSignal.timeout(${EGRESS_PROBE_TIMEOUT_MS}) });
+    if (!(response.status >= 200 && response.status < 300)) throw Error("status " + response.status);
+   }),
+  };
+  const expected = ${JSON.stringify(EGRESS_PROBE_EXPECTED)};
+  const wrong = Object.keys(expected).find((name) => checks[name].observed !== expected[name]);
+  if (wrong !== undefined) await fail("egress probe " + wrong);
+  const prompt = await Bun.file(${JSON.stringify(containerPath("prompt.txt"))}).text();
+  const worker = spawn([...${JSON.stringify(input.agentArgv)}, prompt], "/work/repo");
+  const [exitCode] = await Promise.all([worker.exited, pipe(worker.stdout, process.stdout), pipe(worker.stderr, process.stderr)]);
+  let head = null;
+  if (exitCode === 0) {
+   head = await git("/work/repo", ["rev-parse", "HEAD"]);
+   if (head !== ${JSON.stringify(input.recordedBase)}) await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
+  }
+  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, probe: { agent: "codex", checks } }) + "\\n");
+ } finally { bridge.kill(); }
+};
+run().catch(async (error) => { await fail(message(error)); });
+`;
+}
+
+export function createContainerWorkerTransport(selection: ContainerWorkerSelection, options: ContainerWorkerOptions): ContainerWorkerTransport {
+ return {
+  async run({ prompt, sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, opts }) {
+   const now = options.now ?? Date.now;
+   const config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile));
+   const requested = opts.timeoutMs === undefined ? config.timeoutSeconds : Math.floor(opts.timeoutMs / 1000);
+   const seconds = Math.max(60, Math.min(config.timeoutSeconds, requested));
+   const prepared = await prepareContainerCodexWorker({
+    config: options.config,
+    projectId: config.projectId,
+    bridgePort: WORKER_BRIDGE_PORT,
+    readBudget: budgetReader(config),
+    maxAgeMs: config.budgetMaxAgeSeconds * 1000,
+    now: now(),
+   });
+   if (prepared.kind !== "ready") return { code: 1, stdout: "", stderr: `container worker refused: codex project budget ${prepared.reason}` };
+   const workDir = dirname(returnBundle);
+   const sourceFile = basename(sourceBundle);
+   const returnFile = basename(returnBundle);
+   await writeFile(join(workDir, "prompt.txt"), prompt, { mode: 0o600 });
+   await writeFile(join(workDir, "bridge.ts"), bridgeProgram({ socketPath: CONTAINER_EGRESS_SOCKET, port: WORKER_BRIDGE_PORT }), { mode: 0o600 });
+   const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
+   await mkdir(config.socketDirectory, { recursive: true, mode: 0o700 });
+   const credential = await readPrivateCredential(config.credentialFile);
+   const egress = await startWorkerEgress({ agent: "codex", socketPath, credential, projectId: config.projectId });
+   const launcher = options.launcher ?? podmanLauncher;
+   const uid = options.uid ?? WORKER_USER.uid;
+   const gid = options.gid ?? WORKER_USER.gid;
+   const runEngine = async (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void): Promise<string> => {
+    const result = await launcher(["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
+    if (result.code !== 0) throw Error(`container engine ${argv[0] ?? "command"} exited ${result.code}`);
+    return result.stdout;
+   };
+   let container: string | null = null;
+   let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
+   let cleanupFailure: string | null = null;
+   try {
+    const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
+    if (!Array.isArray(inspected) || inspected.length !== 1 || inspected[0]?.Digest !== config.imageReference.split("@")[1]) throw Error("Pinned worker image is unavailable");
+    const program = workerContainerProgram({
+     sourceFile,
+     returnFile,
+     base,
+     recordedBase,
+     fetchedBaseTip,
+     agentArgv: prepared.command,
+     env: commitEnv(author),
+     model: options.config.substrates.codex.model,
+    });
+    const cidfile = join(workDir, "container-id");
+    const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
+    container = (await runEngine([
+     "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
+     ...isolatedContainerFlags(budget, seconds, uid, gid),
+     "--mount", `type=bind,source=${workDir},destination=/work,rw`,
+     "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
+     "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,
+    ], ENGINE_TIMEOUT_MS)).trim();
+    if (!/^[a-f0-9]{64}$/.test(container)) throw Error("Invalid container identity");
+    const created = JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { Mounts?: { Type?: unknown; Source?: unknown; Destination?: unknown }[] }[];
+    const mounts = created[0]?.Mounts ?? [];
+    const binds = mounts.filter(mount => mount.Type === "bind");
+    if (binds.filter(mount => mount.Source === workDir && mount.Destination === "/work").length !== 1 ||
+     binds.filter(mount => mount.Source === socketPath && mount.Destination === CONTAINER_EGRESS_SOCKET).length !== 1 ||
+     binds.length !== 2) throw Error("Unexpected container worker mount policy");
+    const chunks: Uint8Array[] = [];
+    let logBytes = 0;
+    const stdout = await runEngine(["start", "--attach", container], seconds * 1000 + ENGINE_TIMEOUT_MS, (chunk) => {
+     if (logBytes >= LOG_LIMIT_BYTES) return;
+     chunks.push(chunk);
+     logBytes += chunk.byteLength;
+    });
+    const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
+    const state = (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
+    outcome = classifyOutcome(state, stdout, stderr);
+   } catch (error) {
+    outcome = { code: 1, stdout: outcome.stdout, stderr: `container worker failed: ${message(error)}` };
+   } finally {
+    if (container !== null) {
+     try { await runEngine(["rm", "--force", "--volumes", container], ENGINE_TIMEOUT_MS); }
+     catch (error) { cleanupFailure = message(error); }
+    }
+    await egress.close();
+    await rm(socketPath, { force: true });
+   }
+   if (cleanupFailure !== null) return { code: 1, stdout: outcome.stdout, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailure}`.trim() };
+   return outcome;
+  },
+ };
+}

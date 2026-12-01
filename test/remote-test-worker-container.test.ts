@@ -1,0 +1,278 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, type RangerConfig } from "../src/config.ts";
+import type { ExecutorLauncher } from "../src/remote-test/executor.ts";
+import { createContainerWorkerTransport, workerContainerProgram, WORKER_RESULT_MARKER, type ContainerWorkerSelection } from "../src/remote-test/worker-container.ts";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const tmp = () => { const dir = mkdtempSync(join(tmpdir(), "worker-container-")); roots.push(dir); return dir; };
+
+const NOW = 1_900_000_000_000;
+const RECORDED_BASE = "b".repeat(40);
+const DIGEST = "sha256:" + "a".repeat(64);
+const IMAGE = `localhost/worker@${DIGEST}`;
+
+function config(): RangerConfig {
+ const dir = tmp();
+ writeFileSync(join(dir, "ranger.yaml"), "bot:\n  identity: ivy-agent\nmaps:\n  - repo: acme/widgets\n    root: 1\n");
+ return loadConfig(join(dir, "ranger.yaml"), {}).config;
+}
+
+const budget = () => ({ projectId: "proj_worker", hardLimitEnforced: true, limitUsd: 20, spentUsd: 4, readAt: NOW, periodStart: NOW - 86_400_000, resetsAt: NOW + 86_400_000 });
+
+interface EngineState { Status?: string; ExitCode?: number; OOMKilled?: boolean }
+
+interface Rig {
+ root: string;
+ selection: ContainerWorkerSelection;
+ calls: string[][];
+ work: string;
+ setMarker: (marker: string | null) => void;
+ setStartFailure: (failure: boolean) => void;
+ setState: (state: EngineState) => void;
+ setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
+ setDigest: (digest: string) => void;
+ launcher: ExecutorLauncher;
+ run: () => Promise<{ code: number; stdout: string; stderr: string; workerHead?: string }>;
+}
+
+function rig(privateConfig: Record<string, unknown> = {}): Rig {
+ const root = tmp();
+ const secrets = join(root, "private");
+ mkdirSync(secrets, { recursive: true, mode: 0o700 });
+ const socketDirectory = join(secrets, "egress");
+ mkdirSync(socketDirectory, { mode: 0o700 });
+ const credentialFile = join(secrets, "credential");
+ writeFileSync(credentialFile, "sk-operator-only\n", { mode: 0o600 });
+ const configFile = join(secrets, "worker.json");
+ writeFileSync(configFile, JSON.stringify({
+  version: 1, imageReference: IMAGE, projectId: "proj_worker", credentialFile, socketDirectory,
+  budgetCommand: [process.execPath, "-e", `console.log(JSON.stringify(${JSON.stringify(budget())}))`],
+  timeoutSeconds: 600, ...privateConfig,
+ }), { mode: 0o600 });
+ const work = join(root, "work");
+ mkdirSync(work, { mode: 0o700 });
+ writeFileSync(join(work, "source.bundle"), "bundle");
+ const calls: string[][] = [];
+ let marker: string | null = `${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe() })}`;
+ let startFailure = false;
+ let state: EngineState = { Status: "exited", ExitCode: 0, OOMKilled: false };
+ let mounts: { Type: string; Source?: string; Destination?: string }[] = [];
+ let digest = DIGEST;
+ const launcher: ExecutorLauncher = async (argv) => {
+  calls.push([...argv]);
+  const command = argv[1];
+  if (command === "image") return { code: 0, stdout: JSON.stringify([{ Digest: digest, Os: "linux", Architecture: "arm64" }]) };
+  if (command === "create") {
+   const cidfile = argv[argv.indexOf("--cidfile") + 1];
+   writeFileSync(cidfile, "c".repeat(64));
+   mounts = argv.flatMap((value) => {
+    if (value === "--mount") return [];
+    if (!value.startsWith("type=bind,")) return [];
+    const source = /source=([^,]+)/.exec(value)?.[1];
+    const destination = /destination=([^,]+)/.exec(value)?.[1];
+    return [{ Type: "bind", Source: source, Destination: destination }];
+   });
+   mounts.push({ Type: "tmpfs", Destination: "/tmp" });
+   return { code: 0, stdout: "c".repeat(64) };
+  }
+  if (command === "inspect") return { code: 0, stdout: JSON.stringify([{ Mounts: mounts, State: state }]) };
+  if (command === "start") {
+   if (startFailure) return { code: 1, stdout: "", logsAvailable: true };
+   return { code: 0, stdout: marker === null ? "worker output\n" : `worker output\n${marker}\n`, logsAvailable: true };
+  }
+  return { code: 0, stdout: "" };
+ };
+ const selection: ContainerWorkerSelection = { kind: "container", configFile, stateRoot: join(secrets, "state") };
+ const run = () => createContainerWorkerTransport(selection, { config: config(), launcher, now: () => NOW }).run({
+  prompt: "do the node", sourceBundle: join(work, "source.bundle"), returnBundle: join(work, "out.bundle"), base: "main",
+  recordedBase: RECORDED_BASE, fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
+ });
+ return { root, selection, calls, work, launcher, run,
+  setMarker: (value) => { marker = value; },
+  setStartFailure: (value) => { startFailure = value; },
+  setState: (value) => { state = value; },
+  setMounts: (value) => { mounts = value; },
+  setDigest: (value) => { digest = value; } };
+}
+
+function readyProbe() {
+ return { agent: "codex", checks: { dns: { observed: "fail", detail: "refused" }, tcp: { observed: "fail", detail: "refused" }, forge: { observed: "fail", detail: "refused" }, model: { observed: "succeed", detail: null } } };
+}
+
+type ProgramInput = Parameters<typeof workerContainerProgram>[0];
+
+const PROGRAM_INPUT: ProgramInput = {
+ sourceFile: "source.bundle", returnFile: "out.bundle", base: "main", recordedBase: RECORDED_BASE, fetchedBaseTip: "a".repeat(40),
+ agentArgv: ["codex", "exec"], env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp" }, model: "gpt-5",
+};
+
+const programFor = (over: Partial<ProgramInput> = {}) => workerContainerProgram({ ...PROGRAM_INPUT, ...over });
+
+describe("container worker program", () => {
+ test("the generated in-container program parses", () => {
+  const program = programFor();
+  expect(() => new Bun.Transpiler({ loader: "ts" }).transformSync(program)).not.toThrow();
+  expect(program).toContain("ranger_egress_bridge_ready");
+  expect(program).toContain(JSON.stringify(WORKER_RESULT_MARKER));
+  expect(program).toContain(JSON.stringify(`${RECORDED_BASE}..HEAD`));
+  expect(program).toContain("refs/remotes/origin/main");
+  expect(program).toContain(JSON.stringify("a".repeat(40)));
+ });
+
+ test("the program bundles only a moved head and reports the head it reached", () => {
+  const program = programFor({ fetchedBaseTip: null });
+  const line = program.split("\n").find(candidate => candidate.includes('["bundle", "create"'));
+  expect(line?.trim().startsWith(`if (head !== ${JSON.stringify(RECORDED_BASE)})`)).toBe(true);
+  expect(program).toContain("head = await git(\"/work/repo\", [\"rev-parse\", \"HEAD\"])");
+  expect(program).toContain('{ status: "ran", exitCode, head, probe:');
+ });
+
+ test("the program materializes the base ref only when the supervisor fetched a tip", () => {
+  const build = (fetchedBaseTip: string | null) => programFor({ fetchedBaseTip });
+  expect(build("a".repeat(40))).toContain("update-ref");
+  expect(build(null)).not.toContain("update-ref");
+ });
+});
+
+describe("container worker transport", () => {
+ test("launches the reviewed image with no network, two private mounts and the codex agent", async () => {
+  const f = rig();
+  const result = await f.run();
+  expect(result.code).toBe(0);
+  const create = f.calls.find(call => call[1] === "create");
+  expect(create).toBeDefined();
+  expect(create).toContain("--network=none");
+  expect(create).toContain("--pull=never");
+  expect(create).toContain("--read-only");
+  expect(create).toContain("--cap-drop=ALL");
+  expect(create).toContain("--cpus=2");
+  expect(create).toContain("--memory=1610612736");
+  expect(create).toContain(`--mount`);
+  expect(create?.join(" ")).toContain(`type=bind,source=${f.work},destination=/work,rw`);
+  expect(create?.lastIndexOf(IMAGE)).toBeGreaterThan(create!.indexOf("--entrypoint=bun") - 1);
+  expect(create?.join(" ")).not.toMatch(/network=host|--privileged|--publish|GH_TOKEN/);
+  expect(f.calls.some(call => call[1] === "start" && call.includes("--attach"))).toBe(true);
+  expect(f.calls.some(call => call[1] === "rm" && call.includes("--force"))).toBe(true);
+  expect(existsSync(join(f.root, "private", "egress"))).toBe(true);
+  expect(f.calls.filter(call => call[1] === "rm")).toHaveLength(1);
+  expect(result.workerHead).toBe(RECORDED_BASE);
+ });
+
+ test("fails the pass when the engine start fails", async () => {
+  const f = rig();
+  f.setStartFailure(true);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("container engine start");
+  expect(f.calls.some(call => call[1] === "rm")).toBe(true);
+ });
+
+ test("fails the pass when the container worker was OOM-killed", async () => {
+  const f = rig();
+  f.setState({ Status: "exited", ExitCode: 137, OOMKilled: true });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("OOM-killed");
+ });
+
+ test("fails the pass when the container worker printed no result", async () => {
+  const f = rig();
+  f.setMarker(null);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("printed no result");
+ });
+
+ test("reports the in-container reason when the container exits non-zero", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "infra_failed", reason: "checkout does not match the recorded base" })}`);
+  f.setState({ Status: "exited", ExitCode: 3, OOMKilled: false });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("checkout does not match the recorded base");
+ });
+
+ test("reports the container exit code when the result line is unreadable", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} {"status": "ran", "exitCode"`);
+  f.setState({ Status: "exited", ExitCode: 137, OOMKilled: false });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("container worker exited 137");
+ });
+
+ test("refuses a result line that does not match the worker outcome contract", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: "none" })}`);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("printed an unreadable result");
+ });
+
+ test("reports the container exit code and the reason a failed worker report carries", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 1, head: RECORDED_BASE, reason: "agent gave up", probe: readyProbe() })}`);
+  f.setState({ Status: "exited", ExitCode: 1, OOMKilled: false });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("agent gave up");
+ });
+
+ test("refuses a container that adds a mount the worker pass never asked for", async () => {
+  const f = rig();
+  const original = f.launcher;
+  const launcher: ExecutorLauncher = async (argv, options) => {
+   const result = await original(argv, options);
+   if (argv[1] === "create") f.setMounts([{ Type: "bind", Source: "/private/credentials", Destination: "/secret" }, { Type: "tmpfs", Destination: "/tmp" }]);
+   return result;
+  };
+  const result = await createContainerWorkerTransport(f.selection, { config: config(), launcher, now: () => NOW }).run({
+   prompt: "do it", sourceBundle: join(f.work, "source.bundle"), returnBundle: join(f.work, "out.bundle"), base: "main",
+   recordedBase: "b".repeat(40), fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("mount policy");
+  expect(f.calls.some(call => call[1] === "start")).toBe(false);
+ });
+
+ test("refuses an egress probe that reached anything, even when the agent passed", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, probe: { ...readyProbe(), checks: { ...readyProbe().checks, dns: { observed: "succeed", detail: null } } } })}`);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("egress probe is not ready");
+ });
+
+ test("refuses before any engine call when the codex project budget is not eligible", async () => {
+  const f = rig({ budgetCommand: undefined });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("codex project budget unavailable");
+  expect(f.calls).toEqual([]);
+ });
+
+ test("refuses an image whose digest is not the pinned one", async () => {
+  const f = rig();
+  f.setDigest(`sha256:${"f".repeat(64)}`);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("Pinned worker image is unavailable");
+  expect(f.calls.some(call => call[1] === "create")).toBe(false);
+ });
+
+ test("refuses a private configuration that is not pinned and validated", async () => {
+  const f = rig({ imageReference: "localhost/worker:latest" });
+  await expect(f.run()).rejects.toThrow(/sha256/);
+ });
+
+ test("reports an agent failure instead of success", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 2, probe: readyProbe() })}`);
+  const result = await f.run();
+  expect(result.code).toBe(2);
+ });
+});

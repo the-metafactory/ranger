@@ -1,0 +1,241 @@
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { copyFile, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { safeGit } from "../git-ops.ts";
+import type { RunOptions, RunResult } from "../exec.ts";
+
+const SHA = /^[0-9a-f]{40}$/;
+const HEADER_LIMIT_BYTES = 1024 * 1024;
+const FIELD = "\u001f";
+const GIT_TIMEOUT_MS = 120_000;
+const CACHED_SOURCE_BUNDLES = 4;
+
+export interface CommitIdentity { name: string; email: string }
+
+export class ReturnBundleRefusal extends Error {
+ constructor(readonly code: "header" | "prerequisite" | "verify" | "fetch" | "base" | "author" | "apply", message: string) {
+  super(message);
+ }
+}
+
+export interface ContainerWorkerTransportResult extends RunResult {
+ workerHead?: string;
+}
+
+export interface ContainerWorkerTransport {
+ run(input: { prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<ContainerWorkerTransportResult>;
+}
+
+export interface ContainerWorkerPass {
+ worktree: string;
+ base: string;
+ recordedBase: string;
+ fetchedBaseTip: string | null;
+ author: CommitIdentity;
+ transport: ContainerWorkerTransport;
+ cacheDir?: string;
+}
+
+async function git(worktree: string, args: string[]): Promise<RunResult> {
+ return safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs: GIT_TIMEOUT_MS });
+}
+
+async function revParse(worktree: string, rev: string): Promise<string | null> {
+ const r = await git(worktree, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]);
+ const sha = r.stdout.trim();
+ return r.code === 0 && SHA.test(sha) ? sha : null;
+}
+
+async function isAncestor(worktree: string, ancestor: string, descendant: string): Promise<boolean> {
+ return (await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant])).code === 0;
+}
+
+async function isFile(path: string): Promise<boolean> {
+ try {
+  return (await stat(path)).isFile();
+ } catch (error) {
+  if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+  throw error;
+ }
+}
+
+async function sha256File(path: string): Promise<string> {
+ const hash = createHash("sha256");
+ for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+ return hash.digest("hex");
+}
+
+async function copyWithDigest(source: string, target: string): Promise<string> {
+ const hash = createHash("sha256");
+ const file = await open(target, "w", 0o600);
+ try {
+  for await (const chunk of createReadStream(source)) {
+   hash.update(chunk as Buffer);
+   await file.write(chunk as Buffer);
+  }
+ } finally {
+  await file.close();
+ }
+ return hash.digest("hex");
+}
+
+async function cachedBundles(input: { cacheDir: string; key: string }): Promise<{ path: string; digest: string }[]> {
+ const prefix = `source-${input.key}-`;
+ const suffix = ".bundle";
+ return (await readdir(input.cacheDir, { withFileTypes: true }))
+  .filter(entry => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(suffix))
+  .map(entry => ({ path: join(input.cacheDir, entry.name), digest: entry.name.slice(prefix.length, -suffix.length) }));
+}
+
+async function pruneCache(dir: string): Promise<void> {
+ const entries = await readdir(dir, { withFileTypes: true });
+ const bundles = entries.filter(entry => entry.isFile() && entry.name.startsWith("source-") && entry.name.endsWith(".bundle"));
+ const dated = await Promise.all(bundles.map(async entry => ({ name: entry.name, mtime: (await stat(join(dir, entry.name))).mtimeMs })));
+ dated.sort((left, right) => right.mtime - left.mtime);
+ for (const stale of dated.slice(CACHED_SOURCE_BUNDLES)) await unlink(join(dir, stale.name));
+}
+
+export async function createSourceBundle(input: { worktree: string; base: string; fetchedBaseTip: string | null; outPath: string; cacheDir?: string }): Promise<void> {
+ const baseRef = `refs/remotes/origin/${input.base}`;
+ const refs = ["HEAD"];
+ if (input.fetchedBaseTip !== null) {
+  if (await revParse(input.worktree, baseRef) !== input.fetchedBaseTip) throw Error(`${baseRef} is not the supervisor-fetched base tip`);
+  refs.push(baseRef);
+ }
+ const build = async (outPath: string): Promise<void> => {
+  const made = await git(input.worktree, ["bundle", "create", outPath, ...refs]);
+  if (made.code !== 0) throw Error(`source bundle failed: ${made.stderr.trim().slice(0, 300)}`);
+ };
+ if (input.cacheDir === undefined) {
+  await build(input.outPath);
+  return;
+ }
+ await mkdir(input.cacheDir, { recursive: true, mode: 0o700 });
+ const head = await revParse(input.worktree, "HEAD");
+ if (head === null) throw Error("worktree HEAD is not a commit");
+ const key = createHash("sha256").update(JSON.stringify([head, input.fetchedBaseTip, input.base])).digest("hex");
+ for (const cached of await cachedBundles({ cacheDir: input.cacheDir, key })) {
+  if (await copyWithDigest(cached.path, input.outPath) !== cached.digest) continue;
+  if ((await git(input.worktree, ["bundle", "verify", input.outPath])).code !== 0) continue;
+  return;
+ }
+ const temporary = join(input.cacheDir, `source-pending-${randomUUID()}.bundle`);
+ try {
+  await build(temporary);
+  if ((await git(input.worktree, ["bundle", "verify", temporary])).code !== 0) throw Error("source bundle does not verify");
+  if (await revParse(input.worktree, "HEAD") !== head) throw Error("worktree HEAD moved while the source bundle was built");
+  const packed = join(input.cacheDir, `source-${key}-${await sha256File(temporary)}.bundle`);
+  await rename(temporary, packed);
+  await copyFile(packed, input.outPath);
+ }
+ finally {
+  await rm(temporary, { force: true });
+ }
+ await pruneCache(input.cacheDir);
+}
+
+export async function bundlePrerequisites(bundlePath: string): Promise<string[]> {
+ const file = await open(bundlePath, "r");
+ let text: string;
+ try {
+  const buffer = Buffer.alloc(HEADER_LIMIT_BYTES);
+  const { bytesRead } = await file.read(buffer, 0, HEADER_LIMIT_BYTES, 0);
+  text = buffer.subarray(0, bytesRead).toString("latin1");
+ } finally {
+  await file.close();
+ }
+ const end = text.indexOf("\n\n");
+ if (end < 0) throw new ReturnBundleRefusal("header", "return bundle header is unterminated or too large");
+ const [signature, ...lines] = text.slice(0, end).split("\n");
+ if (signature !== "# v2 git bundle" && signature !== "# v3 git bundle") throw new ReturnBundleRefusal("header", "return bundle is not a git bundle");
+ const prerequisites: string[] = [];
+ for (const line of lines) {
+  if (!line.startsWith("-")) continue;
+  const sha = line.slice(1, 41);
+  if (!SHA.test(sha)) throw new ReturnBundleRefusal("header", "return bundle names a malformed prerequisite");
+  prerequisites.push(sha);
+ }
+ return prerequisites;
+}
+
+export interface VerifyReturnBundle {
+ worktree: string;
+ bundlePath: string;
+ recordedBase: string;
+ fetchedBaseTip: string | null;
+ author: CommitIdentity;
+}
+
+export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ tip: string }> {
+ const { worktree, bundlePath, recordedBase, fetchedBaseTip, author } = input;
+ const known = [recordedBase, ...(fetchedBaseTip === null ? [] : [fetchedBaseTip])];
+ const prerequisites = await bundlePrerequisites(bundlePath);
+ if (prerequisites.length === 0) throw new ReturnBundleRefusal("prerequisite", "return bundle declares no prerequisite: it is not a range above the recorded base");
+ for (const prerequisite of prerequisites) {
+  let allowed = known.includes(prerequisite);
+  for (const tip of known) allowed = allowed || await isAncestor(worktree, prerequisite, tip);
+  if (!allowed) throw new ReturnBundleRefusal("prerequisite", `return bundle prerequisite ${prerequisite.slice(0, 12)} is neither the recorded base, the fetched base tip nor an ancestor of one`);
+ }
+ const verified = await git(worktree, ["bundle", "verify", bundlePath]);
+ if (verified.code !== 0) throw new ReturnBundleRefusal("verify", `git bundle verify failed: ${verified.stderr.trim().slice(0, 300)}`);
+
+ const quarantine = `refs/ranger/quarantine/${randomUUID()}`;
+ try {
+  const fetched = await git(worktree, [
+   "-c", "core.hooksPath=/dev/null",
+   "-c", "transfer.fsckObjects=true",
+   "-c", "fetch.fsckObjects=true",
+   "-c", "fetch.recurseSubmodules=false",
+   "fetch", "--no-tags", "--no-write-fetch-head", bundlePath, `+HEAD:${quarantine}`,
+  ]);
+  if (fetched.code !== 0) throw new ReturnBundleRefusal("fetch", `return bundle fetch failed: ${fetched.stderr.trim().slice(0, 300)}`);
+  const tip = await revParse(worktree, quarantine);
+  if (tip === null) throw new ReturnBundleRefusal("fetch", "return bundle fetched no commit");
+  if (!await isAncestor(worktree, recordedBase, tip)) throw new ReturnBundleRefusal("base", "return bundle does not descend from the recorded base");
+  const range = await git(worktree, ["log", `--format=%H${FIELD}%an${FIELD}%ae${FIELD}%cn${FIELD}%ce`, tip, ...known.map(sha => `^${sha}`)]);
+  if (range.code !== 0) throw new ReturnBundleRefusal("author", "return bundle commit range could not be read");
+  for (const line of range.stdout.split("\n").filter(Boolean)) {
+   const [sha = "", an, ae, cn, ce] = line.split(FIELD);
+   if (an !== author.name || ae !== author.email || cn !== author.name || ce !== author.email) {
+    throw new ReturnBundleRefusal("author", `commit ${sha.slice(0, 12)} is not authored and committed by the machine identity`);
+   }
+  }
+  return { tip };
+ } finally {
+  await git(worktree, ["update-ref", "-d", quarantine]);
+ }
+}
+
+export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, opts: RunOptions) => Promise<RunResult> {
+ return async (prompt, opts) => {
+  if (pass.cacheDir !== undefined) await mkdir(pass.cacheDir, { recursive: true, mode: 0o700 });
+  const scratch = pass.cacheDir === undefined ? await mkdtemp(join(tmpdir(), "ranger-worker-bundle-")) : await mkdtemp(join(pass.cacheDir, "pass-"));
+  try {
+   const sourceBundle = join(scratch, "source.bundle");
+   const returnBundle = join(scratch, "out.bundle");
+   await createSourceBundle({ worktree: pass.worktree, base: pass.base, fetchedBaseTip: pass.fetchedBaseTip, outPath: sourceBundle, ...(pass.cacheDir === undefined ? {} : { cacheDir: pass.cacheDir }) });
+   const result = await pass.transport.run({ prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
+   const failed = (detail: string): RunResult => ({ ...result, code: 1, stderr: `${result.stderr}\n${detail}`.trim() });
+   if (result.code !== 0) return result;
+   const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);
+   try {
+    const head = await revParse(pass.worktree, "HEAD");
+    if (head !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+    if (!await isFile(returnBundle)) {
+     if (result.workerHead === pass.recordedBase) return result;
+     throw new ReturnBundleRefusal("apply", "the container reported success and wrote no return bundle");
+    }
+    const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
+    const merged = await git(pass.worktree, ["merge", "--ff-only", tip]);
+    if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
+    return result;
+   } catch (error) {
+    return refused(error);
+   }
+  } finally {
+   await rm(scratch, { recursive: true, force: true });
+  }
+ };
+}

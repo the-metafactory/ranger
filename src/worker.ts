@@ -46,6 +46,7 @@ import {
  type ImplementContext,
  type ImplementOutcome,
  type Reviewer,
+ workerRunFor,
 } from "./implement.ts";
 import { FencedError, type Journal } from "./journal.ts";
 import { assembleResearchPrompt } from "./prompt.ts";
@@ -172,6 +173,7 @@ export interface RunNodeContext {
  /** For tests: the implement lane's repo-command runner (install/test/probe). */
  shellRun?: ImplementContext["shellRun"];
  testBackend?: ImplementContext["testBackend"];
+ workerTransport?: ImplementContext["workerTransport"];
  /** Probe-tier host load, quiet-host wait and channel post (tests inject them). */
  hostLoad?: ImplementContext["hostLoad"];
  quietHost?: ImplementContext["quietHost"];
@@ -794,6 +796,7 @@ async function runImplementNode(
   sessionJournal: sessionJournalPath(),
   shellRun: ctx.shellRun,
   testBackend: ctx.testBackend,
+  workerTransport: ctx.workerTransport,
   github: ctx.github,
   reviewer: ctx.reviewer,
   sageAppFetch: ctx.sageAppFetch,
@@ -1136,10 +1139,14 @@ async function runResearch(
   const wallClockMs =
    (ctx.wallClockMin ?? config.workers.wallClockMin) * 60_000;
   const workerCmd = ctx.workerCommand ?? defaultWorkerCommand();
-  const workerRun =
+  const localRun =
    ctx.worker ??
    (async (p: string, opts: RunOptions) =>
     runCmd(workerCmd[0], [...workerCmd.slice(1), p], opts));
+  const workerRun = workerRunFor(
+   { map, config, worktree, commitAuthor: ctx.commitAuthor, workerRun: localRun, workerTransport: ctx.workerTransport },
+   { recordedBase: baseSha, fetchedBaseTip: null },
+  );
 
   // The run-node start check vetted this state against the known-good one.
   const snapshot = start.state.hash;

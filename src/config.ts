@@ -85,6 +85,11 @@ const MapSchema = z.object({
   deadlineSeconds: z.number().int().min(1).max(900).default(660),
   reportRoot: z.string().min(1).refine(isAbsolute).optional(),
  }).strict().refine(s => s.kind !== "shadow" || s.reportRoot !== undefined, { message: "Shadow requires a private reportRoot" }).optional(),
+ workerBackend: z.object({
+  kind: z.literal("container"),
+  configFile: z.string().min(1).refine(isAbsolute),
+  stateRoot: z.string().min(1).refine(isAbsolute),
+ }).strict().optional(),
  /** Optional per-run Discord escalation surface (node #7). */
  discord: DiscordSchema.optional(),
  /**
