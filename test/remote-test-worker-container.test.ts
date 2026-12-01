@@ -103,39 +103,36 @@ function readyProbe() {
  return { agent: "codex", checks: { dns: { observed: "fail", detail: "refused" }, tcp: { observed: "fail", detail: "refused" }, forge: { observed: "fail", detail: "refused" }, model: { observed: "succeed", detail: null } } };
 }
 
+type ProgramInput = Parameters<typeof workerContainerProgram>[0];
+
+const PROGRAM_INPUT: ProgramInput = {
+ sourceFile: "source.bundle", returnFile: "out.bundle", base: "main", recordedBase: RECORDED_BASE, fetchedBaseTip: "a".repeat(40),
+ agentArgv: ["codex", "exec"], env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp" }, model: "gpt-5",
+};
+
+const programFor = (over: Partial<ProgramInput> = {}) => workerContainerProgram({ ...PROGRAM_INPUT, ...over });
+
 describe("container worker program", () => {
  test("the generated in-container program parses", () => {
-  const program = workerContainerProgram({
-   sourceFile: "source.bundle", returnFile: "out.bundle", base: "main", recordedBase: "b".repeat(40), fetchedBaseTip: "a".repeat(40),
-   author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, agentArgv: ["codex", "exec"],
-   env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp" }, model: "gpt-5",
-  });
+  const program = programFor();
   expect(() => new Bun.Transpiler({ loader: "ts" }).transformSync(program)).not.toThrow();
   expect(program).toContain("ranger_egress_bridge_ready");
   expect(program).toContain(JSON.stringify(WORKER_RESULT_MARKER));
-  expect(program).toContain(JSON.stringify(`${"b".repeat(40)}..HEAD`));
+  expect(program).toContain(JSON.stringify(`${RECORDED_BASE}..HEAD`));
   expect(program).toContain("refs/remotes/origin/main");
   expect(program).toContain(JSON.stringify("a".repeat(40)));
  });
 
  test("the program bundles only a moved head and reports the head it reached", () => {
-  const program = workerContainerProgram({
-   sourceFile: "source.bundle", returnFile: "out.bundle", base: "main", recordedBase: "b".repeat(40), fetchedBaseTip: null,
-   author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, agentArgv: ["codex", "exec"],
-   env: { PATH: "/usr/bin", HOME: "/tmp" }, model: "gpt-5",
-  });
+  const program = programFor({ fetchedBaseTip: null });
   const line = program.split("\n").find(candidate => candidate.includes('["bundle", "create"'));
-  expect(line?.trim().startsWith(`if (head !== ${JSON.stringify("b".repeat(40))})`)).toBe(true);
+  expect(line?.trim().startsWith(`if (head !== ${JSON.stringify(RECORDED_BASE)})`)).toBe(true);
   expect(program).toContain("head = await git(\"/work/repo\", [\"rev-parse\", \"HEAD\"])");
   expect(program).toContain('{ status: "ran", exitCode, head, probe:');
  });
 
  test("the program materializes the base ref only when the supervisor fetched a tip", () => {
-  const build = (fetchedBaseTip: string | null) => workerContainerProgram({
-   sourceFile: "source.bundle", returnFile: "out.bundle", base: "main", recordedBase: "b".repeat(40), fetchedBaseTip,
-   author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, agentArgv: ["codex", "exec"],
-   env: { PATH: "/usr/bin", HOME: "/tmp" }, model: "gpt-5",
-  });
+  const build = (fetchedBaseTip: string | null) => programFor({ fetchedBaseTip });
   expect(build("a".repeat(40))).toContain("update-ref");
   expect(build(null)).not.toContain("update-ref");
  });
@@ -197,6 +194,23 @@ describe("container worker transport", () => {
   const result = await f.run();
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("checkout does not match the recorded base");
+ });
+
+ test("reports the container exit code when the result line is unreadable", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} {"status": "ran", "exitCode"`);
+  f.setState({ Status: "exited", ExitCode: 137, OOMKilled: false });
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("container worker exited 137");
+ });
+
+ test("refuses a result line that does not match the worker outcome contract", async () => {
+  const f = rig();
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: "none" })}`);
+  const result = await f.run();
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("printed an unreadable result");
  });
 
  test("reports the container exit code and the reason a failed worker report carries", async () => {

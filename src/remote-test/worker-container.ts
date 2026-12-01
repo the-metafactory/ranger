@@ -59,20 +59,34 @@ type WorkerOutcome = z.infer<typeof WorkerOutcomeSchema>;
 
 interface EngineState { Status?: unknown; ExitCode?: unknown; OOMKilled?: unknown }
 
-function workerReport(stdout: string): WorkerOutcome | null {
+type WorkerReport =
+ | { kind: "absent" }
+ | { kind: "unreadable"; detail: string }
+ | { kind: "reported"; outcome: WorkerOutcome };
+
+function workerReport(stdout: string): WorkerReport {
  const line = stdout.split("\n").reverse().find(candidate => candidate.startsWith(WORKER_RESULT_MARKER));
- if (line === undefined) return null;
- return WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()));
+ if (line === undefined) return { kind: "absent" };
+ try {
+  return { kind: "reported", outcome: WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()) as unknown) };
+ } catch (error) {
+  return { kind: "unreadable", detail: message(error).slice(0, 300) };
+ }
 }
 
 function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string): ContainerWorkerTransportResult {
  const fail = (detail: string): ContainerWorkerTransportResult => ({ code: 1, stdout, stderr: `${stderr}\n${detail}`.trim() });
  if (state?.OOMKilled === true) return fail("container worker was OOM-killed");
  if (state?.Status !== "exited" && state?.Status !== "stopped") return fail("container worker did not exit");
- const reported = workerReport(stdout);
+ const report = workerReport(stdout);
+ const reported = report.kind === "reported" ? report.outcome : undefined;
  if (reported?.status === "infra_failed") return fail(`container worker infra_failed: ${reported.reason ?? "unspecified"}`);
- if (state.ExitCode !== 0) return fail(`container worker exited ${String(state.ExitCode)}${reported?.reason === undefined ? "" : `: ${reported.reason}`}`);
- if (reported === null) return fail("container worker printed no result");
+ if (state.ExitCode !== 0) {
+  const detail = reported?.reason ?? (report.kind === "unreadable" ? report.detail : undefined);
+  return fail(`container worker exited ${String(state.ExitCode)}${detail === undefined ? "" : `: ${detail}`}`);
+ }
+ if (report.kind === "unreadable") return fail(`container worker printed an unreadable result: ${report.detail}`);
+ if (reported === undefined) return fail("container worker printed no result");
  if (egressProbeStatus(reported.probe) !== "ready") return fail("container egress probe is not ready");
  return { code: reported.exitCode ?? 1, stdout, stderr, ...(typeof reported.head === "string" ? { workerHead: reported.head } : {}) };
 }
@@ -124,7 +138,6 @@ export function workerContainerProgram(input: {
  base: string;
  recordedBase: string;
  fetchedBaseTip: string | null;
- author: CommitIdentity;
  agentArgv: string[];
  env: Record<string, string>;
  model: string;
@@ -248,7 +261,6 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      base,
      recordedBase,
      fetchedBaseTip,
-     author,
      agentArgv: prepared.command,
      env: commitEnv(author),
      model: options.config.substrates.codex.model,

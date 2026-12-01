@@ -67,17 +67,26 @@ async function sha256File(path: string): Promise<string> {
  return hash.digest("hex");
 }
 
-async function cachedBundle(input: { worktree: string; cacheDir: string; key: string }): Promise<string | null> {
+async function copyWithDigest(source: string, target: string): Promise<string> {
+ const hash = createHash("sha256");
+ const file = await open(target, "w", 0o600);
+ try {
+  for await (const chunk of createReadStream(source)) {
+   hash.update(chunk as Buffer);
+   await file.write(chunk as Buffer);
+  }
+ } finally {
+  await file.close();
+ }
+ return hash.digest("hex");
+}
+
+async function cachedBundles(input: { cacheDir: string; key: string }): Promise<{ path: string; digest: string }[]> {
  const prefix = `source-${input.key}-`;
  const suffix = ".bundle";
- for (const entry of await readdir(input.cacheDir, { withFileTypes: true })) {
-  if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.endsWith(suffix)) continue;
-  const path = join(input.cacheDir, entry.name);
-  if (await sha256File(path) !== entry.name.slice(prefix.length, -suffix.length)) continue;
-  if ((await git(input.worktree, ["bundle", "verify", path])).code !== 0) continue;
-  return path;
- }
- return null;
+ return (await readdir(input.cacheDir, { withFileTypes: true }))
+  .filter(entry => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(suffix))
+  .map(entry => ({ path: join(input.cacheDir, entry.name), digest: entry.name.slice(prefix.length, -suffix.length) }));
 }
 
 async function pruneCache(dir: string): Promise<void> {
@@ -107,9 +116,9 @@ export async function createSourceBundle(input: { worktree: string; base: string
  const head = await revParse(input.worktree, "HEAD");
  if (head === null) throw Error("worktree HEAD is not a commit");
  const key = createHash("sha256").update(JSON.stringify([head, input.fetchedBaseTip, input.base])).digest("hex");
- const cached = await cachedBundle({ worktree: input.worktree, cacheDir: input.cacheDir, key });
- if (cached !== null) {
-  await copyFile(cached, input.outPath);
+ for (const cached of await cachedBundles({ cacheDir: input.cacheDir, key })) {
+  if (await copyWithDigest(cached.path, input.outPath) !== cached.digest) continue;
+  if ((await git(input.worktree, ["bundle", "verify", input.outPath])).code !== 0) continue;
   return;
  }
  const temporary = join(input.cacheDir, `source-pending-${randomUUID()}.bundle`);
