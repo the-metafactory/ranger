@@ -104,6 +104,7 @@ import { tryWorkerLog, workerLogFile } from "./worker-log.ts";
 import { captureViews, redactViewsReason, saveViewsRecord, viewsComment, viewsDirectory, type ViewsDependencies, type ViewsRecord } from "./views.ts";
 import { NEEDS_EYE_LABEL } from "./labels.ts";
 import { resolveSageReviewToken } from "./sage-auth.ts";
+import { containerWorkerRun, type ContainerWorkerTransport } from "./remote-test/worker-bundle.ts";
 import { createShadowTestBackend, measureShadowTests, runShadowMeasured } from "./remote-test/shadow.ts";
 import { assertTestEvidence, assertTestSource, createSshTestBackend, localTestBackend, runTestBackend, testCorrelationId, type TestBackend, type TestRequest, type TestResult } from "./remote-test/supervisor-backend.ts";
 
@@ -173,6 +174,7 @@ export interface ImplementContext {
  shellRun?: ShellRun;
  /** Supervisor-owned test boundary; never passed to the coding worker. */
  testBackend?: TestBackend;
+ workerTransport?: ContainerWorkerTransport;
  github?: ForgePort;
  reviewer?: Reviewer;
  sageAppFetch?: gh.FetchFn;
@@ -242,6 +244,13 @@ function testBackendFor(ctx: ImplementContext): TestBackend {
   backends.set(ctx, backend);
  }
  return backend;
+}
+export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "worktree" | "commitAuthor" | "workerRun" | "workerTransport">, pass: { recordedBase: string; fetchedBaseTip: string | null }): WorkerRun {
+ if (ctx.map.workerBackend?.kind !== "container") return ctx.workerRun;
+ if (ctx.workerTransport === undefined) throw new GitSafetyError("container worker map has no container transport; no local fallback");
+ const author = commitAuthorFor(ctx.config, ctx.map.repo, ctx.commitAuthor);
+ if (author === undefined) throw new GitSafetyError("container worker map has no machine commit identity to check the return bundle against");
+ return containerWorkerRun({ worktree: ctx.worktree, base: ctx.map.base, author, transport: ctx.workerTransport, ...pass });
 }
 function remoteTests(ctx: ImplementContext): boolean { return testBackendFor(ctx).kind === "ssh"; }
 function testRequest(ctx: ImplementContext, sha: string): TestRequest {
@@ -2987,7 +2996,7 @@ async function checkedWorkerPass(
  discardBlockedReport(worktree);
  fenceSpawn();
  const output = workerOutputFor(ctx.substrate);
- const raw = await ctx.workerRun(prompt, {
+ const raw = await workerRunFor(ctx, { recordedBase: before, fetchedBaseTip: baseTip })(prompt, {
   cwd: worktree,
   timeoutMs: config.workers.wallClockMin * 60_000,
   nice: config.workers.niceness,
