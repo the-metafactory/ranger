@@ -42,20 +42,25 @@ function lensFailureMessage(commitId: string, lenses: SageLensFailure["lenses"],
  return lenses.map(({ lens, failure }) => `Sage lens ${lens} did not run ${attempts} at ${commitId}: ${failure}`).join("; ");
 }
 
+const FAILED_LENS_SECTION = /^### (.+) — DID NOT RUN\n([\s\S]*?)(?=^### |^---\s*$|(?![\s\S]))/gm;
+const LENS_RUNTIME_RATIONALE = /^- \*\*\[important\]\*\* `\(lens (?:output|runtime)\):0` — \*\*[^\n]+\*\*\n {2}([^\n]+)/m;
+const LENS_EXECUTION_FAILURE = /^(?:codex|claude|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/;
+const FINDINGS_SUMMARY_PREFIX = /^\d+ finding\(s\): \d+ (?:blocker|important|suggestion|nit)(?:, \d+ (?:blocker|important|suggestion|nit))*; $/;
+
 function incompleteLensFailure(verdict: ReviewVerdict): SageLensFailure | null {
  if (verdict.verdict !== "incomplete" || verdict.body.includes("Prior-round surface coverage is unavailable.")) return null;
- const failed = [...verdict.body.matchAll(/^### (.+) — DID NOT RUN\n([\s\S]*?)(?=^### |^---\s*$|(?![\s\S]))/gm)];
+ const failed = [...verdict.body.matchAll(FAILED_LENS_SECTION)];
  if (failed.length === 0) return null;
  const lenses: SageLensFailure["lenses"] = [];
  for (const [, lens, body] of failed) {
-  const rationale = /^- \*\*\[important\]\*\* `\(lens (?:output|runtime)\):0` — \*\*[^\n]+\*\*\n {2}([^\n]+)/m.exec(body)?.[1];
-  if (rationale === undefined || !/^(?:codex|claude|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/.test(rationale)) return null;
+  const rationale = LENS_RUNTIME_RATIONALE.exec(body)?.[1];
+  if (rationale === undefined || !LENS_EXECUTION_FAILURE.test(rationale)) return null;
   lenses.push({ lens, failure: rationale });
  }
  const summary = `${lenses.length} lens(es) failed to run: ${lenses.map(({ lens }) => lens).join(", ")}.`;
  if (!verdict.summary.endsWith(summary)) return null;
  const findings = verdict.summary.slice(0, -summary.length);
- if (findings !== "" && !/^\d+ finding\(s\): \d+ (?:blocker|important|suggestion|nit)(?:, \d+ (?:blocker|important|suggestion|nit))*; $/.test(findings)) return null;
+ if (findings !== "" && !FINDINGS_SUMMARY_PREFIX.test(findings)) return null;
  return new SageLensFailure(verdict.commitId, lenses);
 }
 

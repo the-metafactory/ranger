@@ -1482,6 +1482,21 @@ function failedReviewSessionOutcome(error: ReviewError, cap: CapSignal | null): 
  return kind === "rate-limit" || kind === "transient" ? "transient" : failedSessionOutcome(error.message, cap);
 }
 
+function reserveLensRetry(ctx: ImplementContext, failure: SageLensFailure, live: Pick<ChangeRequest, "iid" | "headSha">): boolean {
+ const { journal, map, node, generation } = ctx;
+ const repo = map.repo, nodeId = node.ref.id;
+ if (failure.commitId !== live.headSha) throw new ParkSignal(`sage incomplete review read ${failure.commitId} but ${changeRequestLabel(repo, live.iid)}'s head is ${live.headSha} — the head moved during review`);
+ const retryKey = `sage-lens-retry:${JSON.stringify([repo, nodeId, live.headSha])}`;
+ const retry = journal.recoveryTransaction({ nodeId, repo, generation }, () => {
+  if (journal.getHealth(retryKey) !== null) return false;
+  journal.setHealth(retryKey, "reserved");
+  journal.recordEvent("reviewed", { nodeId, repo, detail: `${failure.message}; retrying Sage once at the same head` });
+  return true;
+ });
+ if (!retry) throw new ParkSignal(failure.repeatedMessage());
+ return retry;
+}
+
 function reviewFailure(ctx: ImplementContext, error: ReviewError, round: number): Error {
  const preflight = error.preflight;
  if (preflight?.kind === "transient") {
@@ -1906,19 +1921,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     (r) => ("verdict" in r ? "ok" : failedReviewSessionOutcome(r.error, r.cap)),
    );
    if (!("verdict" in reviewed)) {
-    if (reviewed.error instanceof SageLensFailure) {
-     const failure = reviewed.error;
-     if (failure.commitId !== live.headSha) throw new ParkSignal(`sage incomplete review read ${failure.commitId} but ${changeRequestLabel(repo, open.iid)}'s head is ${live.headSha} — the head moved during review`);
-     const retryKey = `sage-lens-retry:${JSON.stringify([repo, nodeId, live.headSha])}`;
-     const retry = journal.recoveryTransaction({ nodeId, repo, generation: ctx.generation }, () => {
-      if (journal.getHealth(retryKey) !== null) return false;
-      journal.setHealth(retryKey, "reserved");
-      journal.recordEvent("reviewed", { nodeId, repo, detail: `${failure.message}; retrying Sage once at the same head` });
-      return true;
-     });
-     if (retry) continue;
-     throw new ParkSignal(failure.repeatedMessage());
-    }
+    if (reviewed.error instanceof SageLensFailure && reserveLensRetry(ctx, reviewed.error, live)) continue;
     // A review that failed on its substrate's limit resumes elsewhere; any
     // other review failure is an ordinary one.
     if (reviewed.cap === null) throw reviewFailure(ctx, reviewed.error, round);
