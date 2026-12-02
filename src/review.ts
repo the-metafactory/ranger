@@ -28,6 +28,42 @@ export class ReviewError extends Error {
  }
 }
 
+export class SageLensFailure extends ReviewError {
+ constructor(readonly commitId: string, readonly lenses: { lens: string; failure: string }[]) {
+  super(lensFailureMessage(commitId, lenses, "once"));
+ }
+
+ repeatedMessage(): string {
+  return lensFailureMessage(this.commitId, this.lenses, "twice");
+ }
+}
+
+function lensFailureMessage(commitId: string, lenses: SageLensFailure["lenses"], attempts: "once" | "twice"): string {
+ return lenses.map(({ lens, failure }) => `Sage lens ${lens} did not run ${attempts} at ${commitId}: ${failure}`).join("; ");
+}
+
+const FAILED_LENS_SECTION = /^### (.+) — DID NOT RUN\n([\s\S]*?)(?=^### |^---\s*$|(?![\s\S]))/gm;
+const LENS_RUNTIME_RATIONALE = /^- \*\*\[important\]\*\* `\(lens (?:output|runtime)\):0` — \*\*[^\n]+\*\*\n {2}([^\n]+)/m;
+const LENS_EXECUTION_FAILURE = /^(?:codex|claude|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/;
+const FINDINGS_SUMMARY_PREFIX = /^\d+ finding\(s\): \d+ (?:blocker|important|suggestion|nit)(?:, \d+ (?:blocker|important|suggestion|nit))*; $/;
+
+function incompleteLensFailure(verdict: ReviewVerdict): SageLensFailure | null {
+ if (verdict.verdict !== "incomplete" || verdict.body.includes("Prior-round surface coverage is unavailable.")) return null;
+ const failed = [...verdict.body.matchAll(FAILED_LENS_SECTION)];
+ if (failed.length === 0) return null;
+ const lenses: SageLensFailure["lenses"] = [];
+ for (const [, lens, body] of failed) {
+  const rationale = LENS_RUNTIME_RATIONALE.exec(body)?.[1];
+  if (rationale === undefined || !LENS_EXECUTION_FAILURE.test(rationale)) return null;
+  lenses.push({ lens, failure: rationale });
+ }
+ const summary = `${lenses.length} lens(es) failed to run: ${lenses.map(({ lens }) => lens).join(", ")}.`;
+ if (!verdict.summary.endsWith(summary)) return null;
+ const findings = verdict.summary.slice(0, -summary.length);
+ if (findings !== "" && !FINDINGS_SUMMARY_PREFIX.test(findings)) return null;
+ return new SageLensFailure(verdict.commitId, lenses);
+}
+
 export interface ReviewVerdict {
  /** approved | changes-requested | commented (cortex's enum, verbatim). */
  verdict: string;
@@ -145,20 +181,26 @@ export async function sageReview(
   // failure. Any other non-zero exit, or exit 1 without that verdict, is.
   if (result.code !== 0) {
    let verdict: ReviewVerdict | undefined;
-   if (result.code === 1) {
+   if (result.code === 1 || result.code === 2) {
     try {
      verdict = parseVerdictBlock(result.stdout);
     } catch {
      verdict = undefined;
     }
    }
-   if (verdict?.verdict === "changes-requested") return verdict;
+   if (result.code === 1 && verdict?.verdict === "changes-requested") return verdict;
+   if (result.code === 2 && verdict !== undefined) {
+    const incomplete = incompleteLensFailure(verdict);
+    if (incomplete !== null) throw incomplete;
+   }
    throw new ReviewError(
     `sage review ${repo}${changeRequestRef(repo, prNumber)} exited ${result.code}: ${(result.stderr || result.stdout).trim().slice(-400)}`,
     preflightFailure(result),
    );
   }
-  return parseVerdictBlock(result.stdout);
+  const verdict = parseVerdictBlock(result.stdout);
+  if (verdict.verdict === "incomplete") throw new ReviewError("sage review returned an incomplete verdict without failure exit status");
+  return verdict;
  } finally {
   if (app) await recordAppWindow(source, gated.env);
   gated.cleanup();
