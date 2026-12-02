@@ -7,6 +7,7 @@ import { Journal } from "../src/journal.ts";
 import { recordThrottle } from "../src/budget.ts";
 import { rig, restoreEnv } from "./implement-rig.ts";
 import { runNode } from "../src/worker.ts";
+import { SageLensFailure } from "../src/review.ts";
 import { runMergeDesk } from "../src/merge-desk.ts";
 import { processResumeQueue } from "../src/resume.ts";
 import { sweepMap } from "../src/sweep.ts";
@@ -106,6 +107,33 @@ function stillWaking(snapshots: Snapshot[]): Record<string, string[]> {
 const said = (snapshot: Snapshot, nodeId: string, text: string) => snapshot.get(nodeId)?.some((e) => e.includes(text)) ?? false;
 
 describe("a node stuck on a failure that never clears goes quiet within a bounded number of ticks", () => {
+ test("Sage lenses that repeatedly fail to run park after one retry and stay quiet", async () => {
+  const r = await rig({});
+  let calls = 0;
+  r.ctx.reviewer = async (repo, pr) => {
+   calls++;
+   throw new SageLensFailure((await r.github.getPr(repo, pr)).headSha, [{ lens: "CodeQuality", failure: "codex substrate timed out after 600000ms" }]);
+  };
+  try {
+   const outcome = await runNode("20", r.ctx);
+   expect(outcome.status).toBe("parked");
+   expect(outcome.detail).toContain("CodeQuality did not run twice");
+   const before = r.journal.listNodeEvents(REPO, "20");
+   for (let tick = 0; tick < TICKS; tick++) {
+    await sweepMap({ ...r.ctx, phase: "recovery", respawn: () => { throw new Error("parked review must not respawn"); } });
+    await runMergeDesk({ ...r.ctx, github: r.github, spawn: () => { throw new Error("parked review must not spawn"); } });
+   }
+   expect(calls).toBe(2);
+   expect(r.journal.listNodeEvents(REPO, "20")).toEqual(before);
+   expect(r.journal.listResumeQueue()).toEqual([]);
+   expect(activeRecovery(r.journal, nodeRecoveryScope(REPO, "20"))).toBeNull();
+  } finally {
+   r.journal.close();
+   rmSync(r.dir, { recursive: true, force: true });
+   restoreEnv();
+  }
+ }, 60_000);
+
  test.each(["throttled", "recovery"] as const)("a queued resume with an unchanged %s hold journals it once", async hold => {
   const h = host();
   h.node("40");

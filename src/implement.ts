@@ -84,7 +84,7 @@ import { FencedError, type EventKind, type ImplementPhase, type Journal } from "
 import { assembleImplementPrompt } from "./prompt.ts";
 import { branchDefaults, defaultsFromBody, defaultsSection } from "./defaults.ts";
 import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
-import { ReviewError, sageReview, type ReviewVerdict } from "./review.ts";
+import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
 import {
  confirmCap,
@@ -1900,12 +1900,25 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
       };
      } catch (error) {
       if (!(error instanceof ReviewError)) throw error;
-      return { error, cap: error.preflight === null ? await confirmCap(reviewSubstrate, journal, { readers: ctx.substrateReaders }) : null };
+      return { error, cap: error.preflight === null && !(error instanceof SageLensFailure) ? await confirmCap(reviewSubstrate, journal, { readers: ctx.substrateReaders }) : null };
      }
     },
     (r) => ("verdict" in r ? "ok" : failedReviewSessionOutcome(r.error, r.cap)),
    );
    if (!("verdict" in reviewed)) {
+    if (reviewed.error instanceof SageLensFailure) {
+     const failure = reviewed.error;
+     if (failure.commitId !== live.headSha) throw new ParkSignal(`sage incomplete review read ${failure.commitId} but ${changeRequestLabel(repo, open.iid)}'s head is ${live.headSha} — the head moved during review`);
+     const retryKey = `sage-lens-retry:${JSON.stringify([repo, nodeId, live.headSha])}`;
+     const retry = journal.recoveryTransaction({ nodeId, repo, generation: ctx.generation }, () => {
+      if (journal.getHealth(retryKey) !== null) return false;
+      journal.setHealth(retryKey, "reserved");
+      journal.recordEvent("reviewed", { nodeId, repo, detail: `${failure.message}; retrying Sage once at the same head` });
+      return true;
+     });
+     if (retry) continue;
+     throw new ParkSignal(failure.repeatedMessage());
+    }
     // A review that failed on its substrate's limit resumes elsewhere; any
     // other review failure is an ordinary one.
     if (reviewed.cap === null) throw reviewFailure(ctx, reviewed.error, round);
