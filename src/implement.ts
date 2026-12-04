@@ -137,7 +137,7 @@ export type Reviewer = (
  repo: string,
  prNumber: number,
  readOnlyToken: string,
- opts: { substrate: SubstrateName; nice?: number; reviewAuthor?: string; tokenSource?: string },
+ opts: { substrate: SubstrateName; nice?: number; lensTimeoutSec?: number; reviewAuthor?: string; tokenSource?: string },
 ) => Promise<ReviewVerdict>;
 
 export type WorkerRun = (prompt: string, opts: RunOptions) => Promise<RunResult>;
@@ -1909,6 +1909,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
        verdict: await reviewer(repo, open.iid, reviewToken.token, {
         substrate: reviewSubstrate,
         nice: config.workers.niceness,
+        lensTimeoutSec: config.workers.sageLensTimeoutSec,
         reviewAuthor: botIdentity,
         tokenSource: reviewToken.source,
        }),

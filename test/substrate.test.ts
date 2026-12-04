@@ -1242,7 +1242,8 @@ describe("sageReview passes the chosen substrate (sage src/cli/index.ts --substr
   process.env.SAGE_ARGV_OUT = out;
   try {
    await sageReview("acme/widgets", 7, "ghp_readonly", { command: fake, substrate: "claude" });
-   expect(readFileSync(out, "utf8").trim().split("\n").slice(-2)).toEqual(["--substrate", "claude"]);
+   const first = readFileSync(out, "utf8").trim().split("\n");
+   expect(first[first.indexOf("--substrate") + 1]).toBe("claude");
    const verdict = await sageReview("acme/widgets", 7, "ghp_readonly", { command: fake, substrate: "codex" });
    expect(verdict.verdict).toBe("approved");
    expect(readFileSync(out, "utf8").trim().split("\n")).toEqual([
@@ -1251,6 +1252,8 @@ describe("sageReview passes the chosen substrate (sage src/cli/index.ts --substr
     "--emit-verdict-block",
     "--substrate",
     "codex",
+    "--timeout",
+    "1500",
    ]);
    // The fake holds sage's argv contract: a substrate sage does not know is
    // an ordinary review failure.

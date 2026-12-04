@@ -4,6 +4,7 @@ import { meteredGauge, meteredOpaque, READ_ONLY_TOKEN_SOURCE, SAGE_APP_SOURCE_PR
 import { nodeKey } from "./forge-ref.ts";
 import { changeRequestRef } from "./forge-text.ts";
 import type { SubstrateName } from "./store/schema.ts";
+import { DEFAULT_SAGE_LENS_TIMEOUT_SEC, SAGE_REVIEW_WAIT_MS } from "./sage-timeout.ts";
 import { runReadRetryingTransient, type TransientRetryOptions } from "./transient.ts";
 import { gatedEnv } from "./token-gate.ts";
 import { workerHostEnv } from "./worker-env.ts";
@@ -77,9 +78,6 @@ export interface ReviewVerdict {
  body: string;
 }
 
-/** Sage's per-review wall clock (several lenses, each up to ~17 min by default). */
-const REVIEW_TIMEOUT_MS = 40 * 60 * 1000;
-
 const preflightFailureSchema = z.object({
  kind: z.enum(["auth", "rate-limit", "transient", "unknown"]),
  http_status: z.number().int().optional(),
@@ -136,7 +134,7 @@ export async function sageReview(
  repo: string,
  prNumber: number,
  readOnlyToken: string,
- opts: { command?: string; timeoutMs?: number; substrate: SubstrateName; nice?: number; reviewAuthor?: string; tokenSource?: string; retry?: Pick<TransientRetryOptions, "sleep"> },
+ opts: { command?: string; timeoutMs?: number; lensTimeoutSec?: number; substrate: SubstrateName; nice?: number; reviewAuthor?: string; tokenSource?: string; retry?: Pick<TransientRetryOptions, "sleep"> },
 ): Promise<ReviewVerdict> {
  if (opts.substrate === "pi") throw new ReviewError("Pi cannot run reviews");
  // Ranger posts each round as a PR comment under its machine account, not as
@@ -151,6 +149,7 @@ export async function sageReview(
  try {
   const args = ["review", nodeKey(repo, prNumber), "--emit-verdict-block"];
   args.push("--substrate", opts.substrate);
+  args.push("--timeout", String(opts.lensTimeoutSec ?? DEFAULT_SAGE_LENS_TIMEOUT_SEC));
   const run: typeof runCmd = async (bin, args, options) => {
    const result = await runCmd(bin, args, options);
    if (!app) return result;
@@ -163,7 +162,7 @@ export async function sageReview(
    args,
    {
     env: gated.env,
-    timeoutMs: opts.timeoutMs ?? REVIEW_TIMEOUT_MS,
+    timeoutMs: opts.timeoutMs ?? SAGE_REVIEW_WAIT_MS,
     processGroup: true,
     ...(opts.nice === undefined ? {} : { nice: opts.nice }),
    },

@@ -8,6 +8,7 @@ import { z } from "zod";
 import { parseForgeRef, repoIdentity, validReadTokenPrefix } from "./forge-ref.ts";
 import { workerEnvPasses } from "./untrusted-env.ts";
 import { HOST_PATTERN, HOST_SESSIONS } from "./remote-job.ts";
+import { DEFAULT_SAGE_LENS_TIMEOUT_SEC, SAGE_REVIEW_WAIT_MS } from "./sage-timeout.ts";
 import { SUBSTRATE_NAMES } from "./store/schema.ts";
 import { GitHubApiBaseUrlSchema } from "./github-api-base.ts";
 export { REPO_PATTERN } from "./forge-ref.ts";
@@ -350,6 +351,7 @@ const WorkersSchema = z.object({
   * signals a decision is needed, not another patch).
   */
  reviewRounds: z.number().int().positive().default(2),
+ sageLensTimeoutSec: z.number().int().positive().default(DEFAULT_SAGE_LENS_TIMEOUT_SEC),
  /**
   * How many commits an implement PR's branch may trail origin/<base> before
   * the review loop merges the base in, ahead of any review or probe run
@@ -558,6 +560,11 @@ const RangerConfigSchema = z.object({
   jobs => jobs === undefined || new Set(jobs.map(j => j.name)).size === jobs.length,
   "job names must be unique",
  ),
+}).superRefine((config, ctx) => {
+ const lensMs = config.workers.sageLensTimeoutSec * 1000;
+ if (lensMs >= SAGE_REVIEW_WAIT_MS) {
+  ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workers", "sageLensTimeoutSec"], message: `a per-lens limit of ${config.workers.sageLensTimeoutSec} s does not fit inside ranger's own wait on one sage review (${SAGE_REVIEW_WAIT_MS / 1000} s)` });
+ }
 });
 
 export type RangerMapConfig = z.infer<typeof MapSchema>;

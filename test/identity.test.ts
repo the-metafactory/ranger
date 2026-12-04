@@ -7,6 +7,7 @@ import {
  writeEnv,
 } from "../src/identity.ts";
 import type { RangerConfig } from "../src/config.ts";
+import { workerSettings } from "./config-fixture.ts";
 
 function config(over: Partial<RangerConfig> = {}): RangerConfig {
  return {
@@ -16,7 +17,7 @@ function config(over: Partial<RangerConfig> = {}): RangerConfig {
   bot: {},
   principal: { login: "jcfischer" },
   state: { journalPath: ":memory:", canonicalRoot: "/tmp/repos", legacyMapRoots: {} },
-  workers: { spawnCapPerDay: 10, laneSlots: { visual: 1, headless: 1 }, jobSlots: { visual: 1, headless: 1 }, wallClockMin: 90, maxAttempts: 2, probeRequeues: 2, deadmanThreshold: 3, reviewRounds: 2, maxBehindBase: 20, noCiGraceMin: 30, niceness: 10 },
+  workers: workerSettings,
   budget: { graphqlFloor: 1000, rateLimitCooldownMin: 10, frontierMaxAgeMin: 60 },
   ratify: { readsPerTick: 10 },
   intake: { model: "haiku" },
