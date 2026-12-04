@@ -10,6 +10,7 @@ import {
   TOKEN_GATE_CACHE_MS,
 } from "../src/token-gate.ts";
 import type { RangerConfig } from "../src/config.ts";
+import { workerSettings } from "./config-fixture.ts";
 import type { runCmd, RunResult } from "../src/exec.ts";
 import { GitHubCoreCooldown, meteredGh } from "../src/github-usage.ts";
 
@@ -339,7 +340,7 @@ describe("resolveReadOnlyToken", () => {
     bot: {},
     principal: { login: "jcfischer" },
     state: { journalPath: ":memory:", canonicalRoot: "/tmp/ranger-repos", legacyMapRoots: {} },
-    workers: { spawnCapPerDay: 10, laneSlots: { visual: 1, headless: 1 }, jobSlots: { visual: 1, headless: 1 }, wallClockMin: 90, maxAttempts: 2, probeRequeues: 2, deadmanThreshold: 3, reviewRounds: 2, sageLensTimeoutSec: 1500, maxBehindBase: 20, noCiGraceMin: 30, niceness: 10 },
+    workers: workerSettings,
   budget: { graphqlFloor: 1000, rateLimitCooldownMin: 10, frontierMaxAgeMin: 60 },
   ratify: { readsPerTick: 10 },
   intake: { model: "haiku" },
