@@ -166,6 +166,10 @@ workers:
   deadmanThreshold: 3
   # Sage review rounds per implement-lane PR before ranger parks + escalates.
   reviewRounds: 2
+  # Sage's per-lens substrate limit in seconds (`sage review --timeout`), ahead
+  # of sage's 600 s default. Must fit inside ranger's own 40-minute wait on one
+  # review, and the config is refused otherwise.
+  sageLensTimeoutSec: 1500
   # Commits a PR branch may trail origin/<base> before a base merge pass
   # brings the base in, ahead of the next review or probe run.
   maxBehindBase: 20

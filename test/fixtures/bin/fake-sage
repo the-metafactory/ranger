@@ -5,12 +5,19 @@
 set -euo pipefail
 # Accept only the argv real sage's `review` takes from ranger (sage 0.2.12,
 # a4f12c9, src/cli/index.ts: `--emit-verdict-block`, `--substrate <name>`
-# with {pi|claude|codex}); anything else fails like commander's usage error.
+# with {pi|claude|codex}, `--timeout <seconds>`); anything else fails like
+# commander's usage error.
 if [ "${1:-}" != "review" ] || [ $# -lt 2 ]; then echo "error: usage: sage review <ref>" >&2; exit 2; fi
+if [ -n "${SAGE_FAKE_ARGS:-}" ]; then printf '%s\n' "$*" >> "$SAGE_FAKE_ARGS"; fi
 shift 2
 while [ $# -gt 0 ]; do
   case "$1" in
     --emit-verdict-block) shift ;;
+    --timeout)
+      case "${2:-}" in
+        ''|*[!0-9]*) echo "error: --timeout needs a number of seconds" >&2; exit 2 ;;
+        *) shift 2 ;;
+      esac ;;
     --substrate)
       case "${2:-}" in
         pi|claude|codex) shift 2 ;;

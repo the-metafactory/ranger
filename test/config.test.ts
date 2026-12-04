@@ -335,6 +335,29 @@ describe("loadConfig", () => {
   test("missing file → ConfigError", () => {
     expect(() => loadConfig("/nonexistent/ranger.yaml")).toThrow(ConfigError);
   });
+
+  test("the per-lens sage limit defaults to 1500 s and a configured value passes through (node #613)", () => {
+    const base = ["maps:", "  - repo: acme/widgets", "    root: 1"];
+    withConfig(base.join("\n"), (path) => {
+      expect(loadConfig(path).config.workers.sageLensTimeoutSec).toBe(1500);
+    });
+    withConfig([...base, "workers:", "  sageLensTimeoutSec: 900"].join("\n"), (path) => {
+      expect(loadConfig(path).config.workers.sageLensTimeoutSec).toBe(900);
+    });
+  });
+
+  test("a per-lens sage limit that does not fit inside ranger's own review wait is refused (node #613)", () => {
+    const base = ["maps:", "  - repo: acme/widgets", "    root: 1", "workers:", "  sageLensTimeoutSec:"];
+    withConfig([...base, "    2399"].join("\n"), (path) => {
+      expect(loadConfig(path).config.workers.sageLensTimeoutSec).toBe(2399);
+    });
+    for (const seconds of [2400, 3600]) {
+      withConfig([...base, `    ${seconds}`].join("\n"), (path) => {
+        expect(() => loadConfig(path)).toThrow(/workers\.sageLensTimeoutSec/);
+        expect(() => loadConfig(path)).toThrow(/does not fit inside ranger's own wait/);
+      });
+    }
+  });
 });
 
 describe("hostBusy and workers.busyLoad (O2)", () => {
