@@ -821,7 +821,7 @@ async function runImplementNode(
    await handleSubstrateCap(ctx, { nodeId, generation, worktree, branch }, cap, outcome, capped);
   } catch (error) {
    if (error instanceof HostLoadPark) return hostLoadParkRun(ctx, nodeId, node.node.title, error.message);
-   if (error instanceof ReviewRateLimitWait || error instanceof BuildQuotaWait) return reviewWaitRun(ctx, nodeId, generation, error.message);
+   if (error instanceof ReviewRateLimitWait || error instanceof BuildQuotaWait) return queuedWaitRun(ctx, nodeId, generation, error.message);
    if (error instanceof ParkSignal || error instanceof GitSafetyError) {
     return parkRun(ctx, nodeId, node.node.title, error.message);
    }
@@ -913,7 +913,7 @@ async function hostLoadParkRun(
  return { nodeId, repo, status: "failed", detail, workerExit: null };
 }
 
-function reviewWaitRun(ctx: RunNodeContext, nodeId: string, generation: number, detail: string): RunNodeOutcome {
+function queuedWaitRun(ctx: RunNodeContext, nodeId: string, generation: number, detail: string): RunNodeOutcome {
  const { journal, map } = ctx;
  const repo = map.repo;
  const owner = { nodeId, repo, generation };
