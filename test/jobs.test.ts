@@ -306,6 +306,18 @@ describe("node #301 — scheduled jobs", () => {
   expect(probed).not.toContain("https://openrouter.ai/api/v1/models");
  });
 
+ test("a job that pins Pi still runs Pi when substrates.builds leaves Pi out of node builds", async () => {
+  const r = rig([{ ...SHORT, substrates: ["pi"], host: "macjcf.local", pi: { provider: "spark", model: "longctx-think" } }],
+   { substrates: { builds: ["claude", "codex"], pi: { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017" } } });
+  const runId = await startedRun(r);
+  const s = session({ stdout: "remote log: macjcf:/x.log\n" });
+  const unavailable = () => Promise.reject(new Error("no quota read"));
+  const outcome = await runJob(runId, { config: r.config, journal: r.journal, runSession: s.runSession, ledger: r.ledger,
+   substrateReaders: { claude: unavailable, codex: unavailable }, endpointProbe: async () => true });
+  expect(outcome).toMatchObject({ status: "succeeded", substrate: "pi" });
+  expect(s.calls[0].args.at(-1)!.replaceAll("'\\''", "'")).toContain("'pi' '-p' '--provider' 'spark' '--model' 'longctx-think'");
+ });
+
  test("without requireResult a clean exit with no result still succeeds", async () => {
   const r = rig();
   const runId = await startedRun(r);

@@ -82,7 +82,7 @@ describe("Pi in the build share", () => {
   ];
   expect(readings.map((r) => isEligible(r, CONFIG, NOW)?.headroom)).toEqual([10, 20, 30]);
   const recentBuilds = { claude: 0, codex: 0, pi: 0 };
-  for (let i = 0; i < 60; i++) recentBuilds[selectForBuild({ readings, now: NOW, config: CONFIG, recentBuilds })] += 1;
+  for (let i = 0; i < 60; i++) recentBuilds[selectForBuild({ readings, now: NOW, config: CONFIG, recentBuilds })!] += 1;
   expect(recentBuilds).toEqual({ claude: 10, codex: 20, pi: 30 });
  });
 
@@ -160,7 +160,7 @@ describe("what a selection reads", () => {
   const readers = { claude: tired("claude"), codex: tired("codex") };
   const select = defaultNodeSelector(rangerConfig("spark"), journal, readers);
   const picks = new Set<string>();
-  for (let i = 0; i < 4; i++) picks.add(await select({} as RangerMapConfig, "implement"));
+  for (let i = 0; i < 4; i++) picks.add((await select({} as RangerMapConfig, "implement"))!);
   expect(picks).toEqual(new Set(["claude", "codex"]));
   const { substrate } = await selectSubstrate(journal, { config: CONFIG, excluded: new Set(), readers, pick: selectForBuild, refresh: buildQuotaSubstrates(rangerConfig("spark")) });
   expect(substrate).not.toBe("pi");
@@ -172,7 +172,7 @@ describe("what a selection reads", () => {
   const select = defaultNodeSelector(rangerConfig("spark"), journal, { claude: quota("claude"), codex: quota("codex") });
   const picks = { claude: 0, codex: 0, pi: 0 };
   for (let i = 0; i < 10; i++) {
-   const substrate = await select({} as RangerMapConfig, "implement");
+   const substrate = (await select({} as RangerMapConfig, "implement"))!;
    picks[substrate] += 1;
    journal.startSubstrateSession({ substrate, kind: "worker", repo: "acme/widgets", nodeId: "7", generation });
   }

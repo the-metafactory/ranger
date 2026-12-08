@@ -646,9 +646,10 @@ export async function ensureFreshReading(
  }
 }
 
-/** The substrates a build selection refreshes: Pi's credit only when Pi runs on OpenRouter, the provider that credit measures. */
+/** The substrates a build selection refreshes: those `substrates.builds` allows, and Pi's credit only when Pi runs on OpenRouter, the provider that credit measures. */
 export function buildQuotaSubstrates(config: RangerConfig): SubstrateName[] {
- return config.substrates.pi.provider === "openrouter" ? QUOTA_SUBSTRATES : STRONG_SUBSTRATES;
+ return (config.substrates.pi.provider === "openrouter" ? QUOTA_SUBSTRATES : STRONG_SUBSTRATES)
+  .filter((name) => config.substrates.builds?.includes(name) ?? true);
 }
 
 /** Refresh `substrates` (by default the strong two) concurrently, then return their readings and no others. */

@@ -9,7 +9,7 @@ import { BUILD_SHARE_WINDOW_MS, selectForBuild } from "./substrate-policy.ts";
 
 export interface NodePreflightResult { substrate?: SubstrateName; checks: DependencyCheck[] }
 export interface DispatchDeps { nodeSelector?: NodeSelector; endpointProbe?: EndpointProbe; endpointLookup?: EndpointLookup }
-export type NodeSelector = (map: RangerMapConfig, lane: "implement" | "research") => Promise<SubstrateName>;
+export type NodeSelector = (map: RangerMapConfig, lane: "implement" | "research") => Promise<SubstrateName | null>;
 export async function selectNodeSubstrate(journal: Journal, config: RangerConfig, excluded: ReadonlySet<SubstrateName>, readers?: SubstrateReaders) {
  return selectSubstrate(journal, { config: config.substrates, excluded, readers, pick: selectForBuild, refresh: buildQuotaSubstrates(config) });
 }
@@ -22,7 +22,7 @@ export function defaultNodeSelector(config: RangerConfig, journal: Journal, read
   readings ??= freshReadings(journal, config.substrates, now, readers, buildQuotaSubstrates(config));
   recentBuilds ??= journal.buildCountsSince(new Date(now.getTime() - BUILD_SHARE_WINDOW_MS));
   const substrate = selectForBuild({ readings: await readings, now, config: config.substrates, recentBuilds });
-  recentBuilds[substrate] = (recentBuilds[substrate] ?? 0) + 1;
+  if (substrate !== null) recentBuilds[substrate] = (recentBuilds[substrate] ?? 0) + 1;
   return substrate;
  };
 }
@@ -36,6 +36,7 @@ export async function nodePreflight(args: {
  if (!args.requiresModel || args.selector === undefined || process.env.RANGER_WORKER_CMD) return { checks };
  if (args.config === undefined) throw new OperationFailure({ kind: "unknown", operation: "node-selection", evidence: "model dispatch has no configuration", action: "supply the model dispatch configuration" });
  const selected = await args.selector(args.map, args.lane);
+ if (selected === null) return { checks };
  const model = await requireEndpoint(args.config, selected, undefined, args.probe, args.lookup);
  if (model !== undefined) checks.push(model);
  return { substrate: selected, checks };
