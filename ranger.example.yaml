@@ -211,7 +211,8 @@ budget:
   # sentinel (newest issue update + newest issue event) has not moved.
   frontierMaxAgeMin: 60
 
-# Implement sessions and fix passes use Claude or Codex quota, then Pi.
+# Implement sessions and fix passes use Claude or Codex quota, then Pi
+# (see substrates.builds to leave Pi out).
 # Reviews use Claude or Codex and wait when neither is eligible.
 # Review prefers a substrate other than the one that wrote the PR head.
 # Quota thresholds rise linearly toward 100% at reset.
@@ -223,6 +224,11 @@ substrates:
   fiveHourMaxUsedPct: 70
   # 7-day window: eligible below this at window start; threshold rises to 100% at reset.
   sevenDayMaxUsedPct: 80
+  # Substrates implement sessions and fix passes may run on. Leave out pi and a
+  # build with no eligible Claude or Codex quota waits (row failed, resume
+  # queued) instead of falling back to Pi. A job's own substrates list still runs Pi.
+  # Absent: all three.
+  # builds: [claude, codex]
   # Claude probe reading max age, minutes. A stale reading triggers a haiku probe.
   claudeProbeMaxAgeMin: 15
   # Codex reading max age, minutes. A stale reading triggers an app-server read.

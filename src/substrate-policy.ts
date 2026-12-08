@@ -18,6 +18,11 @@ export const PI_CREDIT_MAX_AGE_MIN = 10;
 
 export type SubstrateConfig = Omit<RangerConfig["substrates"], "claude" | "pi" | "codex">;
 
+/** The quota substrates `substrates.builds` lets a build run on; all of them when unset. */
+export function buildSubstrates(config: SubstrateConfig): SubstrateName[] {
+ return QUOTA_SUBSTRATES.filter((name) => config.builds?.includes(name) ?? true);
+}
+
 export interface SelectionInput {
  readings: SubstrateReading[];
  now: Date;
@@ -128,11 +133,13 @@ export const BUILD_SHARE_WINDOW_MS = 5 * 60 * 60_000;
  * Pi while its key allowance has room) share the builds in proportion to
  * their headroom. The next build goes to the one
  * whose recent builds, this one included, are fewest per point of headroom;
- * ties go to the most headroom. None eligible: Pi.
+ * ties go to the most headroom. Only `substrates.builds` take part. None
+ * eligible: Pi, or null (the build waits) when `substrates.builds` leaves Pi out.
  */
-export function selectForBuild(input: SelectionInput): SubstrateName {
+export function selectForBuild(input: SelectionInput): SubstrateName | null {
+ const allowed = buildSubstrates(input.config);
  const load = (e: EligibleSubstrate): number => ((input.recentBuilds?.[e.name] ?? 0) + 1) / e.headroom;
- return eligibleAmong(QUOTA_SUBSTRATES, input).sort((a, b) => load(a) - load(b))[0]?.name ?? "pi";
+ return eligibleAmong(allowed, input).sort((a, b) => load(a) - load(b))[0]?.name ?? (allowed.includes("pi") ? "pi" : null);
 }
 
 export function selectForReview(input: SelectionInput, authorSubstrate: SubstrateName): SubstrateName | null {

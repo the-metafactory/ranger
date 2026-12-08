@@ -445,7 +445,7 @@ describe("selectForBuild", () => {
   const recentBuilds = { claude: 0, codex: 0 };
   for (let i = 0; i < 30; i++) {
    const picked = selectForBuild({ readings, now, config: DEFAULT_CONFIG, recentBuilds });
-   if (picked === "pi") throw new Error("both are eligible");
+   if (picked === "pi" || picked === null) throw new Error("both are eligible");
    recentBuilds[picked] += 1;
   }
   expect(recentBuilds).toEqual({ claude: 10, codex: 20 });

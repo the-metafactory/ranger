@@ -72,7 +72,7 @@ import { saveWorkerLog } from "./worker-log.ts";
 import { BudgetDeferral } from "./budget.ts";
 import { findNodePr, finishClosedElsewhere } from "./closed-elsewhere.ts";
 import type { ForgePort } from "./forge.ts";
-import { HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
+import { BuildQuotaWait, HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
 import { implementLane } from "./lanes.ts";
 import { journalOutcome, policyBlockedOutcome } from "./outcomes.ts";
 import { assertResearchFindingsOnly, researchCi, type ResearchCiTiming } from "./research-ci.ts";
@@ -394,7 +394,7 @@ function resolveReaders(ctx: RunNodeContext): SubstrateReaders | undefined {
 async function selectBuildSubstrate(
  ctx: RunNodeContext,
  excluded: ReadonlySet<SubstrateName>,
-): Promise<{ substrate: SubstrateName; chosenOn: string }> {
+): Promise<{ substrate: SubstrateName | null; chosenOn: string }> {
  if (ctx.substrate !== undefined && excluded.size === 0) {
   return { substrate: ctx.substrate, chosenOn: "fixed by the caller" };
  }
@@ -705,6 +705,7 @@ async function runSession(
   envCmd === undefined
    ? await selectBuildSubstrate(ctx, capped)
    : { substrate: undefined, chosenOn: "RANGER_WORKER_CMD override; its heads count as Pi-written" };
+ if (substrate === null) throw new BuildQuotaWait(`Build waiting for quota: substrates.builds leaves out Pi (${chosenOn})`);
  const workerCmd = envCmd ?? resolveWorkerCommand(ctx, substrate as SubstrateName, session.canonical);
  // The pinned model (node #60), only when ranger built the command from its
  // config: an operator's or a test's command carries no model ranger knows.
@@ -772,7 +773,7 @@ async function runImplementNode(
  // capped and the node resumes in this supervisor on the next eligible one,
  // re-deriving its phase from GitHub (F2). Build and review selection both
  // leave out the substrates capped in this run and Pi never caps, so each
- // strong substrate caps at most once and the loop ends on Pi at the latest.
+ // strong substrate caps at most once and the loop ends on Pi or a BuildQuotaWait.
  const session: SessionScope = {
   config: ctx.wallClockMin === undefined
    ? config
@@ -820,7 +821,7 @@ async function runImplementNode(
    await handleSubstrateCap(ctx, { nodeId, generation, worktree, branch }, cap, outcome, capped);
   } catch (error) {
    if (error instanceof HostLoadPark) return hostLoadParkRun(ctx, nodeId, node.node.title, error.message);
-   if (error instanceof ReviewRateLimitWait) return reviewWaitRun(ctx, nodeId, generation, error.message);
+   if (error instanceof ReviewRateLimitWait || error instanceof BuildQuotaWait) return queuedWaitRun(ctx, nodeId, generation, error.message);
    if (error instanceof ParkSignal || error instanceof GitSafetyError) {
     return parkRun(ctx, nodeId, node.node.title, error.message);
    }
@@ -912,7 +913,7 @@ async function hostLoadParkRun(
  return { nodeId, repo, status: "failed", detail, workerExit: null };
 }
 
-function reviewWaitRun(ctx: RunNodeContext, nodeId: string, generation: number, detail: string): RunNodeOutcome {
+function queuedWaitRun(ctx: RunNodeContext, nodeId: string, generation: number, detail: string): RunNodeOutcome {
  const { journal, map } = ctx;
  const repo = map.repo;
  const owner = { nodeId, repo, generation };

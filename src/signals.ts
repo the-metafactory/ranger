@@ -23,3 +23,11 @@ export class HostLoadPark extends ParkSignal {
  * recovery budget. A ParkSignal, for the same reason as HostLoadPark.
  */
 export class ReviewRateLimitWait extends ParkSignal {}
+
+/**
+ * No substrate in `substrates.builds` has quota for a build, and Pi is not
+ * among them: nothing is wrong with the node. Handled like
+ * ReviewRateLimitWait: the row ends `failed` with a resume queued, and no
+ * recovery budget is spent.
+ */
+export class BuildQuotaWait extends ParkSignal {}

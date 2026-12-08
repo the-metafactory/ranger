@@ -447,7 +447,7 @@ export async function runJob(runId: number, ctx: RunJobContext): Promise<RunJobO
    const picked = (await selectSubstrate(journal, {
     config: jobConfig.substrates, excluded: new Set(), readers: ctx.substrateReaders, pick: selectForBuild, refresh: buildQuotaSubstrates(jobConfig),
    })).substrate;
-   if (permitted.includes(picked)) substrate = picked;
+   if (picked !== null && permitted.includes(picked)) substrate = picked;
   } catch {
    substrate = permitted[0] ?? substrate;
   }

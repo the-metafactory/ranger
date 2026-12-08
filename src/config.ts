@@ -412,6 +412,9 @@ const SubstratesSchema = z.object({
  claudeProbeMaxAgeMin: z.number().int().positive().default(15),
  /** Codex reading max age, minutes (default 5). */
  codexReadMaxAgeMin: z.number().int().positive().default(5),
+ builds: z.array(z.enum(SUBSTRATE_NAMES)).min(1).optional().describe(
+  "Substrates node builds and fix passes may run on (absent: all three). Without pi, a build with no eligible Claude or Codex quota waits for it instead of falling back to Pi. A job's own substrates list still runs Pi.",
+ ),
  claude: ClaudeSubstrateSchema.default({}),
  /** Codex substrate configuration: the model and reasoning effort a worker runs. */
  codex: CodexSubstrateSchema.default({}),
