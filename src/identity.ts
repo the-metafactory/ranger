@@ -5,8 +5,9 @@ import { join } from "node:path";
 import type { RangerAuthConfig, RangerConfig } from "./config.ts";
 import { principalLoginForRepo } from "./config.ts";
 import { runCmd, type RunOptions } from "./exec.ts";
-import { meteredGh, WRITE_TOKEN_SOURCE } from "./github-usage.ts";
+import { githubTokenFingerprint, meteredGh, WRITE_TOKEN_SOURCE } from "./github-usage.ts";
 import { parseForgeRef, qualifiedRepo } from "./forge-ref.ts";
+import { once, type RunMemo } from "./run-memo.ts";
 import { glabConfigEnv } from "./glab-config-dir.ts";
 import { workerEnvPasses } from "./untrusted-env.ts";
 
@@ -175,11 +176,22 @@ export async function gitlabApiWrite(
 }
 
 /** Resolve GET /user's login (GitHub) or username (GitLab) under the pinned token. */
-export async function loginForToken(
+export function loginForToken(
  token: string,
  repo: string,
  opts: RunOptions = {},
  runner: typeof runCmd = runCmd,
+ memo?: RunMemo,
+): Promise<string> {
+ const ref = parseForgeRef(repo);
+ return once(memo, `login:${ref.forge}:${ref.host}:${githubTokenFingerprint(token)}`, () => readLogin(token, repo, opts, runner));
+}
+
+async function readLogin(
+ token: string,
+ repo: string,
+ opts: RunOptions,
+ runner: typeof runCmd,
 ): Promise<string> {
  const ref = parseForgeRef(repo);
  if (ref.forge === "gitlab") return gitlabLogin(await gitlabGet(token, repo, "/user", runner, opts));
@@ -223,10 +235,11 @@ export async function resolveBotIdentity(
  repo: string,
  runner: typeof runCmd = runCmd,
  env: NodeJS.ProcessEnv = process.env,
+ memo?: RunMemo,
 ): Promise<string> {
  const ref = parseForgeRef(repo);
  if (ref.forge === "gitlab") return (await resolveGitLabBot(config, token, repo, runner, env)).login;
- const resolved = await loginForToken(token, repo, { env }, runner);
+ const resolved = await loginForToken(token, repo, { env }, runner, memo);
  if (config.bot.identity !== undefined && config.bot.identity.length > 0) {
   if (resolved !== config.bot.identity) {
    throw new WriteGateError(
@@ -388,8 +401,9 @@ export async function assertWriteIdentity(
  repo: string,
  env: NodeJS.ProcessEnv = process.env,
  runner: typeof runCmd = runCmd,
+ memo?: RunMemo,
 ): Promise<{ token: string; botIdentity: string }> {
- const { token, botIdentity } = await writeIdentity(config, repo, env, runner);
+ const { token, botIdentity } = await writeIdentity(config, repo, env, runner, memo);
  return { token, botIdentity };
 }
 
@@ -415,6 +429,7 @@ async function writeIdentity(
  repo: string,
  env: NodeJS.ProcessEnv,
  runner: typeof runCmd,
+ memo?: RunMemo,
 ): Promise<{ token: string; botIdentity: string; gitlabUser?: Record<string, unknown> | null }> {
  // Missing host policy refuses even before attempting an identity read.
  writePrincipal(config, repo);
@@ -423,6 +438,6 @@ async function writeIdentity(
   const bot = await resolveGitLabBot(config, credential.token, repo, runner, env);
   return { token: credential.token, botIdentity: bot.login, gitlabUser: bot.user };
  }
- const botIdentity = await resolveBotIdentity(config, credential.token, repo, runner, env);
+ const botIdentity = await resolveBotIdentity(config, credential.token, repo, runner, env, memo);
  return { token: credential.token, botIdentity };
 }

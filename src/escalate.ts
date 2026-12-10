@@ -8,6 +8,7 @@ import { classify, hitlWaiting, loadProbeRegistry, type ClassifiedNode } from ".
 import { cachedRootAuthor, needsRootAuthor, readRootAuthor } from "./root-author.ts";
 import { BudgetDeferral, budgetPolicy, budgetedRead } from "./budget.ts";
 import { readFrontier } from "./frontier-cache.ts";
+import type { RunMemo } from "./run-memo.ts";
 import { AUDIT_CALL_TIMEOUT_MS, GRAPH_CALL_TIMEOUT_MS, graphAudit, graphNode } from "./graph.ts";
 import { LeaseLostError, type OwnedCheck, withEscalateLock } from "./lock.ts";
 import type { ResolvedToken } from "./token-gate.ts";
@@ -70,9 +71,9 @@ async function escalateOneMap(
   map: RangerMapConfig,
   journal: Journal,
   registry: ReturnType<typeof loadProbeRegistry>,
-  opts: { now: Date; passDeadline: number; owned: OwnedCheck; clock?: () => number },
+  opts: { now: Date; passDeadline: number; owned: OwnedCheck; clock?: () => number; memo?: RunMemo },
 ): Promise<EscalateMapResult> {
-  const { now, passDeadline, owned, clock = Date.now } = opts;
+  const { now, passDeadline, owned, clock = Date.now, memo } = opts;
   const base = emptyMapResult(map);
 
   // Pre-map deadline gate: if the tick-wide pass deadline has already passed
@@ -114,6 +115,7 @@ async function escalateOneMap(
       // graph-call bound, so it fits its 120s budget.
       audit: "if-missing",
       auditTimeoutMs: GRAPH_CALL_TIMEOUT_MS,
+      memo,
     });
 
     // A `propose` research node the walk takes gets no HITL card (node #246, D6).
@@ -254,7 +256,7 @@ async function proposalCards(
 export async function escalateMaps(
   config: RangerConfig,
   journal: Journal,
-  opts: { now?: Date; clock?: () => number; passMs?: number; step?: (map: RangerMapConfig, deadline: number) => Promise<EscalateMapResult> } = {},
+  opts: { now?: Date; clock?: () => number; passMs?: number; step?: (map: RangerMapConfig, deadline: number) => Promise<EscalateMapResult>; memo?: RunMemo } = {},
 ): Promise<EscalateResult> {
   return withEscalateLock(journal, async (owned) => {
     const now = opts.now ?? new Date();
@@ -276,7 +278,7 @@ export async function escalateMaps(
       try {
         owned();
         result = await (opts.step ? opts.step(map, passDeadline) :
-          escalateOneMap(config, map, journal, registry, { now, passDeadline, owned, clock }));
+          escalateOneMap(config, map, journal, registry, { now, passDeadline, owned, clock, memo: opts.memo }));
         if (result.budgetDeferred === undefined) journal.setHealth(LAST_ESCALATE_MAP, mapKey(map));
       } catch (error) {
         result = { ...emptyMapResult(map), ok: false, error: error instanceof Error ? error.message : String(error) };

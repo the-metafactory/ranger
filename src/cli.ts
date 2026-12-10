@@ -23,12 +23,15 @@ import {
  type RangerMapConfig,
 } from "./config.ts";
 import {
- graphAudit,
- graphFrontier,
  graphNode,
  type FrontierEntry,
+ type GraphCallOptions,
  type NodeResult,
 } from "./graph.ts";
+import { readFrontier } from "./frontier-cache.ts";
+import { budgetPolicy } from "./budget.ts";
+import { runCmd } from "./exec.ts";
+import { RunMemo } from "./run-memo.ts";
 import {
  renderJson,
  renderText,
@@ -41,6 +44,7 @@ import {
  assertReadOnlyToken,
  GateError,
  type ResolvedToken,
+ type TokenIntrospection,
 } from "./token-gate.ts";
 import { openJournal, type Journal } from "./journal.ts";
 import {
@@ -66,7 +70,6 @@ import {
  type EscalateResult,
  type DigestResult,
 } from "./escalate.ts";
-import type { WalkMode } from "./config.ts";
 import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { summarizeShadow, writeShadowReport } from "./remote-test/shadow.ts";
 import { runBaseline, validateBaselineConfig, createCommandMetrics, localCommandAdapter, sshCommandAdapter, privateOperatorPath, writePrivateBaselineReport } from "./remote-test/baseline.ts";
@@ -105,10 +108,32 @@ interface ScoutOptions {
  json: boolean;
 }
 
+export interface ScoutDeps {
+ journal: Journal;
+ now?: () => Date;
+ gate?: (config: RangerConfig, repo: string) => Promise<{ token: ResolvedToken; info: TokenIntrospection }>;
+ soma?: GraphCallOptions["runner"];
+ gh?: typeof runCmd;
+ memo?: RunMemo;
+}
+
+type ScoutMap = RangerConfig["maps"][number];
+type GatedMap = { token: ResolvedToken; info: TokenIntrospection } | { error: string };
+
+async function gateMap(config: RangerConfig, map: ScoutMap, deps: ScoutDeps): Promise<GatedMap> {
+ try {
+  return await (deps.gate ?? assertReadOnlyToken)(config, map.repo);
+ } catch (error) {
+  return { error: error instanceof GateError ? error.message : String(error) };
+ }
+}
+
 async function scoutOneMap(
  config: RangerConfig,
- map: { repo: string; root: number; walk: WalkMode; nodes?: string[]; skip?: string[] },
+ map: ScoutMap,
  registry: ReturnType<typeof loadProbeRegistry>,
+ gated: GatedMap,
+ deps: ScoutDeps & { memo: RunMemo },
 ): Promise<MapReport> {
  const base: MapReport = {
   repo: map.repo,
@@ -122,25 +147,31 @@ async function scoutOneMap(
   openWithoutCheckpoint: [],
   auditNodes: 0,
  };
-
- let token: ResolvedToken;
- try {
-  ({ token } = await assertReadOnlyToken(config, map.repo));
- } catch (error) {
-  return {
-   ...base,
-   ok: false,
-   error: error instanceof GateError ? error.message : String(error),
-  };
- }
+ if ("error" in gated) return { ...base, ok: false, error: gated.error };
+ const { token } = gated;
+ const soma = deps.soma === undefined ? {} : { runner: deps.soma };
 
  try {
-  const [frontier, audit] = await Promise.all([
-   graphFrontier(map.repo, map.root, token),
-   graphAudit(map.repo, map.root, token),
-  ]);
+  const read = await readFrontier({
+   journal: deps.journal,
+   repo: map.repo,
+   root: map.root,
+   token,
+   policy: budgetPolicy(config),
+   maxAgeMs: config.budget.frontierMaxAgeMin * 60_000,
+   now: (deps.now ?? (() => new Date()))(),
+   audit: "if-missing",
+   findings: "required",
+   memo: deps.memo,
+   ...soma,
+   ...(deps.gh === undefined ? {} : { gh: deps.gh }),
+  });
+  const audit = read.findings;
+  if (audit === undefined) {
+   throw new Error(read.briefs.ok ? "soma graph audit not read yet" : read.briefs.error);
+  }
 
-  const classified = frontier.frontier.map((entry: FrontierEntry) =>
+  const classified = read.frontier.frontier.map((entry: FrontierEntry) =>
    classify(entry, map.repo, map.walk, registry, {
         botIdentity: config.bot.identity,
         principal: principalLoginForRepo(config, map.repo),
@@ -152,7 +183,7 @@ async function scoutOneMap(
 
   const claims: ClaimCard[] = [];
   for (const claimed of audit.openClaimed) {
-   const node: NodeResult = await graphNode(map.repo, claimed.id, token);
+   const node: NodeResult = await graphNode(map.repo, claimed.id, token, soma);
    claims.push({
     id: claimed.id,
     title: node.node.title,
@@ -179,38 +210,37 @@ async function scoutOneMap(
  }
 }
 
-async function runScout(opts: ScoutOptions): Promise<ScoutReport> {
- const configPath = resolveConfigPath(opts.config, process.env, process.cwd());
- const { config } = loadConfig(configPath);
+export async function scoutMaps(config: RangerConfig, deps: ScoutDeps): Promise<ScoutReport> {
  const registry = loadProbeRegistry();
+ const run = { ...deps, memo: deps.memo ?? new RunMemo() };
+ const gated: GatedMap[] = [];
+ for (const map of config.maps) gated.push(await gateMap(config, map, run));
 
- let identity = {
-  login: "",
-  tokenType: "fine-grained" as "classic" | "fine-grained",
- };
- for (const map of config.maps) {
-  if (!isGithubRepo(map.repo)) continue;
-  try {
-   const { info } = await assertReadOnlyToken(config, map.repo);
-   if (info.forge !== "github") continue;
-   identity = { login: info.login, tokenType: info.tokenType };
-   break;
-  } catch {
-   /* per-map gate handles the error */
-  }
- }
+ const info = gated.flatMap((g, i) => "info" in g && g.info.forge === "github" && isGithubRepo(config.maps[i].repo) ? [g.info] : []).at(0);
+ const identity = { login: info?.login ?? "", tokenType: info?.tokenType ?? "fine-grained" };
 
  const maps: MapReport[] = [];
- for (const map of config.maps) {
-  maps.push(await scoutOneMap(config, map, registry));
+ for (const [i, map] of config.maps.entries()) {
+  maps.push(await scoutOneMap(config, map, registry, gated[i], run));
  }
 
  return {
-  generatedAt: new Date().toISOString(),
+  generatedAt: (deps.now ?? (() => new Date()))().toISOString(),
   identity,
   readonlySurface: [...READONLY_SURFACE],
   maps,
  };
+}
+
+async function runScout(opts: ScoutOptions): Promise<ScoutReport> {
+ const configPath = resolveConfigPath(opts.config, process.env, process.cwd());
+ const { config } = loadConfig(configPath);
+ const journal = openJournal(config);
+ try {
+  return await scoutMaps(config, { journal });
+ } finally {
+  journal.close();
+ }
 }
 
 // ---- walker commands ----
@@ -252,16 +282,17 @@ export async function runTick(
  const startedAt = now().toISOString();
  let result: { exitCode: number; report: string };
  let escalateResult: EscalateResult | null = null;
+ const memo = new RunMemo();
  try {
   // Escalation failures are reported but never prevent scheduled claims.
   let escalateError: string | undefined;
   try {
-   escalateResult = await (deps.escalateMaps ?? escalateMaps)(config, journal);
+   escalateResult = await (deps.escalateMaps ?? escalateMaps)(config, journal, { memo });
   } catch (error) {
    escalateError = error instanceof Error ? error.message : String(error);
   }
   // Walking re-fetches its own frontier; the escalation read may be stale.
-  const walkResult = await (deps.walk ?? walk)({ config, configPath, journal });
+  const walkResult = await (deps.walk ?? walk)({ config, configPath, journal, memo });
   const failed =
    escalateError !== undefined ||
    (escalateResult?.maps.some((m) => !m.ok) ?? false) ||
