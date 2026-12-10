@@ -160,7 +160,7 @@ async function scoutOneMap(
    policy: budgetPolicy(config),
    maxAgeMs: config.budget.frontierMaxAgeMin * 60_000,
    now: (deps.now ?? (() => new Date()))(),
-   audit: "if-missing",
+   audit: "refresh",
    findings: "required",
    memo: deps.memo,
    ...soma,
@@ -168,7 +168,7 @@ async function scoutOneMap(
   });
   const audit = read.findings;
   if (audit === undefined) {
-   throw new Error(read.briefs.ok ? "soma graph audit not read yet" : read.briefs.error);
+   throw new Error(read.auditNote ?? (read.briefs.ok ? "soma graph audit not read yet" : read.briefs.error));
   }
 
   const classified = read.frontier.frontier.map((entry: FrontierEntry) =>
@@ -291,7 +291,6 @@ export async function runTick(
   } catch (error) {
    escalateError = error instanceof Error ? error.message : String(error);
   }
-  // Walking re-fetches its own frontier; the escalation read may be stale.
   const walkResult = await (deps.walk ?? walk)({ config, configPath, journal, memo });
   const failed =
    escalateError !== undefined ||

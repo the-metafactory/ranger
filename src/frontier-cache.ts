@@ -348,21 +348,22 @@ async function settleAudit(
   const young = kept !== undefined && now.getTime() - new Date(kept.fetchedAt).getTime() < maxAgeMs;
   const run =
     mode === "refresh"
-      ? !young || unauditedBuilds(prints, kept).length > 0
-      : mode === "if-missing" && (kept === undefined || (args.findings === "required" && kept.findings === undefined));
+      ? !young || unauditedBuilds(prints, kept).length > 0 || (args.findings === "required" && kept.findings === undefined)
+      : mode === "if-missing" && kept === undefined;
   // `never` serves the last good audit only while it is young; `if-missing`
   // whatever its age, as freshness is the walk's job.
   const servable = mode === "if-missing" ? kept : young ? kept : undefined;
   if (!run) {
-    if (servable !== undefined) return { briefs: servedAudit(servable, prints), ...withFindings(servable) };
+    if (servable !== undefined) return { briefs: servedAudit(servable, prints), findings: servable.findings };
     return { briefs: { ok: false, error: record?.error ?? "soma graph audit not read yet" } };
   }
   const started = Date.now();
   const { briefs, openClaimed, findings } = await readBriefs(args);
   const ms = Date.now() - started;
   if (briefs.ok) {
-    const good: CachedAudit = { fetchedAt: now.toISOString(), notReady: briefs.notReady, prints, openClaimed, ...(findings === undefined ? {} : { findings }) };
-    return { briefs, record: { good }, ms, ...withFindings(good) };
+    const seen = findings === undefined ? { openClaimed } : { findings };
+    const good: CachedAudit = { fetchedAt: now.toISOString(), notReady: briefs.notReady, prints, ...seen };
+    return { briefs, record: { good }, ms, findings };
   }
   const failed: AuditRecord = { ...(kept === undefined ? {} : { good: kept }), error: briefs.error };
   if (young) {
@@ -370,7 +371,7 @@ async function settleAudit(
       briefs: servedAudit(kept, prints),
       record: failed,
       ms,
-      ...withFindings(kept),
+      findings: kept.findings,
       note: `${briefs.error} — serving the audit from ${kept.fetchedAt}; build nodes changed since are held`,
     };
   }
@@ -383,25 +384,21 @@ async function settleAudit(
  * is returned as `ok: false`, so research and task nodes still walk while
  * build nodes wait.
  */
-function withFindings(audit: CachedAudit): { findings?: AuditFindings } {
-  return audit.findings === undefined ? {} : { findings: audit.findings };
-}
-
 interface ReadBriefs {
   briefs: BriefAudit;
   openClaimed?: { id: string; assignees: string[] }[];
   findings?: AuditFindings;
 }
 
-function withAuditFindings(audit: AuditResult): { findings?: AuditFindings } {
+function auditFindings(audit: AuditResult): AuditFindings | undefined {
   const lists = [audit.closedWithoutReceipt, audit.openWithoutCheckpoint, audit.openClaimed];
-  if (typeof audit.nodes !== "number" || !lists.every(Array.isArray)) return {};
-  return { findings: {
+  if (typeof audit.nodes !== "number" || !lists.every(Array.isArray)) return undefined;
+  return {
     nodes: audit.nodes,
     closedWithoutReceipt: audit.closedWithoutReceipt,
     openWithoutCheckpoint: audit.openWithoutCheckpoint,
     openClaimed: audit.openClaimed,
-  } };
+  };
 }
 
 async function readBriefs(args: ReadFrontierArgs): Promise<ReadBriefs> {
@@ -416,7 +413,7 @@ async function readBriefs(args: ReadFrontierArgs): Promise<ReadBriefs> {
     return {
       briefs: { ok: true, notReady: audit.buildBriefNotReady ?? [] },
       ...(Array.isArray(audit.openClaimed) ? { openClaimed: audit.openClaimed } : {}),
-      ...withAuditFindings(audit),
+      findings: auditFindings(audit),
     };
   } catch (error) {
     return { briefs: { ok: false, error: error instanceof Error ? error.message : String(error) } };
@@ -436,7 +433,7 @@ export function cachedOpenClaims(
 ): { fetchedAt: string; claims: { id: string; assignees: string[] }[] | null } | null {
   const good = readAuditRecord(journal, repo, root)?.good;
   if (good === undefined) return null;
-  return { fetchedAt: good.fetchedAt, claims: good.openClaimed ?? null };
+  return { fetchedAt: good.fetchedAt, claims: good.findings?.openClaimed ?? good.openClaimed ?? null };
 }
 
 /**

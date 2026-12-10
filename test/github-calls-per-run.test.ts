@@ -6,7 +6,7 @@ import { stringify } from "yaml";
 import { scoutMaps } from "../src/cli.ts";
 import { loadConfig, type RangerConfig } from "../src/config.ts";
 import type { runCmd, RunResult } from "../src/exec.ts";
-import { readFrontier } from "../src/frontier-cache.ts";
+import { auditCacheKey, cachedOpenClaims, readFrontier } from "../src/frontier-cache.ts";
 import { assertWriteIdentity } from "../src/identity.ts";
 import { Journal, openJournal } from "../src/journal.ts";
 import { RunMemo } from "../src/run-memo.ts";
@@ -34,6 +34,7 @@ function fakeGitHub(sentinel: (path: string) => string = () => "2026-12-10T00:00
 
 function fakeSoma() {
  const calls: string[] = [];
+ let auditDown = false;
  const runner: typeof runCmd = async (_bin, args) => {
   const [, verb, id, , repo] = args;
   calls.push(`${verb} ${repo} ${id}`);
@@ -44,11 +45,12 @@ function fakeSoma() {
    }] }));
   }
   if (verb === "audit") {
+   if (auditDown) return { code: 1, stdout: "", stderr: "audit exploded" };
    return ok(JSON.stringify({ repo, root: id, nodes: 4, closedWithoutReceipt: ["7"], openWithoutCheckpoint: [], openClaimed: [{ id: "16", assignees: ["alice"] }] }));
   }
   return ok(JSON.stringify({ repo, ref: { id }, node: { id, title: "Claimed", kind: "task", autonomy: "auto" }, status: "open", assignees: ["alice"], blockedBy: [], author: "alice", typed: true, url: "" }));
  };
- return { calls, runner, verbs: (verb: string) => calls.filter((call) => call.startsWith(`${verb} `)) };
+ return { calls, runner, failAudit: () => { auditDown = true; }, verbs: (verb: string) => calls.filter((call) => call.startsWith(`${verb} `)) };
 }
 
 function scoutRig() {
@@ -80,7 +82,7 @@ function scoutRig() {
   });
  };
  return {
-  gh, soma, scout,
+  gh, soma, scout, journal,
   moveWidgets: (to: string) => { widgets = to; },
   reset: () => { gh.calls.length = 0; soma.calls.length = 0; },
   close: () => { journal.close(); rmSync(dir, { recursive: true, force: true }); },
@@ -129,7 +131,7 @@ describe("ranger scout — GitHub calls per run (node #618)", () => {
   }
  });
 
- test("a moved sentinel or an expired read re-reads the frontier; the audit is read only when missing", async () => {
+ test("a moved sentinel re-reads the frontier only; an audit older than the max age is re-read once per map", async () => {
   const r = scoutRig();
   try {
    await r.scout(start);
@@ -139,9 +141,56 @@ describe("ranger scout — GitHub calls per run (node #618)", () => {
    expect(r.soma.verbs("frontier").map((c) => c.split(" ")[1])).toEqual(Array(3).fill("github:github.com/acme/widgets"));
    expect(r.soma.verbs("audit")).toEqual([]);
    r.reset();
-   await r.scout(later(24 * 60));
-   expect(r.soma.verbs("frontier")).toHaveLength(4);
+   await r.scout(later(59));
    expect(r.soma.verbs("audit")).toEqual([]);
+   await r.scout(later(61));
+   expect(r.soma.verbs("frontier")).toEqual(["frontier github:github.com/acme/gadgets 3"]);
+   expect(r.soma.verbs("audit").map((c) => c.split(" ").slice(1).join(" ")).sort()).toEqual([
+    "github:github.com/acme/gadgets 3",
+    "github:github.com/acme/widgets 1",
+    "github:github.com/acme/widgets 5",
+    "github:github.com/acme/widgets 9",
+   ]);
+   r.reset();
+   await r.scout(later(62));
+   expect(r.soma.verbs("audit")).toEqual([]);
+  } finally {
+   r.close();
+  }
+ });
+});
+
+describe("scout audit errors and cached claims (node #618)", () => {
+ const start = new Date("2026-12-10T12:00:00Z");
+
+ test("a failed audit refresh reports soma's error, not 'not read yet'", async () => {
+  const r = scoutRig();
+  try {
+   r.journal.setHealth(auditCacheKey("acme/widgets", 1), JSON.stringify({
+    good: { fetchedAt: start.toISOString(), notReady: [], prints: {}, openClaimed: [] },
+   }));
+   r.soma.failAudit();
+   const report = await r.scout(new Date(start.getTime() + 60_000));
+   const widgets = report.maps.find((m) => m.root === 1);
+   expect(widgets?.ok).toBe(false);
+   expect(widgets?.error).toContain("audit exploded");
+   expect(widgets?.error).not.toContain("not read yet");
+  } finally {
+   r.close();
+  }
+ });
+
+ test("open claims come from the audit's findings, and from an entry cached before them", async () => {
+  const r = scoutRig();
+  try {
+   await r.scout(start);
+   const stored = JSON.parse(r.journal.getHealth(auditCacheKey("acme/widgets", 1)) ?? "{}");
+   expect(stored.good.openClaimed).toBeUndefined();
+   expect(cachedOpenClaims(r.journal, "acme/widgets", 1)?.claims).toEqual([{ id: "16", assignees: ["alice"] }]);
+   r.journal.setHealth(auditCacheKey("acme/widgets", 5), JSON.stringify({
+    good: { fetchedAt: start.toISOString(), notReady: [], prints: {}, openClaimed: [{ id: "30", assignees: ["bob"] }] },
+   }));
+   expect(cachedOpenClaims(r.journal, "acme/widgets", 5)?.claims).toEqual([{ id: "30", assignees: ["bob"] }]);
   } finally {
    r.close();
   }
