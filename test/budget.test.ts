@@ -155,7 +155,6 @@ describe("readFrontier — skip GraphQL while the repo's sentinel is unchanged",
     expect(second.source).toBe("cache");
     expect(second.frontier.frontier.length).toBeGreaterThan(0);
     expect(frontierReads()).toBe(1);
-    // A fresh read audits beside the frontier (node #154); the cache serves both.
     expect(somaCalls()).toBe(2);
     expect(second.briefs).toEqual({ ok: true, notReady: [] });
   });
