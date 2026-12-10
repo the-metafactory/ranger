@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { runCmd } from "./exec.ts";
+import type { RunMemo } from "./run-memo.ts";
 import { dirname, join } from "node:path";
 import { canonicalDir, type RangerConfig, type RangerMapConfig } from "./config.ts";
 import {
@@ -861,9 +863,9 @@ export interface IntakeContext {
    * the real call, except under test, where null drafts deterministically.
    */
   claude?: ClaudeOneShot | null;
-  /** The forge port the gate's marker lookup reads (default: the map's lane port). */
   portFor?: (repo: string) => Pick<ForgeReadPort, "issuesWithLabel">;
   registry?: ProbeRegistry;
+  memo?: RunMemo;
 }
 
 type IntakeRun = IntakeContext & { registry: ProbeRegistry };
@@ -1376,7 +1378,7 @@ function writeSide(ctx: IntakeContext, map: RangerMapConfig): WriteSide {
   let issues: Promise<LabeledIssue[]> | undefined;
   const side: WriteSide = {
     identity: () => (identity ??= (async () => {
-      const { token, botIdentity } = await assertWriteIdentity(ctx.config, map.repo, env);
+      const { token, botIdentity } = await assertWriteIdentity(ctx.config, map.repo, env, runCmd, ctx.memo);
       assertNotPrincipal(ctx.config, botIdentity, map.repo);
       return { token, login: botIdentity };
     })()),

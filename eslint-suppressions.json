@@ -98,7 +98,7 @@
       "count": 1
     },
     "ranger/no-comments": {
-      "count": 24
+      "count": 20
     },
     "ranger/no-silent-catch": {
       "count": 1
@@ -160,7 +160,7 @@
       "count": 1
     },
     "ranger/no-comments": {
-      "count": 47
+      "count": 37
     }
   },
   "src/exec.ts": {
@@ -206,7 +206,7 @@
   },
   "src/frontier-cache.ts": {
     "ranger/no-comments": {
-      "count": 31
+      "count": 18
     },
     "ranger/no-silent-catch": {
       "count": 2
@@ -335,7 +335,7 @@
   },
   "src/identity.ts": {
     "ranger/no-comments": {
-      "count": 11
+      "count": 10
     }
   },
   "src/implement.ts": {
@@ -393,7 +393,7 @@
       "count": 1
     },
     "ranger/no-comments": {
-      "count": 125
+      "count": 124
     },
     "ranger/no-silent-catch": {
       "count": 1

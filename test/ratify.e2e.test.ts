@@ -707,6 +707,7 @@ describe("veto rebuild reads (node #240)", () => {
     const key = auditCacheKey(REPO, 1);
     const record = JSON.parse(j.getHealth(key)!);
     delete record.good.openClaimed;
+    delete record.good.findings;
     j.setHealth(key, JSON.stringify(record));
    });
    const { result } = await f.tick();

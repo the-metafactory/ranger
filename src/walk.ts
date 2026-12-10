@@ -16,6 +16,8 @@ import { cachedRootAuthor, needsRootAuthor, readRootAuthor } from "./root-author
 import { DiscordAnnouncer, type AnnounceContext, type AnnounceResult } from "./announce.ts";
 import { BudgetDeferral, budgetPolicy } from "./budget.ts";
 import { readFrontier } from "./frontier-cache.ts";
+import { RunMemo } from "./run-memo.ts";
+import { runCmd } from "./exec.ts";
 import { GRAPH_CALL_TIMEOUT_MS } from "./graph.ts";
 import { GraphWriteError, graphClaim, type ClaimResult } from "./graph-write.ts";
 import {
@@ -89,6 +91,7 @@ export interface WalkContext extends DispatchDeps {
  maintenance?: "sweep" | { desk: string };
  spawnJob?: (args: SpawnJobArgs) => Promise<number | null>;
  releases?: ReleaseReads;
+ memo?: RunMemo;
 }
 
 /** Is this resource lane held? (awaiting-merge does not hold it.) */
@@ -298,6 +301,7 @@ function recordFreshClaim(args: ClaimNodeArgs, messageId: string | null, at: Dat
 export async function walk(ctx: WalkContext): Promise<WalkResult> {
  ctx = { ...ctx, endpointProbe: cachedProbe(ctx.endpointProbe), nodeSelector: resolveNodeSelector(ctx) };
  const { config, journal } = ctx;
+ const memo = ctx.memo ?? new RunMemo();
  const deskOnly = typeof ctx.maintenance === "object";
  const registry = loadProbeRegistry();
  const result: WalkResult = {
@@ -402,7 +406,7 @@ export async function walk(ctx: WalkContext): Promise<WalkResult> {
   let botIdentity: string;
   let graphToken: ResolvedToken;
   try {
-   ({ token, botIdentity } = await assertWriteIdentity(config, map.repo));
+   ({ token, botIdentity } = await assertWriteIdentity(config, map.repo, process.env, runCmd, memo));
    graphToken = await graphReadToken(config, map.repo, token, readGate);
   } catch (error) {
    mapResult.gated = true;
@@ -559,6 +563,7 @@ export async function walk(ctx: WalkContext): Promise<WalkResult> {
     policy: budgetPolicy(config),
     maxAgeMs: config.budget.frontierMaxAgeMin * 60_000,
     timeoutMs: GRAPH_CALL_TIMEOUT_MS,
+    memo,
    };
    const claimsNothing = journal.isPaused() || (implementLane(map) === "headless" && journal.isMapDrained(mapKey(map)));
    let rootAuthor = cachedRootAuthor(journal, map.repo, map.root);
@@ -716,6 +721,7 @@ export async function walk(ctx: WalkContext): Promise<WalkResult> {
   journal,
   registry,
   portFor: targetFor,
+  memo,
   ...(ctx.now === undefined ? {} : { now: ctx.now }),
   ...(ctx.intakeClient === undefined ? {} : { clientFor: ctx.intakeClient }),
   ...(ctx.intakeClaude === undefined ? {} : { claude: ctx.intakeClaude }),

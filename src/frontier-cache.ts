@@ -1,12 +1,15 @@
-import { encodeForgeRef, parseForgeRef, isGithubRepo } from "./forge-ref.ts";
+import { encodeForgeRef, parseForgeRef, isGithubRepo, repoIdentity } from "./forge-ref.ts";
 import {
   type BudgetPolicy,
   assertNotThrottled,
   budgetedRead,
 } from "./budget.ts";
 import { createHash } from "node:crypto";
-import { meteredGh } from "./github-usage.ts";
+import { githubTokenFingerprint, meteredGh } from "./github-usage.ts";
+import { runCmd } from "./exec.ts";
+import { once, type RunMemo } from "./run-memo.ts";
 import {
+  type AuditResult,
   type BriefAudit,
   type BuildBriefNotReady,
   type FrontierEntry,
@@ -82,17 +85,13 @@ interface CachedAudit {
   fetchedAt: string;
   notReady: BuildBriefNotReady[];
   prints: Record<string, string>;
-  /**
-   * The map's open, claimed nodes as the audit saw them (node #240): how the
-   * ratify phase finds a proposal whose worker row a lost journal took with
-   * it. Absent on an entry cached before node #240.
-   */
   openClaimed?: { id: string; assignees: string[] }[];
+  findings?: AuditFindings;
 }
 
-/** The audit cache entry. */
+export type AuditFindings = Pick<AuditResult, "nodes" | "closedWithoutReceipt" | "openWithoutCheckpoint" | "openClaimed">;
+
 interface AuditRecord {
-  /** The last good audit; kept, not replaced, when a later audit fails. */
   good?: CachedAudit;
   /** Why the latest audit failed; cleared by the next good one. */
   error?: string;
@@ -175,13 +174,12 @@ export async function readRepoSentinel(
   repo: string,
   token: string,
   source: string,
+  runner: typeof runCmd = runCmd,
 ): Promise<string | null> {
-  // readFrontier never asks for a GitLab sentinel; null keeps any other
-  // caller off the GitHub API (null means "fresh read, no cache write").
   if (!isGithubRepo(repo)) return null;
   const gated = gatedEnv(token);
   try {
-    const metered = meteredGh({ component: "frontier-sentinel", source });
+    const metered = meteredGh({ component: "frontier-sentinel", source }, runner);
     const read = async (path: string, jq: string) => {
       const result = await metered("gh", ["api", path, "--jq", jq], {
         env: gated.env,
@@ -238,8 +236,16 @@ export interface ReadFrontierArgs {
   audit?: AuditMode;
   /** The audit's bound (default AUDIT_CALL_TIMEOUT_MS). */
   auditTimeoutMs?: number;
-  /** Stubbed soma subprocess seam (GraphCallOptions.runner). */
   runner?: GraphCallOptions["runner"];
+  gh?: typeof runCmd;
+  memo?: RunMemo;
+  findings?: "required";
+}
+
+function runSentinel(args: ReadFrontierArgs): Promise<string | null> {
+  const { repo, token, memo, gh } = args;
+  const key = `sentinel:${repoIdentity(parseForgeRef(repo))}:${githubTokenFingerprint(token.token)}`;
+  return once(memo, key, () => readRepoSentinel(repo, token.token, token.source, gh));
 }
 
 export interface FrontierRead {
@@ -249,8 +255,8 @@ export interface FrontierRead {
   source: "cache" | "fresh";
   /** Wall-clock of the audit this read ran; absent when it ran none. */
   auditMs?: number;
-  /** The audit this read ran failed, and an older good audit is served in its place. */
   auditNote?: string;
+  findings?: AuditFindings;
 }
 
 /**
@@ -265,11 +271,9 @@ export async function readFrontier(
   args: ReadFrontierArgs,
 ): Promise<FrontierRead> {
   const { journal, repo, root, token, policy, maxAgeMs, now } = args;
-  // A throttled token makes no forge call at all, the REST sentinel
-  // included: requests sent while limited can extend the limit.
   assertNotThrottled(journal, repo, token, now);
   const github = isGithubRepo(repo);
-  const sentinel = github ? await readRepoSentinel(repo, token.token, token.source) : null;
+  const sentinel = github ? await runSentinel(args) : null;
   const cached = github ? readCache(journal, repo, root) : null;
   const hit =
     sentinel !== null &&
@@ -298,6 +302,7 @@ export async function readFrontier(
     source: hit ? "cache" : "fresh",
     ...(settled.ms === undefined ? {} : { auditMs: settled.ms }),
     ...(settled.note === undefined ? {} : { auditNote: settled.note }),
+    ...(settled.findings === undefined ? {} : { findings: settled.findings }),
   };
 }
 
@@ -307,16 +312,9 @@ interface SettledAudit {
   record?: AuditRecord;
   ms?: number;
   note?: string;
+  findings?: AuditFindings;
 }
 
-/**
- * The read's audit: the last good one when the mode allows no run (a
- * `refresh` that finds it young enough and every build brief as it saw
- * them; an `if-missing` that finds any), else a fresh run. The audit runs
- * after the frontier, not beside it: under a rate limit two concurrent
- * budgeted reads would each count the same throttle as a strike and double
- * the backoff.
- */
 async function settleAudit(
   args: ReadFrontierArgs,
   frontier: FrontierResult,
@@ -329,20 +327,20 @@ async function settleAudit(
   const young = kept !== undefined && now.getTime() - new Date(kept.fetchedAt).getTime() < maxAgeMs;
   const run =
     mode === "refresh"
-      ? !young || unauditedBuilds(prints, kept).length > 0
+      ? !young || unauditedBuilds(prints, kept).length > 0 || (args.findings === "required" && kept.findings === undefined)
       : mode === "if-missing" && kept === undefined;
-  // `never` serves the last good audit only while it is young; `if-missing`
-  // whatever its age, as freshness is the walk's job.
   const servable = mode === "if-missing" ? kept : young ? kept : undefined;
   if (!run) {
-    if (servable !== undefined) return { briefs: servedAudit(servable, prints) };
+    if (servable !== undefined) return { briefs: servedAudit(servable, prints), findings: servable.findings };
     return { briefs: { ok: false, error: record?.error ?? "soma graph audit not read yet" } };
   }
   const started = Date.now();
-  const { briefs, openClaimed } = await readBriefs(args);
+  const { briefs, openClaimed, findings } = await readBriefs(args);
   const ms = Date.now() - started;
   if (briefs.ok) {
-    return { briefs, record: { good: { fetchedAt: now.toISOString(), notReady: briefs.notReady, prints, openClaimed } }, ms };
+    const seen = findings === undefined ? { openClaimed } : { findings };
+    const good: CachedAudit = { fetchedAt: now.toISOString(), notReady: briefs.notReady, prints, ...seen };
+    return { briefs, record: { good }, ms, findings };
   }
   const failed: AuditRecord = { ...(kept === undefined ? {} : { good: kept }), error: briefs.error };
   if (young) {
@@ -350,19 +348,31 @@ async function settleAudit(
       briefs: servedAudit(kept, prints),
       record: failed,
       ms,
+      findings: kept.findings,
       note: `${briefs.error} — serving the audit from ${kept.fetchedAt}; build nodes changed since are held`,
     };
   }
   return { briefs, record: failed, ms };
 }
 
-/**
- * The audit's build-brief-not-ready finding. Any failure (a soma error, a
- * malformed finding, a budget deferral after the frontier was already read)
- * is returned as `ok: false`, so research and task nodes still walk while
- * build nodes wait.
- */
-async function readBriefs(args: ReadFrontierArgs): Promise<{ briefs: BriefAudit; openClaimed?: { id: string; assignees: string[] }[] }> {
+interface ReadBriefs {
+  briefs: BriefAudit;
+  openClaimed?: { id: string; assignees: string[] }[];
+  findings?: AuditFindings;
+}
+
+function auditFindings(audit: AuditResult): AuditFindings | undefined {
+  const lists = [audit.closedWithoutReceipt, audit.openWithoutCheckpoint, audit.openClaimed];
+  if (typeof audit.nodes !== "number" || !lists.every(Array.isArray)) return undefined;
+  return {
+    nodes: audit.nodes,
+    closedWithoutReceipt: audit.closedWithoutReceipt,
+    openWithoutCheckpoint: audit.openWithoutCheckpoint,
+    openClaimed: audit.openClaimed,
+  };
+}
+
+async function readBriefs(args: ReadFrontierArgs): Promise<ReadBriefs> {
   const { journal, repo, root, token, policy, now } = args;
   try {
     const audit = await budgetedRead(journal, repo, token, policy, now, () =>
@@ -374,6 +384,7 @@ async function readBriefs(args: ReadFrontierArgs): Promise<{ briefs: BriefAudit;
     return {
       briefs: { ok: true, notReady: audit.buildBriefNotReady ?? [] },
       ...(Array.isArray(audit.openClaimed) ? { openClaimed: audit.openClaimed } : {}),
+      findings: auditFindings(audit),
     };
   } catch (error) {
     return { briefs: { ok: false, error: error instanceof Error ? error.message : String(error) } };
@@ -393,7 +404,7 @@ export function cachedOpenClaims(
 ): { fetchedAt: string; claims: { id: string; assignees: string[] }[] | null } | null {
   const good = readAuditRecord(journal, repo, root)?.good;
   if (good === undefined) return null;
-  return { fetchedAt: good.fetchedAt, claims: good.openClaimed ?? null };
+  return { fetchedAt: good.fetchedAt, claims: good.findings?.openClaimed ?? good.openClaimed ?? null };
 }
 
 /**
