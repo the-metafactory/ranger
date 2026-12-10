@@ -243,8 +243,6 @@ async function runScout(opts: ScoutOptions): Promise<ScoutReport> {
  }
 }
 
-// ---- walker commands ----
-
 function loadCtx(configPath: string): {
  config: RangerConfig;
  journal: Journal;
@@ -284,7 +282,6 @@ export async function runTick(
  let escalateResult: EscalateResult | null = null;
  const memo = new RunMemo();
  try {
-  // Escalation failures are reported but never prevent scheduled claims.
   let escalateError: string | undefined;
   try {
    escalateResult = await (deps.escalateMaps ?? escalateMaps)(config, journal, { memo });

@@ -863,7 +863,6 @@ export interface IntakeContext {
    * the real call, except under test, where null drafts deterministically.
    */
   claude?: ClaudeOneShot | null;
-  /** The forge port the gate's marker lookup reads (default: the map's lane port). */
   portFor?: (repo: string) => Pick<ForgeReadPort, "issuesWithLabel">;
   registry?: ProbeRegistry;
   memo?: RunMemo;

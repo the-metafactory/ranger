@@ -431,7 +431,6 @@ async function writeIdentity(
  runner: typeof runCmd,
  memo?: RunMemo,
 ): Promise<{ token: string; botIdentity: string; gitlabUser?: Record<string, unknown> | null }> {
- // Missing host policy refuses even before attempting an identity read.
  writePrincipal(config, repo);
  const credential = resolveWriteToken(config, repo, env);
  if (parseForgeRef(repo).forge === "gitlab") {

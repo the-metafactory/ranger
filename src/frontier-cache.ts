@@ -85,20 +85,13 @@ interface CachedAudit {
   fetchedAt: string;
   notReady: BuildBriefNotReady[];
   prints: Record<string, string>;
-  /**
-   * The map's open, claimed nodes as the audit saw them (node #240): how the
-   * ratify phase finds a proposal whose worker row a lost journal took with
-   * it. Absent on an entry cached before node #240.
-   */
   openClaimed?: { id: string; assignees: string[] }[];
   findings?: AuditFindings;
 }
 
 export type AuditFindings = Pick<AuditResult, "nodes" | "closedWithoutReceipt" | "openWithoutCheckpoint" | "openClaimed">;
 
-/** The audit cache entry. */
 interface AuditRecord {
-  /** The last good audit; kept, not replaced, when a later audit fails. */
   good?: CachedAudit;
   /** Why the latest audit failed; cleared by the next good one. */
   error?: string;
@@ -183,8 +176,6 @@ export async function readRepoSentinel(
   source: string,
   runner: typeof runCmd = runCmd,
 ): Promise<string | null> {
-  // readFrontier never asks for a GitLab sentinel; null keeps any other
-  // caller off the GitHub API (null means "fresh read, no cache write").
   if (!isGithubRepo(repo)) return null;
   const gated = gatedEnv(token);
   try {
@@ -245,7 +236,6 @@ export interface ReadFrontierArgs {
   audit?: AuditMode;
   /** The audit's bound (default AUDIT_CALL_TIMEOUT_MS). */
   auditTimeoutMs?: number;
-  /** Stubbed soma subprocess seam (GraphCallOptions.runner). */
   runner?: GraphCallOptions["runner"];
   gh?: typeof runCmd;
   memo?: RunMemo;
@@ -265,7 +255,6 @@ export interface FrontierRead {
   source: "cache" | "fresh";
   /** Wall-clock of the audit this read ran; absent when it ran none. */
   auditMs?: number;
-  /** The audit this read ran failed, and an older good audit is served in its place. */
   auditNote?: string;
   findings?: AuditFindings;
 }
@@ -282,8 +271,6 @@ export async function readFrontier(
   args: ReadFrontierArgs,
 ): Promise<FrontierRead> {
   const { journal, repo, root, token, policy, maxAgeMs, now } = args;
-  // A throttled token makes no forge call at all, the REST sentinel
-  // included: requests sent while limited can extend the limit.
   assertNotThrottled(journal, repo, token, now);
   const github = isGithubRepo(repo);
   const sentinel = github ? await runSentinel(args) : null;
@@ -328,14 +315,6 @@ interface SettledAudit {
   findings?: AuditFindings;
 }
 
-/**
- * The read's audit: the last good one when the mode allows no run (a
- * `refresh` that finds it young enough and every build brief as it saw
- * them; an `if-missing` that finds any), else a fresh run. The audit runs
- * after the frontier, not beside it: under a rate limit two concurrent
- * budgeted reads would each count the same throttle as a strike and double
- * the backoff.
- */
 async function settleAudit(
   args: ReadFrontierArgs,
   frontier: FrontierResult,
@@ -350,8 +329,6 @@ async function settleAudit(
     mode === "refresh"
       ? !young || unauditedBuilds(prints, kept).length > 0 || (args.findings === "required" && kept.findings === undefined)
       : mode === "if-missing" && kept === undefined;
-  // `never` serves the last good audit only while it is young; `if-missing`
-  // whatever its age, as freshness is the walk's job.
   const servable = mode === "if-missing" ? kept : young ? kept : undefined;
   if (!run) {
     if (servable !== undefined) return { briefs: servedAudit(servable, prints), findings: servable.findings };
@@ -378,12 +355,6 @@ async function settleAudit(
   return { briefs, record: failed, ms };
 }
 
-/**
- * The audit's build-brief-not-ready finding. Any failure (a soma error, a
- * malformed finding, a budget deferral after the frontier was already read)
- * is returned as `ok: false`, so research and task nodes still walk while
- * build nodes wait.
- */
 interface ReadBriefs {
   briefs: BriefAudit;
   openClaimed?: { id: string; assignees: string[] }[];

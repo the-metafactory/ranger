@@ -76,11 +76,6 @@ async function escalateOneMap(
   const { now, passDeadline, owned, clock = Date.now, memo } = opts;
   const base = emptyMapResult(map);
 
-  // Pre-map deadline gate: if the tick-wide pass deadline has already passed
-  // (a prior map consumed it), skip this map's graph calls entirely — its
-  // cards are served next tick. This keeps the per-map overhead bounded so
-  // the end-to-end pass can't drift unboundedly past the deadline (round-30
-  // review: the 120s bound is not just the budget's charge gate).
   if (clock() >= passDeadline) {
     return {
       ...base,
@@ -110,16 +105,11 @@ async function escalateOneMap(
       maxAgeMs: config.budget.frontierMaxAgeMin * 60_000,
       now,
       timeoutMs: GRAPH_CALL_TIMEOUT_MS,
-      // The walk runs the audit (minutes on a large map); the pass serves its
-      // cached result and audits only a map that has none, within the
-      // graph-call bound, so it fits its 120s budget.
       audit: "if-missing",
       auditTimeoutMs: GRAPH_CALL_TIMEOUT_MS,
       memo,
     });
 
-    // A `propose` research node the walk takes gets no HITL card (node #246, D6).
-    // Read once, only when the frontier holds a node it gates.
     const rootAuthor = cachedRootAuthor(journal, map.repo, map.root) ?? (!needsRootAuthor(frontier.frontier) ? undefined : await readRootAuthor({
       journal,
       repo: map.repo,
