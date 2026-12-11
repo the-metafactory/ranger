@@ -11,6 +11,7 @@ import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { REMOTE_TEST_LIMITS } from "./profiles.ts";
 import { OpenAIProjectIdSchema, WORKER_USER, WorkerTimeoutSchema } from "./worker-contract.ts";
+import { WorkerPassMeasurementsSchema } from "./worker-pass-receipt.ts";
 import { containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
 import { bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
 import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus } from "./worker-probe.ts";
@@ -55,6 +56,7 @@ const WorkerOutcomeSchema = z.object({
  head: z.string().regex(/^[0-9a-f]{40}$/).nullish(),
  reason: z.string().max(512).optional(),
  probe: z.unknown().optional(),
+ measurements: WorkerPassMeasurementsSchema.optional(),
 }).strict();
 type WorkerOutcome = z.infer<typeof WorkerOutcomeSchema>;
 
@@ -76,11 +78,12 @@ function workerReport(stdout: string): WorkerReport {
 }
 
 function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string): ContainerWorkerTransportResult {
- const fail = (detail: string): ContainerWorkerTransportResult => ({ code: 1, stdout, stderr: `${stderr}\n${detail}`.trim() });
- if (state?.OOMKilled === true) return fail("container worker was OOM-killed");
- if (state?.Status !== "exited" && state?.Status !== "stopped") return fail("container worker did not exit");
  const report = workerReport(stdout);
  const reported = report.kind === "reported" ? report.outcome : undefined;
+ const metrics = reported?.measurements ? { measurements: reported.measurements } : {};
+ const fail = (detail: string): ContainerWorkerTransportResult => ({ code: 1, stdout, ...metrics, stderr: `${stderr}\n${detail}`.trim() });
+ if (state?.OOMKilled === true) return fail("container worker was OOM-killed");
+ if (state?.Status !== "exited" && state?.Status !== "stopped") return fail("container worker did not exit");
  if (reported?.status === "infra_failed") return fail(`container worker infra_failed: ${reported.reason ?? "unspecified"}`);
  if (state.ExitCode !== 0) {
   const detail = reported?.reason ?? (report.kind === "unreadable" ? report.detail : undefined);
@@ -89,7 +92,7 @@ function classifyOutcome(state: EngineState | undefined, stdout: string, stderr:
  if (report.kind === "unreadable") return fail(`container worker printed an unreadable result: ${report.detail}`);
  if (reported === undefined) return fail("container worker printed no result");
  if (egressProbeStatus(reported.probe) !== "ready") return fail("container egress probe is not ready");
- return { code: reported.exitCode ?? 1, stdout, stderr, ...(typeof reported.head === "string" ? { workerHead: reported.head } : {}) };
+ return { code: reported.exitCode ?? 1, stdout, stderr, ...metrics, ...(typeof reported.head === "string" ? { workerHead: reported.head } : {}) };
 }
 
 function message(error: unknown): string {
@@ -134,6 +137,7 @@ function commitEnv(author: CommitIdentity): Record<string, string> {
 const containerPath = (relative: string) => `/work/${relative}`;
 
 export function workerContainerProgram(input: {
+ startedAt?: number;
  sourceFile: string;
  returnFile: string;
  base: string;
@@ -146,6 +150,18 @@ export function workerContainerProgram(input: {
  const host = WORKER_EGRESS_UPSTREAMS.codex.host;
  return `import { lookup } from "node:dns/promises";
 import { connect } from "node:net";
+const startedAt = ${JSON.stringify(input.startedAt ?? null)};
+const startMs = startedAt === null ? null : Date.now() - startedAt;
+const measurements = {
+ startMs: Number.isSafeInteger(startMs) && startMs >= 0 ? startMs : null,
+ cloneMs: null, dependencyMs: null, workerMs: null, returnMs: null, peakMemoryBytes: null,
+};
+const readPeak = async () => {
+ try {
+  const value = (await Bun.file("/sys/fs/cgroup/memory.peak").text()).trim();
+  if (/^[0-9]+$/.test(value) && Number.isSafeInteger(Number(value))) measurements.peakMemoryBytes = Number(value);
+ } catch (error) { note("worker cgroup memory peak unavailable: " + message(error)); }
+};
 const marker = ${JSON.stringify(WORKER_RESULT_MARKER)};
 const env = ${JSON.stringify(input.env)};
 const say = async (text) => { await Bun.write(Bun.stdout, text); };
@@ -154,7 +170,7 @@ const message = (error) => String((error && error.message) || error);
 const spawn = (argv, cwd) => Bun.spawn(argv, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
 const read = async (stream) => await new Response(stream).text();
 const pipe = async (stream, target) => { for await (const chunk of stream) target.write(chunk); };
-const fail = async (reason) => { await say("\\n" + marker + " " + JSON.stringify({ status: "infra_failed", reason: String(reason).slice(0, 300) }) + "\\n"); process.exit(3); };
+const fail = async (reason) => { await readPeak(); await say("\\n" + marker + " " + JSON.stringify({ status: "infra_failed", measurements, reason: String(reason).slice(0, 300) }) + "\\n"); process.exit(3); };
 const git = async (cwd, args) => {
  const child = spawn(["git", ...args], cwd);
  const [code, out, err] = await Promise.all([child.exited, read(child.stdout), read(child.stderr)]);
@@ -176,11 +192,18 @@ const bridgeReady = async (child) => {
  } finally { clearTimeout(timer); }
 };
 const run = async () => {
+ let last = performance.now();
+ const finish = (key) => {
+  const current = performance.now();
+  measurements[key] = Math.round(current - last);
+  last = current;
+ };
  await git("/work", ["clone", "-q", ${JSON.stringify(containerPath(input.sourceFile))}, "/work/repo"]);
  await git("/work/repo", ["-c", "advice.detachedHead=false", "checkout", "-q", ${JSON.stringify(input.recordedBase)}]);
  if (await git("/work/repo", ["rev-parse", "HEAD"]) !== ${JSON.stringify(input.recordedBase)}) await fail("checkout does not match the recorded base");
  ${input.fetchedBaseTip === null ? "" : `await git("/work/repo", ["update-ref", ${JSON.stringify(`refs/remotes/origin/${input.base}`)}, ${JSON.stringify(input.fetchedBaseTip)}]);
  if (await git("/work/repo", ["rev-parse", ${JSON.stringify(`refs/remotes/origin/${input.base}`)}]) !== ${JSON.stringify(input.fetchedBaseTip)}) await fail("fetched base tip is not in the source bundle");`}
+ finish("cloneMs");
  const bridge = spawn(["bun", ${JSON.stringify(containerPath("bridge.ts"))}], "/tmp");
  try {
   await bridgeReady(bridge);
@@ -203,14 +226,18 @@ const run = async () => {
   const wrong = Object.keys(expected).find((name) => checks[name].observed !== expected[name]);
   if (wrong !== undefined) await fail("egress probe " + wrong);
   const prompt = await Bun.file(${JSON.stringify(containerPath("prompt.txt"))}).text();
+  finish("dependencyMs");
   const worker = spawn([...${JSON.stringify(input.agentArgv)}, prompt], "/work/repo");
   const [exitCode] = await Promise.all([worker.exited, pipe(worker.stdout, process.stdout), pipe(worker.stderr, process.stderr)]);
+  finish("workerMs");
   let head = null;
   if (exitCode === 0) {
    head = await git("/work/repo", ["rev-parse", "HEAD"]);
    if (head !== ${JSON.stringify(input.recordedBase)}) await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
+   finish("returnMs");
   }
-  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, probe: { agent: "codex", checks } }) + "\\n");
+  await readPeak();
+  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, probe: { agent: "codex", checks }, measurements }) + "\\n");
  } finally { bridge.kill(); }
 };
 run().catch(async (error) => { await fail(message(error)); });
@@ -254,9 +281,11 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
    let cleanupFailure: string | null = null;
    try {
+    const startedAt = now();
     const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
     if (!Array.isArray(inspected) || inspected.length !== 1 || inspected[0]?.Digest !== config.imageReference.split("@")[1]) throw Error("Pinned worker image is unavailable");
     const program = workerContainerProgram({
+     startedAt,
      sourceFile,
      returnFile,
      base,
@@ -293,7 +322,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     const state = (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
     outcome = classifyOutcome(state, stdout, stderr);
    } catch (error) {
-    outcome = { code: 1, stdout: outcome.stdout, stderr: `container worker failed: ${message(error)}` };
+    outcome = { ...outcome, code: 1, stderr: `container worker failed: ${message(error)}` };
    } finally {
     if (container !== null) {
      try { await runEngine(["rm", "--force", "--volumes", container], ENGINE_TIMEOUT_MS); }
@@ -302,7 +331,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await egress.close();
     await rm(socketPath, { force: true });
    }
-   if (cleanupFailure !== null) outcome = { code: 1, stdout: outcome.stdout, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailure}`.trim() };
+   if (cleanupFailure !== null) outcome = { ...outcome, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailure}`.trim() };
    return { ...outcome, egress: egress.accounting() };
   },
  };

@@ -1,0 +1,40 @@
+import { z } from "zod";
+import { NameSchema, RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
+import { EgressAccountingSchema } from "./worker-contract.ts";
+
+const Observation = z.number().int().nonnegative().safe().nullable();
+export const WorkerPassMeasurementsSchema = z.object({
+ startMs: Observation,
+ cloneMs: Observation,
+ dependencyMs: Observation,
+ workerMs: Observation,
+ returnMs: Observation,
+ peakMemoryBytes: Observation,
+}).strict();
+export type WorkerPassMeasurements = z.infer<typeof WorkerPassMeasurementsSchema>;
+
+const BindingSchema = RemoteTestJobSchema.innerType().pick({ jobId: true, generation: true }).extend({
+ executorId: NameSchema,
+ sourceDigest: Sha256Schema,
+ requestDigest: Sha256Schema,
+ returnDigest: Sha256Schema.nullable(),
+}).strict();
+export type WorkerPassBinding = z.infer<typeof BindingSchema>;
+
+export const WorkerPassReceiptSchema = BindingSchema.extend({
+ version: z.literal(1),
+ workerHead: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+ code: z.number().int().min(0).max(255),
+ egress: EgressAccountingSchema,
+ measurements: WorkerPassMeasurementsSchema,
+}).strict();
+export type WorkerPassReceipt = z.infer<typeof WorkerPassReceiptSchema>;
+
+export function validateWorkerPassReceipt(input: unknown, expected: WorkerPassBinding): WorkerPassReceipt {
+ const receipt = WorkerPassReceiptSchema.parse(input);
+ const binding = BindingSchema.parse(expected);
+ for (const field of BindingSchema.keyof().options) {
+  if (receipt[field] !== binding[field]) throw Error(`Worker pass receipt mismatch: ${field}`);
+ }
+ return receipt;
+}

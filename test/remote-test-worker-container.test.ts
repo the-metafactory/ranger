@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { loadConfig, type RangerConfig } from "../src/config.ts";
 import type { ContainerWorkerTransportResult } from "../src/remote-test/worker-bundle.ts";
 import { startWorkerEgress } from "../src/remote-test/worker-egress.ts";
@@ -314,4 +315,51 @@ describe("container worker transport", () => {
   const result = await f.run();
   expect(result.code).toBe(2);
  });
+});
+
+describe("container measurements", () => {
+ test("transports start, clone, bridge and probe readiness, worker, bundle and container-only peak", async () => {
+  const f = rig();
+  const measurements = { startMs: 10, cloneMs: 20, dependencyMs: 30, workerMs: 40, returnMs: 0, peakMemoryBytes: null };
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements })}`);
+  expect(await f.run()).toMatchObject({ code: 0, measurements });
+ });
+
+ test("reported timings never override an engine failure", async () => {
+  const f = rig();
+  const measurements = { startMs: 0, cloneMs: 0, dependencyMs: 0, workerMs: 0, returnMs: 0, peakMemoryBytes: 0 };
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements })}`);
+  f.setState({ Status: "exited", ExitCode: 1, OOMKilled: true });
+  expect(await f.run()).toMatchObject({ code: 1 });
+ });
+});
+
+test("the wrapper times checkout, bridge readiness, execution and return and reads only the worker cgroup peak", async () => {
+ const program = programFor({ fetchedBaseTip: null, startedAt: NOW });
+ const isolated = program.replace(/^import .*$/gm, "");
+ const blocked = () => { throw Error("blocked"); };
+ const read = (s: string) => new Response(s).body;
+ for (const peak of ["12345", "0", "", "unavailable"]) {
+  let report = "";
+  const bun = {
+   file: (path: string) => ({ text: async () => path === "/sys/fs/cgroup/memory.peak" ? peak : "prompt" }),
+   spawn: ([cmd]: string[]) => ({
+    exited: Promise.resolve(0), kill: () => {}, stderr: read(""),
+    stdout: read(cmd === "bun" ? "ranger_egress_bridge_ready" : cmd === "git" ? RECORDED_BASE : ""),
+   }),
+   write: (_stream: unknown, text: string) => { report = text; },
+  };
+  let tick = 0;
+  await runInNewContext(isolated, {
+   Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
+   lookup: blocked, connect: blocked, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
+   process: { stderr: { write: () => {} }, exit: blocked },
+   fetch: async (url: string) => url.startsWith("http://127.0.0.1:") ? { status: 200 } : blocked(),
+  });
+  const result = JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length));
+  expect(result.measurements).toEqual({
+   startMs: 5, cloneMs: 10, dependencyMs: 10, workerMs: 10, returnMs: 10,
+   peakMemoryBytes: /^\d+$/.test(peak) ? Number(peak) : null,
+  });
+ }
 });
