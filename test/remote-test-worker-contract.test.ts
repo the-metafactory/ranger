@@ -124,7 +124,9 @@ describe("worker image", () => {
    mkdirSync(codex, { recursive: true });
    writeFileSync(join(pi, "cli.js"), "console.log(process.argv[2])");
    writeFileSync(join(codex, "codex"), '#!/bin/sh\necho "$1"', { mode: 0o755 });
-   const install = definition.split("COPY --from=build /root/.bun/install/global /opt/ranger-worker-tools\n")[1].split("RUN groupadd")[0]
+   const launcher = definition.replaceAll("\\\n", " ").split("\n").find(line => line.startsWith("RUN ") && line.includes("/usr/local/bin/pi"));
+   if (!launcher) throw Error("Missing Pi launcher installation");
+   const install = launcher
     .replace(/^RUN /m, "").replaceAll("/opt/ranger-worker-tools", dir).replaceAll("/usr/local/bin", dir).replaceAll("$(uname -m)", arch);
    expect(Bun.spawnSync(["sh", "-ec", install]).exitCode).toBe(0);
    for (const tool of ["pi", "codex"]) {

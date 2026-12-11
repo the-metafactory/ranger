@@ -7,13 +7,13 @@ import { SubstratesSchema } from "../../src/config.ts";
 import { containerWorkerRun } from "../../src/remote-test/worker-bundle.ts";
 import { createContainerWorkerTransport } from "../../src/remote-test/worker-container.ts";
 import { startWorkerEgress } from "../../src/remote-test/worker-egress.ts";
-import { codexResponse } from "./codex-response.ts";
+import { codexResponse, reportedCommit } from "./codex-response.ts";
 
 const imageReference = process.argv[2];
 if (!imageReference) throw Error("Pass a digest-pinned worker image to this rootless Podman probe");
 const model = "gpt-5.4-mini";
 const projectId = "proj_probe";
-const command = "echo RANGER_PROBE > smoke.txt && git add smoke.txt && git commit -qm smoke";
+const command = "echo RANGER_PROBE > smoke.txt && git add smoke.txt && git commit -qm smoke && echo COMMIT_CONFIRMED";
 const calls: string[] = [];
 const upstream = Bun.serve({
  hostname: "127.0.0.1", port: 0,
@@ -27,6 +27,10 @@ const upstream = Bun.serve({
    return Response.json({ status: "completed" });
   }
   const first = calls.length === 1;
+  if (!first && !reportedCommit(body.input)) {
+   calls.push("missing-result");
+   return new Response(null, { status: 400 });
+  }
   calls.push(first ? "commit" : "finish");
   return codexResponse(model, first ? command : undefined);
  },

@@ -12,3 +12,8 @@ export function codexResponse(model: string, command?: string): Response {
  ];
  return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
+
+export function reportedCommit(input: unknown): boolean {
+ return Array.isArray(input) && input.some(item => item?.type === "function_call_output" && item.call_id === "call_probe" &&
+  typeof item.output === "string" && item.output.trimEnd().endsWith("\nCOMMIT_CONFIRMED"));
+}
