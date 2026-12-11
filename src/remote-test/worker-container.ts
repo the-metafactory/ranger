@@ -249,6 +249,7 @@ run().catch(async (error) => { await fail(message(error)); });
 }
 
 export function createContainerWorkerTransport(selection: ContainerWorkerSelection, options: ContainerWorkerOptions): ContainerWorkerTransport {
+ if (selection.kind !== "container") throw Error("Expected a container worker selection");
  return {
   async run({ prompt, sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, opts }) {
    const now = options.now ?? Date.now;
@@ -263,7 +264,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     bridgePort: WORKER_BRIDGE_PORT,
     readBudget: budgetReader(config),
     maxAgeMs: config.budgetMaxAgeSeconds * 1000,
-    now: now(),
+    now,
    });
    if (prepared.kind !== "ready") return { notLaunched: true, code: 1, stdout: "", stderr: `container worker refused: codex project budget ${prepared.reason}` };
    const workDir = dirname(returnBundle);

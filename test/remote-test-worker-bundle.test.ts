@@ -34,6 +34,15 @@ function commit(cwd: string, file: string, who = bot, overrides: Record<string, 
 }
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "bundle-test-")); roots.push(d); return d; };
 
+function loaded(extra: string, repo = "acme/widgets"): { config: RangerConfig; map: RangerMapConfig } {
+ const dir = tmp();
+ writeFileSync(join(dir, "ranger.yaml"), `bot:\n  identity: ivy-agent\nmaps:\n  - repo: ${repo}\n    root: 1\n${extra}`);
+ const { config } = loadConfig(join(dir, "ranger.yaml"), {});
+ const map = config.maps[0];
+ if (map === undefined) throw Error("fixture map is missing");
+ return { config, map };
+}
+
 function scene() {
  const root = tmp();
  const worktree = join(root, "wt");
@@ -229,6 +238,69 @@ describe("container worker run", () => {
    const run = (overrides: Partial<typeof context> = {}) => runPass(s, createSshWorkerTransport(target, { ...context, ...overrides }));
    return { s, context, serve, run, launches: () => local.saw.length };
   }
+
+  function selected(f: ReturnType<typeof peer>, repository = target.repository) {
+   const configFile = join(tmp(), "target.json");
+   writeFileSync(configFile, JSON.stringify({ ...target, repository }), { mode: 0o600 });
+   const { config, map } = loaded(`    workerBackend:
+      kind: ssh
+      configFile: ${configFile}
+      stateRoot: ${f.context.stateRoot}
+`, "example/project");
+   let local = 0, remote = 0;
+   const ctx = { config, map, worktree: f.s.worktree, commitAuthor: bot,
+    workerRun: async () => { local++; return { code: 0, stdout: "", stderr: "" }; },
+   };
+   const runner: SshRunner = async input => { remote++; return f.context.runner(input); };
+   const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
+    recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, nodeId: "7", generation: 3, runner, fence,
+   })("do it", {});
+   return { run, configFile, calls: () => ({ local, remote }) };
+  }
+
+  test("a loaded SSH map dispatches one generation and adopts its verified head", async () => {
+   let head = "";
+   const f = peer(c => { head = commit(c, "remote-change"); });
+   const map = selected(f);
+   expect((await map.run()).code).toBe(0);
+   expect(map.calls()).toEqual({ local: 0, remote: 1 });
+   expect(f.launches()).toBe(1);
+   expectCleanAt(f.s, head);
+   const saved = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
+   expect(saved).toHaveLength(1);
+   const request = JSON.parse(readFileSync(join(f.context.stateRoot, saved[0]), "utf8")) as unknown;
+   expect(request).toMatchObject({
+    scopeId: expect.stringMatching(/^sha256:[0-9a-f]{64}$/), generation: 3,
+    repository: target.repository, recordedBase: f.s.recorded,
+   });
+  });
+
+  test("a loaded SSH map keeps private configuration errors out of worker diagnostics", async () => {
+   const map = selected(peer(() => {}));
+   writeFileSync(map.configFile, JSON.stringify({ ...target, "private-setting": true }));
+   const result = await map.run();
+   expect(result.code).toBe(1);
+   expect(result.stderr).not.toContain("private-setting");
+   expect(map.calls()).toEqual({ local: 0, remote: 0 });
+  });
+
+  test("a loaded SSH map refuses another repository before local or remote execution", async () => {
+   const f = peer(() => {});
+   const map = selected(f, "github:github.com/example/other");
+   expect((await map.run()).code).toBe(1);
+   expect(map.calls()).toEqual({ local: 0, remote: 0 });
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  test("a loaded SSH map rejects a superseded generation before adopting returned commits", async () => {
+   const f = peer(c => { commit(c, "late"); });
+   const map = selected(f);
+   const result = await map.run(action => { if (f.launches() > 0) throw Error(`superseded during ${action}`); });
+   expect(result.code).toBe(1);
+   expect(map.calls()).toEqual({ local: 0, remote: 1 });
+   expect(f.launches()).toBe(1);
+   expectCleanAt(f.s, f.s.recorded);
+  });
 
   test("fast-forwards only the verified remote tip", async () => {
    let head = "";
@@ -429,14 +501,6 @@ exec "${real}" "$@"
 
 describe("worker backend selection", () => {
  const local = async () => ({ code: 0, stdout: "", stderr: "" });
- function loaded(extra: string): { config: RangerConfig; map: RangerMapConfig } {
-  const dir = tmp();
-  writeFileSync(join(dir, "ranger.yaml"), `bot:\n  identity: ivy-agent\nmaps:\n  - repo: acme/widgets\n    root: 1\n${extra}`);
-  const { config } = loadConfig(join(dir, "ranger.yaml"), {});
-  const map = config.maps[0];
-  if (map === undefined) throw Error("fixture map is missing");
-  return { config, map };
- }
  const pass = { recordedBase: "a".repeat(40), fetchedBaseTip: null };
 
  test("defaults to the local worker", () => {

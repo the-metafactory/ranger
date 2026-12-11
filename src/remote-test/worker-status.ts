@@ -1,0 +1,19 @@
+import { lookupSshWorkerPass, readWorkerSshTarget, WorkerSubmissionRefused } from "./worker-ssh.ts";
+
+export async function workerStatus(options: { config: string; stateRoot: string; job: string }, signal?: AbortSignal) {
+ const target = await readWorkerSshTarget(options.config);
+ const result = await lookupSshWorkerPass(target, {
+  stateRoot: options.stateRoot, fromSavedRequest: true, signal,
+ }, options.job).catch((error: unknown) => {
+  if (error instanceof WorkerSubmissionRefused) return "refused" as const;
+  throw error;
+ });
+ if (result === "refused") return result;
+ const { receipt } = result;
+ const { version, jobId, generation, sourceDigest, requestDigest, returnDigest, code, workerHead, measurements } = receipt;
+ const { requests, bytes, refused } = receipt.egress;
+ return {
+  version, jobId, generation, sourceDigest, requestDigest, returnDigest, code, workerHead, measurements,
+  egress: { requests, bytes, refused },
+ };
+}

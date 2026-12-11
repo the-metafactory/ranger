@@ -35,6 +35,7 @@ export interface ContainerWorkerTransport {
 }
 
 export interface ContainerWorkerPass {
+ fence?: (action: string) => void;
  worktree: string;
  base: string;
  recordedBase: string;
@@ -236,6 +237,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    try {
     const assertUnmoved = async () => {
      if (await revParse(pass.worktree, "HEAD") !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+     pass.fence?.("apply the remote worker result");
     };
     await assertUnmoved();
     if (!await hasReturnBundle(returnBundle)) {

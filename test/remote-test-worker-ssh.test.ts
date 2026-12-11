@@ -289,3 +289,32 @@ test("a conflicting local receipt retains the reservation after lookup", async (
  await expect(transport.run(input)).rejects.toThrow("unresolved submission");
  expect(sends).toBe(1);
 });
+test("supersession after reservation prevents SSH launch and releases this submission", async () => {
+ const { context, input } = await fixture();
+ let launches = 0;
+ const runner: SshRunner = async invocation => {
+  launches++;
+  const { request } = await decode(invocation.input);
+  return { code: 0, stdout: JSON.stringify(response(request)), stderr: "" };
+ };
+ const fence = () => { throw Error("generation superseded"); };
+ await expect(createSshWorkerTransport(target, { ...context, runner, fence }).run(input)).rejects.toThrow("before SSH");
+ expect(launches).toBe(0);
+ expect((await createSshWorkerTransport(target, { ...context, runner }).run(input)).code).toBe(0);
+ expect(launches).toBe(1);
+});
+test("a rejected SSH process registration before stdin leaves no pending submission", async () => {
+ const { context, input } = await fixture();
+ let sends = 0;
+ const runner: SshRunner = async invocation => {
+  invocation.onSpawn?.(123);
+  const { request } = await decode(invocation.input);
+  sends++;
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ const transport = createSshWorkerTransport(target, { ...context, runner });
+ const onSpawn = () => { throw Error("journal superseded"); };
+ await expect(transport.run({ ...input, opts: { ...input.opts, onSpawn } })).rejects.toThrow("before submission");
+ expect(sends).toBe(0);
+ expect((await transport.run(input)).code).toBe(0);
+});

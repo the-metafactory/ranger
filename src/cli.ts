@@ -828,6 +828,30 @@ remoteTest.command("bus-worker")
   finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
  });
 
+remoteTest.command("worker-status")
+ .description("Look up an exact saved worker request and report its verified receipt without applying changes")
+ .requiredOption("--config <path>", "private worker SSH target JSON")
+ .requiredOption("--state-root <path>", "private directory containing the saved request")
+ .requiredOption("--job <uuid>", "saved worker job ID")
+ .action(async (options: { config: string; stateRoot: string; job: string }) => {
+  const abort = new AbortController(), cancel = () => { abort.abort(); };
+  process.once("SIGINT", cancel); process.once("SIGTERM", cancel);
+  try {
+   const { workerStatus } = await import("./remote-test/worker-status.ts");
+   const receipt = await workerStatus(options, abort.signal);
+   if (receipt === "refused") {
+    process.stderr.write("Worker request refused before launch.\n");
+    process.exitCode = 1;
+    return;
+   }
+   process.stdout.write(JSON.stringify(receipt) + "\n");
+   if (receipt.code !== 0) process.exitCode = 1;
+  } catch (error) {
+   process.stderr.write(error instanceof Error ? "Worker status unavailable. Inspect private state before retrying.\n" : "Unknown worker status failure.\n");
+   process.exitCode = 1;
+  } finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
+ });
+
 remoteTest.command("worker-stdio")
  .description("Receive one bounded worker request or look up its result on stdin")
  .requiredOption("--config <path>", "private worker receiver JSON configuration")

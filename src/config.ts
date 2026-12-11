@@ -87,7 +87,7 @@ const MapSchema = z.object({
   reportRoot: z.string().min(1).refine(isAbsolute).optional(),
  }).strict().refine(s => s.kind !== "shadow" || s.reportRoot !== undefined, { message: "Shadow requires a private reportRoot" }).optional(),
  workerBackend: z.object({
-  kind: z.literal("container"),
+  kind: z.enum(["container", "ssh"]),
   configFile: z.string().min(1).refine(isAbsolute),
   stateRoot: z.string().min(1).refine(isAbsolute),
  }).strict().optional(),
