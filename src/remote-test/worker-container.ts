@@ -77,8 +77,7 @@ function workerReport(stdout: string): WorkerReport {
  }
 }
 
-function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string, attachCode: number): ContainerWorkerTransportResult {
- const report = workerReport(stdout);
+function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string, attachCode: number, report: WorkerReport): ContainerWorkerTransportResult {
  const reported = report.kind === "reported" ? report.outcome : undefined;
  const metrics = reported?.measurements ? { measurements: reported.measurements } : {};
  if (attachCode !== 0) return { code: 1, stdout: "", ...metrics, stderr: `container engine start exited ${attachCode}` };
@@ -234,8 +233,11 @@ const run = async () => {
   let head = null;
   if (exitCode === 0) {
    head = await git("/work/repo", ["rev-parse", "HEAD"]);
-   if (head !== ${JSON.stringify(input.recordedBase)}) await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
-   finish("returnMs");
+   if (head !== ${JSON.stringify(input.recordedBase)}) {
+    last = performance.now();
+    await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
+    finish("returnMs");
+   }
   }
   await readPeak();
   await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, probe: { agent: "codex", checks }, measurements }) + "\\n");
@@ -326,9 +328,11 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      logBytes += chunk.byteLength;
     });
     const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
+    const report = workerReport(attached.stdout);
+    if (report.kind === "reported" && report.outcome.measurements) outcome.measurements = report.outcome.measurements;
     const state = attached.code !== 0 ? undefined :
      (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
-    outcome = classifyOutcome(state, attached.stdout, stderr, attached.code);
+    outcome = classifyOutcome(state, attached.stdout, stderr, attached.code, report);
    } catch (error) {
     outcome = { ...outcome, code: 1, stderr: `container worker failed: ${message(error)}` };
    } finally {
