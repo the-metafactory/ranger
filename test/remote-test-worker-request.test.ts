@@ -5,7 +5,7 @@ import { WorkerRequestSchema, WorkerSshTargetSchema, type WorkerRequest } from "
 const identity = { executorId: "box-1", repository: "github:github.com/example/project" };
 const target = { ...identity, target: "runner@box-1", remoteCli: "/opt/bin/ranger", remoteConfig: "/etc/ranger/worker.json" };
 const request: WorkerRequest = {
- ...identity, version: 1, jobId: "f0e583bb-8123-43fb-b743-4d7c785d20df", generation: 1,
+ ...identity, scopeId: "sha256:" + "e".repeat(64), version: 1, jobId: "f0e583bb-8123-43fb-b743-4d7c785d20df", generation: 1,
  base: "release/été", recordedBase: "a".repeat(40), fetchedBaseTip: "b".repeat(40),
  author: { name: "Ranger Bot", email: "ranger[bot]@example.org" },
  sourceDigest: "sha256:" + "f".repeat(64), sourceBytes: SSH_LIMITS.bundleBytes,
@@ -23,7 +23,7 @@ describe("worker pass request", () => {
  test("rejects malformed identities and source bindings", () => {
   for (const change of [
    { version: 2 }, { jobId: "not-a-job" }, { jobId: "00000000-0000-0000-0000-000000000000" },
-   { generation: 0 }, { generation: 1.5 }, { generation: Number.MAX_SAFE_INTEGER + 1 },
+   { scopeId: undefined }, { scopeId: "bad" }, { generation: 0 }, { generation: 1.5 }, { generation: Number.MAX_SAFE_INTEGER + 1 },
    { executorId: "../box" }, { repository: "owner/repo" }, { repository: "github:github.com/x/../project" },
    { base: "--config" }, { base: "feature/../main" }, { base: "HEAD" }, { base: "release.lock" },
    { recordedBase: "abc" }, { fetchedBaseTip: "0".repeat(64) }, { fetchedBaseTip: undefined },
