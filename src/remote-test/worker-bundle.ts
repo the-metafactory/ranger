@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { safeGit } from "../git-ops.ts";
@@ -56,9 +56,10 @@ async function isAncestor(worktree: string, ancestor: string, descendant: string
  return (await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant])).code === 0;
 }
 
-async function isFile(path: string): Promise<boolean> {
+async function hasReturnBundle(path: string): Promise<boolean> {
  try {
-  return (await stat(path)).isFile();
+  if (!(await lstat(path)).isFile()) throw new ReturnBundleRefusal("apply", "return bundle is not a regular file");
+  return true;
  } catch (error) {
   if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
   throw error;
@@ -220,18 +221,29 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    const sourceBundle = join(scratch, "source.bundle");
    const returnBundle = join(scratch, "out.bundle");
    await createSourceBundle({ worktree: pass.worktree, base: pass.base, fetchedBaseTip: pass.fetchedBaseTip, outPath: sourceBundle, ...(pass.cacheDir === undefined ? {} : { cacheDir: pass.cacheDir }) });
+   const source = await git(pass.worktree, ["bundle", "list-heads", sourceBundle]);
+   const refs = source.stdout.trim().split("\n");
+   if (source.code !== 0 || !refs.includes(`${pass.recordedBase} HEAD`) ||
+       (pass.fetchedBaseTip !== null && !refs.includes(`${pass.fetchedBaseTip} refs/remotes/origin/${pass.base}`))) {
+    return { code: 1, stdout: "", stderr: "source bundle does not match the recorded worker pass" };
+   }
    const result = await pass.transport.run({ prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
    const failed = (detail: string): RunResult => ({ ...result, code: 1, stderr: `${result.stderr}\n${detail}`.trim() });
    if (result.code !== 0) return result;
    const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);
    try {
-    const head = await revParse(pass.worktree, "HEAD");
-    if (head !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
-    if (!await isFile(returnBundle)) {
+    const assertUnmoved = async () => {
+     if (await revParse(pass.worktree, "HEAD") !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+    };
+    await assertUnmoved();
+    if (!await hasReturnBundle(returnBundle)) {
      if (result.workerHead === pass.recordedBase) return result;
      throw new ReturnBundleRefusal("apply", "the container reported success and wrote no return bundle");
     }
+    if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
     const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
+    if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
+    await assertUnmoved();
     const merged = await git(pass.worktree, ["merge", "--ff-only", tip]);
     if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
     return result;
