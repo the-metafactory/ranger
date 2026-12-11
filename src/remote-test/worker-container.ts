@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { RangerConfig, RangerMapConfig } from "../config.ts";
 import { BLOCKED_REPORT_FILE, MAX_REPORT_BYTES, validWorkerReport } from "../blocked-report.ts";
 import { runCmd } from "../exec.ts";
+import { hookStopReason } from "../substrate.ts";
 import { privateOperatorPath } from "./baseline.ts";
 import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
 import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
@@ -68,13 +69,16 @@ interface EngineState { Status?: unknown; ExitCode?: unknown; OOMKilled?: unknow
 type WorkerReport =
  | { kind: "absent" }
  | { kind: "unreadable"; detail: string }
- | { kind: "reported"; outcome: WorkerOutcome };
+ | { kind: "reported"; outcome: WorkerOutcome; workerOutput: string };
 
 function workerReport(stdout: string): WorkerReport {
- const line = stdout.split("\n").reverse().find(candidate => candidate.startsWith(WORKER_RESULT_MARKER));
- if (line === undefined) return { kind: "absent" };
+ const lines = stdout.split("\n");
+ let index = lines.length - 1;
+ while (index >= 0 && !lines[index].startsWith(WORKER_RESULT_MARKER)) index--;
+ if (index < 0) return { kind: "absent" };
+ const [line] = lines.splice(index, 1);
  try {
-  return { kind: "reported", outcome: WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()) as unknown) };
+  return { kind: "reported", workerOutput: lines.join("\n"), outcome: WorkerOutcomeSchema.parse(JSON.parse(line.slice(WORKER_RESULT_MARKER.length).trim()) as unknown) };
  } catch (error) {
   return { kind: "unreadable", detail: message(error).slice(0, 300) };
  }
@@ -95,6 +99,9 @@ function classifyOutcome(recordedBase: string, state: EngineState | undefined, s
  if (report.kind === "unreadable") return fail(`container worker printed an unreadable result: ${report.detail}`);
  if (reported === undefined) return fail("container worker printed no result");
  if (egressProbeStatus(reported.probe) !== "ready") return fail("container egress probe is not ready");
+ if (report.kind === "reported" && hookStopReason(report.workerOutput) !== null) {
+  return { code: 1, stdout: report.workerOutput, stderr, ...metrics };
+ }
  if (reported.blockedReport !== undefined) {
   if (reported.exitCode !== 0 || reported.head !== recordedBase) return fail("Blocked report requires an unchanged successful pass");
   return { code: 0, stdout: "", stderr, ...metrics, workerHead: recordedBase, blockedReport: reported.blockedReport };

@@ -526,3 +526,23 @@ test("failed cleanup invalidates a blocked worker result", async () => {
  expect(result.code).toBe(1);
  expect(result.blockedReport).toBeUndefined();
 });
+
+test("a policy hook stop takes precedence over an unchanged worker's ruling report", async () => {
+ const f = rig();
+ const stopped = "Operation stopped by hook: policy denied";
+ const marker = { status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), blockedReport: ruling };
+ const result = await f.run({ launcher: async (argv, options) => argv[1] === "start"
+  ? { code: 0, stdout: `${stopped}\n${WORKER_RESULT_MARKER} ${JSON.stringify(marker)}\n`, logsAvailable: true }
+  : f.launcher(argv, options) });
+ expect(result.code).not.toBe(0);
+ expect(result.blockedReport).toBeUndefined();
+ expect(result.stdout.trim()).toBe(stopped);
+});
+
+test("mentioning a hook stop in ordinary worker text does not suppress a valid ruling", async () => {
+ const f = rig();
+ f.setMarker(`Operation stopped by hook: example\n${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), blockedReport: ruling })}`);
+ const result = await f.run();
+ expect(result.code).toBe(0);
+ expect(result.blockedReport).toBe(ruling);
+});

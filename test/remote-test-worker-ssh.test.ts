@@ -68,13 +68,60 @@ test("submits the saved exact request and binary source once over fixed SSH, the
   expect((await stat(path)).mode & 0o777).toBe(0o600);
   return { code: 0, stdout: JSON.stringify(response(request)) + "\n" };
  };
- const result = await createSshWorkerTransport(target, { ...context, runner, signal }).run(input);
+ const result = await createSshWorkerTransport(target, { ...context, runner, signal, acceptsBlockedReport: true }).run(input);
  expect(result).toMatchObject({ code: 0, stdout: "", workerHead: "d".repeat(40) });
  expect(await readFile(input.returnBundle)).toEqual(returned);
  const saved = join(context.stateRoot, seen.jobId + ".receipt.json");
  expect(JSON.parse(await readFile(saved, "utf8"))).toEqual(response(seen).receipt);
  expect((await stat(saved)).mode & 0o777).toBe(0o600);
 });
+
+test("transport callers keep the legacy request header unless they opt into blocked reports", async () => {
+ const { context, input } = await fixture();
+ let seen!: WorkerRequest;
+ const runner: SshRunner = async invocation => {
+  const { request } = await decode(invocation.input);
+  seen = request;
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ await createSshWorkerTransport(target, { ...context, runner }).run(input);
+ expect(seen).not.toHaveProperty("acceptsBlockedReport");
+});
+
+test("SSH and adoption use the same deadline capped by the pass and the configured target", async () => {
+ for (const available of [25_000, 90_000]) {
+  const { context, input } = await fixture();
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const expected = now + Math.min(available, 60_000);
+  let seen!: WorkerRequest;
+  let remaining = 0;
+  const runner: SshRunner = async invocation => {
+   const { request } = await decode(invocation.input);
+   seen = request;
+   remaining = invocation.timeoutMs;
+   return { code: 0, stdout: JSON.stringify(response(request)) };
+  };
+  try {
+   const transport = createSshWorkerTransport({ ...target, timeoutSeconds: 60 }, { ...context, runner });
+   const result = await transport.run({ ...input, deadlineMs: now + available });
+   expect(seen.deadlineMs).toBe(expected);
+   expect(remaining).toBe(expected - now);
+   expect(result.deadlineMs).toBe(expected);
+  } finally { clock.mockRestore(); }
+ }
+});
+
+test("a deadline exhausted by bundle preparation never sends or reserves the request", async () => {
+ const { context, input } = await fixture();
+ let sends = 0;
+ const runner: SshRunner = async () => { sends++; return { code: 1, stdout: "" }; };
+ const transport = createSshWorkerTransport(target, { ...context, runner });
+ await expect(transport.run({ ...input, deadlineMs: Date.now() })).rejects.toThrow("expired before SSH");
+ expect(sends).toBe(0);
+ expect(await readdir(context.stateRoot)).toEqual(["source.bundle"]);
+});
+
 test("lost reply fences later generations until a header-only lookup recovers the original receipt", async () => {
  const { context, input } = await fixture();
  const calls: WorkerRequest[] = [];

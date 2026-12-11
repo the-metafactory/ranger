@@ -18,6 +18,7 @@ export class WorkerSubmissionPending extends Error {}
 export class WorkerSubmissionRefused extends WorkerNotLaunched {}
 
 export interface WorkerSshContext {
+ acceptsBlockedReport?: true;
  repository: string;
  generation: number;
  scopeId: string;
@@ -147,16 +148,22 @@ export async function lookupSshWorkerPass(input: WorkerSshTarget, lookup: Worker
 export function createSshWorkerTransport(input: WorkerSshTarget, context: WorkerSshContext): ContainerWorkerTransport {
  const target = WorkerSshTargetSchema.parse(input);
  if (target.repository !== context.repository) throw Error("Worker repository is not authorized");
+ const targetTimeoutMs = target.timeoutSeconds * 1000;
  return {
-  async run({ sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, prompt, opts }) {
+  timeoutMs: targetTimeoutMs,
+  async run({ sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, prompt, opts, deadlineMs: passDeadline }) {
    if (context.signal?.aborted) throw Error("Worker submission aborted");
-   const timeoutMs = Math.min(opts.timeoutMs ?? Infinity, target.timeoutSeconds * 1000);
+   const timeoutMs = Math.min(opts.timeoutMs ?? Infinity, targetTimeoutMs);
    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw Error("Invalid worker timeout");
+   const now = Date.now();
+   const deadlineMs = Math.min(passDeadline ?? Infinity, now + timeoutMs);
+   if (deadlineMs <= now) throw new WorkerNotLaunched("Worker deadline expired before SSH");
    const source = await readBundleSnapshot(sourceBundle);
    const request = WorkerRequestSchema.parse({
-    version: 1, acceptsBlockedReport: true, jobId: randomUUID(), scopeId: context.scopeId, generation: context.generation,
+    ...(context.acceptsBlockedReport === true ? { acceptsBlockedReport: true } : {}),
+    version: 1, jobId: randomUUID(), scopeId: context.scopeId, generation: context.generation,
     executorId: target.executorId, repository: target.repository, base, recordedBase, fetchedBaseTip, author,
-    prompt, sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs: Date.now() + timeoutMs,
+    prompt, sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs,
    });
    const files = await paths(context, request.jobId);
    await saveJob(files.request, request);
@@ -173,7 +180,7 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });
    const { code, workerHead, measurements, egress } = pass.receipt;
-   return { code, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   return { code, deadlineMs, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

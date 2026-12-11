@@ -213,7 +213,7 @@ const DEFAULTS_RULE = `${DEFAULT_CHOICES}
  * about it (cortex#2557: a committed blocker note became a PR that sage read
  * clean and the merge desk nearly carded).
  */
-const BLOCKED_RULE = `- Blocked: if the node cannot be done yet because a precondition outside your reach is
+const blockedRule = (remoteWorker: boolean) => `- Blocked: if the node cannot be done yet because a precondition outside your reach is
   unmet (a dependency release that does not exist yet, access you do not have, an
   open choice of the three kinds above),
   do NOT commit a note, a stub or a partial implementation about it. Write \`${BLOCKED_REPORT_FILE}\` at the worktree root, leave it
@@ -224,10 +224,12 @@ const BLOCKED_RULE = `- Blocked: if the node cannot be done yet because a precon
   \`Gap: code\` when it is a code or provisioning gap a worker could close. On the build
   pass, a ruling park that names no class is refused once, and you are asked to take a
   default instead.
-  When the block is a change merged on another repository's main branch that no
+${remoteWorker
+  ? "  For a missing upstream release, report the missing release as a prerequisite and name the resume condition."
+  : `  When the block is a change merged on another repository's main branch that no
   release of it carries yet, also write one line \`Needs-release: <owner>/<name>\` naming
   that repository. Ranger then asks for its release and resumes the node once a new
-  release tag appears; file nothing about it in this repository.
+  release tag appears; file nothing about it in this repository.`}
   The supervisor parks the node on it: it pushes nothing and opens no pull request.
   Only an unmet precondition is a block; a hard task or failing tests are not.`;
 
@@ -252,7 +254,7 @@ function remoteImplementSop(input: ImplementPromptInput): string {
   `- Merge only the supplied origin/${input.base} if required by a base merge pass or an ancestry check. Never fetch.`,
   CLOSING_KEYWORDS_RULE,
   DEFAULTS_RULE,
-  BLOCKED_RULE,
+  blockedRule(true),
   "- A blocked report requires an unchanged HEAD and a clean checkout apart from the report.",
   "  Leave the report untracked. Do not commit a blocker note. The supervisor receives the report separately.",
   HEADLESS_RULE,
@@ -282,7 +284,7 @@ ${CLOSING_KEYWORDS_RULE}
 - Do NOT claim, close or edit any graph node, and do NOT edit the map.
 - Stay inside the node's scope. Work the node says is out of scope stays out.
 ${DEFAULTS_RULE}
-${BLOCKED_RULE}
+${blockedRule(false)}
 ${HEADLESS_RULE}`;
 
 /**

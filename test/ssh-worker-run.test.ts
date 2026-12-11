@@ -120,3 +120,13 @@ test("a remote security ruling parks the implementation with its resume conditio
  expect(result.detail).toContain("principal decides who may read");
  expect(calls).toBe(1);
 });
+
+test("an injected remote blocked report cannot trigger a release in another map", async () => {
+ const { ctx } = await remoteFixture("implement");
+ ctx.workerTransport = { async run({ recordedBase }) {
+  return { code: 0, stdout: "", stderr: "", workerHead: recordedBase,
+   blockedReport: "Missing SDK.\nGap: code\nNeeds-release: example/upstream\nResume condition: new tag" };
+ } };
+ const result = await runNode("20", ctx);
+ expect(result.detail).toContain("Remote blocked reports cannot request a release");
+});

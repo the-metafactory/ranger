@@ -1,7 +1,8 @@
 import { conflictResume, promotedConflictReason, type ResumeReason } from "./resume-priority.ts";
-import { Database } from "bun:sqlite";
+import { dlopen, read } from "bun:ffi";
+import { constants } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync } from "node:fs";
+import { closeSync, constants as flags, mkdirSync, openSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { journalKeyFor } from "./forge-ref.ts";
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
@@ -94,6 +95,29 @@ export interface WorkerRow {
 export type WorkerPatch = Partial<
  Omit<WorkerRow, "nodeId" | "repo" | "root" | "generation">
 >;
+
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+
+function loadFlock() {
+ const darwin = process.platform === "darwin";
+ if (!darwin && process.platform !== "linux") throw new Error("Generation locks require macOS or Linux");
+ const errno = { args: [], returns: "ptr" } as const;
+ const { symbols } = dlopen(darwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+  flock: { args: ["int", "int"], returns: "int" },
+  ...(darwin ? { __error: errno } : { __errno_location: errno }),
+ });
+ return (fd: number): boolean => {
+  const address = "__error" in symbols ? symbols.__error() : symbols.__errno_location();
+  if (!address) throw new Error("Unable to read flock errno");
+  if (symbols.flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
+  const error = read.i32(address);
+  if (error === constants.errno.EAGAIN) return false;
+  throw new Error(`Generation lock failed (errno ${error})`);
+ };
+}
+
+let tryFlock: ReturnType<typeof loadFlock> | undefined;
 
 /**
  * Thrown when a supervisor's generation is no longer the row's — a newer
@@ -653,7 +677,7 @@ export class Journal {
 
  private readonly memoryGuards = new Set<string>();
 
- private lockGeneration(nodeId: string, repo: string): Disposable | null {
+ private lockGeneration(nodeId: string, repo: string): (Disposable & { fd?: number }) | null {
   const key = JSON.stringify([repo, nodeId]);
   if (this.path === ":memory:") {
    if (this.memoryGuards.has(key)) return null;
@@ -662,23 +686,24 @@ export class Journal {
   }
   const dir = realpathSync(this.path) + ".generations";
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const lock = new Database(join(dir, createHash("sha256").update(key).digest("hex")), { create: true });
+  const file = join(dir, createHash("sha256").update(key).digest("hex"));
+  const fd = openSync(file, flags.O_RDWR | flags.O_CREAT | flags.O_NOFOLLOW, 0o600);
   try {
-   lock.run("PRAGMA busy_timeout = 0");
-   lock.run("BEGIN IMMEDIATE");
-   return { [Symbol.dispose]: () => { lock.close(); } };
+   tryFlock ??= loadFlock();
+   if (tryFlock(fd)) return { fd, [Symbol.dispose]: () => { closeSync(fd); } };
   } catch (error) {
-   lock.close();
-   if (error instanceof Error && "code" in error && error.code === "SQLITE_BUSY") return null;
+   closeSync(fd);
    throw error;
   }
+  closeSync(fd);
+  return null;
  }
 
- async withGeneration(nodeId: string, repo: string, generation: number, action: string, fn: () => Promise<void>): Promise<void> {
+ async withGeneration(nodeId: string, repo: string, generation: number, action: string, fn: (fd?: number) => Promise<void>): Promise<void> {
   using lock = this.lockGeneration(nodeId, repo);
   if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
   this.assertGeneration(nodeId, repo, generation, action);
-  await fn();
+  await fn(lock.fd);
  }
 
  /**

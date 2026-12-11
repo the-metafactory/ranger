@@ -251,21 +251,25 @@ function testBackendFor(ctx: ImplementContext): TestBackend {
 }
 export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "worktree" | "commitAuthor" | "workerRun" | "workerTransport">, pass: {
  recordedBase: string; fetchedBaseTip: string | null;
- nodeId?: string; generation?: number; journal?: Pick<Journal, "withGeneration">; fence?: (action: string) => void; runner?: SshRunner;
+ runner?: SshRunner;
+ sshFence?: {
+  nodeId: string; generation: number; journal: Pick<Journal, "withGeneration">;
+  fence: (action: string) => void; acceptsBlockedReport?: true;
+ };
 }): WorkerRun {
  const selection = ctx.map.workerBackend;
  if (selection === undefined) return ctx.workerRun;
  const author = commitAuthorFor(ctx.config, ctx.map.repo, ctx.commitAuthor);
  if (author === undefined) throw new GitSafetyError("container worker map has no machine commit identity to check the return bundle against");
  if (selection.kind === "ssh") {
-  const { nodeId, generation, journal, fence, runner } = pass;
-  if (!nodeId || generation === undefined || !fence || !journal) throw new GitSafetyError("SSH worker requires a fenced node generation");
+  if (!pass.sshFence?.nodeId) throw new GitSafetyError("SSH worker requires a fenced node generation");
+  const { nodeId, generation, journal, fence, acceptsBlockedReport } = pass.sshFence;
   const repository = somaRepo(ctx.map.repo);
   const scopeId = workerBundleDigest(Buffer.from(JSON.stringify([repository, ctx.map.root, nodeId])));
   return async (prompt, opts) => {
    try {
     const transport = ctx.workerTransport ?? createSshWorkerTransport(await readWorkerSshTarget(selection.configFile), {
-     repository, generation, scopeId, runner, fence, stateRoot: selection.stateRoot,
+     repository, generation, scopeId, runner: pass.runner, fence, acceptsBlockedReport, stateRoot: selection.stateRoot,
     });
     return await containerWorkerRun({
      worktree: ctx.worktree, base: ctx.map.base, author, transport,
@@ -3043,8 +3047,11 @@ async function checkedWorkerPass(
  fenceSpawn();
  const output = workerOutputFor(ctx.substrate);
  const raw = await workerRunFor(ctx, {
-  recordedBase: before, fetchedBaseTip: baseTip, nodeId, journal, generation: ctx.generation,
-  fence: action => { journal.assertGeneration(nodeId, map.repo, ctx.generation, action); },
+  recordedBase: before, fetchedBaseTip: baseTip,
+  sshFence: {
+   nodeId, journal, generation: ctx.generation, acceptsBlockedReport: true,
+   fence: action => { journal.assertGeneration(nodeId, map.repo, ctx.generation, action); },
+  },
  })(prompt, {
   cwd: worktree,
   timeoutMs: config.workers.wallClockMin * 60_000,
@@ -3085,6 +3092,9 @@ async function checkedWorkerPass(
  const blocked = result.code !== 0 ? null : result.blockedReport === undefined
   ? readBlockedReport(worktree)
   : parseBlockedReport(result.blockedReport);
+ if (blocked?.needsRelease !== undefined && (result.blockedReport !== undefined || map.workerBackend?.kind === "ssh")) {
+  return fail("Remote blocked reports cannot request a release");
+ }
  const blockerNote = blocked === null ? null : await blockerNoteBranch(worktree, map.base);
  if (blocked !== null && refusesRulingPark(spec, blocked) && blockerNote === null && await headSha(worktree) === before) {
   journal.recordEvent("refused", { nodeId, repo: map.repo, detail: `${pass} parked on a ruling with no class: refused, the build runs once more and takes a default`.slice(0, 400) });

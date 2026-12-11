@@ -67,11 +67,15 @@ The coordinator reserves one pending job per node scope. The executor admits one
 3. Compare the private receipt with the saved request. Check job, generation, executor, source and return digests, worker head, exit code and egress counts. The single worker container is limited to two CPU cores, 1.5 GiB and 256 PIDs. `peakMemoryBytes` covers its cgroup only. Measure aggregate usage separately.
 4. Inspect startup, clone, bridge and probe readiness, worker and return-bundle creation times in milliseconds. This path has no separate dependency install. `dependencyMs` is null, as is `returnMs` when no bundle was built. Missing measurements remain unknown. Time SSH transfer and end-to-end latency separately.
 
-For a blocked implementation, the worker leaves HEAD unchanged and writes an uncommitted report. Ranger validates the reason and resume condition and routes the private receipt through the usual prerequisite or ruling workflow. Status output includes `"blocked": true` and omits the report. Treat a stopped SSH client as an uncertain remote outcome.
+For a blocked implementation, the worker leaves HEAD unchanged and writes an uncommitted report. Ranger validates the reason and resume condition and routes the private receipt through the usual prerequisite or ruling workflow. A report cannot request an upstream release. Status output includes `"blocked": true` and omits the report. Treat a stopped SSH client as an uncertain remote outcome.
 
-Upgrade the executor before the coordinator. New coordinators send `"acceptsBlockedReport": true` in each new worker request. Older executors reject this field. When an older coordinator omits the field and a worker blocks, the upgraded executor returns a version 1 failure receipt with code 1 and no report. Inspect the failed pass before scheduling new work.
+Upgrade the executor before the coordinator. New coordinators send `"acceptsBlockedReport": true` for SSH implementation passes. Research passes keep the original request format. Older executors reject this field. When an older coordinator omits the field and a worker blocks, the upgraded executor returns a version 1 failure receipt with code 1 and no report. Inspect the failed pass before scheduling new work.
 
-Keep saved requests unchanged during recovery. The request digest binds the opt-in, and adding or removing it invalidates lookup. Ranger rejects any blocked report returned for a request that did not opt in.
+Keep the matching executor version available until outstanding passes have been reconciled. Keep saved requests unchanged during recovery. The request digest binds the opt-in, and adding or removing it invalidates lookup. Ranger rejects any blocked report returned for a request that did not opt in.
+
+### Adoption and interrupted checkouts
+
+Preparation, submission and adoption share one deadline. During adoption Ranger holds a per-node file lock that Git inherits. On macOS and Linux the lock releases when the last descriptor closes. Empty lock files remain in the journal’s adjacent `.generations` directory. Leave them in place while Ranger runs. A stop refused during adoption must be retried if still needed. Reconcile HEAD, the index and the working tree before resuming an interrupted Git update.
 
 ## Recover a lost reply
 

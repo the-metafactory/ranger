@@ -9,6 +9,7 @@ import {
  namedNodeReference,
  parseBlockedReport,
  readBlockedReport,
+ validWorkerReport,
 } from "../src/blocked-report.ts";
 import { assembleImplementPrompt } from "../src/prompt.ts";
 import { blockedOutcome, parseBlockedOutcome } from "../src/outcomes.ts";
@@ -194,4 +195,14 @@ describe("ruling parks name their class (principal, 2026-11-15)", () => {
   expect(retry).toContain("<refused-park-n1>");
   expect(retry.match(/<\/refused-park-n1>/g)).toHaveLength(1);
  });
+});
+
+test("worker reports can ask for a ruling but cannot trigger the local release workflow", () => {
+ const report = "Missing SDK.\nGap: ruling contract\nResume condition: release approved.";
+ expect(validWorkerReport(report)).toBe(true);
+ for (const field of ["Needs-release: example/sdk", "## Needs release: example/sdk", "**Needs-release:** `example/sdk`"]) {
+  const text = report + "\n" + field;
+  expect(parseBlockedReport(text).needsRelease).toBe("example/sdk");
+  expect(validWorkerReport(text)).toBe(false);
+ }
 });

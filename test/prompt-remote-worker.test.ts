@@ -39,6 +39,8 @@ test("remote implementation reports principal rulings separately from committed 
  expect(prompt).toContain("<refused-park-fixture>");
  expect(prompt).toContain(BLOCKED_REPORT_FILE);
  expect(prompt).toContain("Gap: ruling");
+ expect(prompt).not.toContain("Needs-release:");
+ expect(prompt).toContain("report the missing release as a prerequisite");
  expect(prompt).toContain("security");
  expect(prompt).toContain("Resume condition:");
  expect(prompt).toContain("unchanged HEAD");
@@ -70,5 +72,6 @@ test("ordinary worktree sessions keep branch, blocked report and local test inst
  }
  const local = assembleImplementPrompt(input);
  expect(local).toContain(BLOCKED_REPORT_FILE);
+ expect(local).toContain("Needs-release:");
  expect(local).toContain(input.testCommand);
 });

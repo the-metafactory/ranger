@@ -103,8 +103,8 @@ export function parseBlockedReport(text: string): BlockedReport {
 
 export function validWorkerReport(value: string): boolean {
  if (Buffer.byteLength(value) > MAX_REPORT_BYTES || value.includes("\0")) return false;
- const { reason, resume } = parseBlockedReport(value);
- return reason.length > 0 && resume.length > 0;
+ const { reason, resume, needsRelease } = parseBlockedReport(value);
+ return needsRelease === undefined && reason.length > 0 && resume.length > 0;
 }
 
 function parseParts(lines: string[]): BlockedReport {

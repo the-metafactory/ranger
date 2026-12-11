@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FencedError, Journal } from "../src/journal.ts";
@@ -68,6 +68,43 @@ test("a killed process releases its generation guard", async () => {
    await child.exited;
   }
   expect(journal.beginGeneration("7", repo)).toBe(generation + 1);
+ } finally {
+  journal.close();
+  rmSync(dir, { recursive: true, force: true });
+ }
+});
+
+test("Git holds the guard until it exits if its supervisor dies", async () => {
+ const dir = mkdtempSync(join(tmpdir(), "generation-"));
+ const journal = new Journal(join(dir, "journal.db"));
+ try {
+  journal.insertWorker({ nodeId: "7", repo, root: 1, status: "claimed" });
+  const generation = journal.beginGeneration("7", repo);
+  const child = Bun.spawn([process.execPath, "-e", `
+   import { Journal } from "./src/journal.ts";
+   import { safeGit } from "./src/git-ops.ts";
+   const journal = new Journal(${JSON.stringify(journal.path)});
+   await journal.withGeneration("7", "${repo}", ${generation}, "adopt", async guardFd => {
+    const hold = "alias.hold=!touch ready; i=0; while test ! -f release && test $i -lt 300; do i=$((i+1)); sleep 0.02; done";
+    await safeGit(["-c", hold, "hold"], { cwd: ${JSON.stringify(dir)}, guardFd });
+   });
+  `]);
+  try {
+   for (let i = 0; i < 200 && !existsSync(join(dir, "ready")); i++) await Bun.sleep(10);
+   expect(existsSync(join(dir, "ready"))).toBeTrue();
+   child.kill("SIGKILL");
+   await child.exited;
+   expect(() => journal.beginGeneration("7", repo)).toThrow(FencedError);
+  } finally {
+   writeFileSync(join(dir, "release"), "");
+   await child.exited;
+  }
+  const row = journal.getWorker("7", repo)!;
+  for (let i = 0; i < 200; i++) {
+   if (journal.reserveWorker(row) !== null) break;
+   await Bun.sleep(10);
+  }
+  expect(journal.getWorker("7", repo)?.generation).toBe(generation + 1);
  } finally {
   journal.close();
   rmSync(dir, { recursive: true, force: true });

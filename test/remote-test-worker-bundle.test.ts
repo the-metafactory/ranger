@@ -254,12 +254,12 @@ describe("container worker run", () => {
    };
    const runner: SshRunner = async input => { remote++; return f.context.runner(input); };
    const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
-    recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, nodeId: "7", generation: 3, runner, fence,
+    recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, runner, sshFence: { nodeId: "7", generation: 3, fence, acceptsBlockedReport: true,
     journal: { withGeneration(node, repo, generation, action, apply) {
      expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
      fence(action);
      return apply();
-    } },
+    } } },
    })("do it", {});
    return { run, configFile, calls: () => ({ local, remote }) };
   }
@@ -395,13 +395,25 @@ describe("container worker run", () => {
   });
  });
 
- test("adoption stops before merging when the pass has exhausted its deadline", async () => {
+ test("a pass that expires in preparation never reaches the SSH transport", async () => {
   const s = scene();
+  const peer = transport(() => {});
   const result = await containerWorkerRun({
    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
-   transport: transport(c => { commit(c, "late"); }),
-   guard: { fence: () => {}, adopt: apply => apply() },
+   transport: peer, guard: { fence: () => {}, adopt: apply => apply() },
   })("do it", { timeoutMs: 1 });
+  expect(result.code).toBe(1);
+  expect(peer.saw).toHaveLength(0);
+ });
+
+ test("adoption stops before merging when the pass has exhausted its deadline", async () => {
+  const s = scene();
+  const peer = transport(c => { commit(c, "late"); });
+  const result = await containerWorkerRun({
+   worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+   transport: { async run(input) { return { ...await peer.run(input), deadlineMs: Date.now() - 1 }; } },
+   guard: { fence: () => {}, adopt: apply => apply() },
+  })("do it", {});
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("deadline expired before adoption");
   expectCleanAt(s, s.recorded);

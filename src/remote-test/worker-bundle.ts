@@ -23,6 +23,7 @@ export class ReturnBundleRefusal extends Error {
 }
 
 export interface ContainerWorkerTransportResult extends RunResult {
+ deadlineMs?: number;
  workerHead?: string;
  cleanupFailed?: boolean;
  notLaunched?: boolean;
@@ -31,13 +32,14 @@ export interface ContainerWorkerTransportResult extends RunResult {
 }
 
 export interface ContainerWorkerTransport {
- run(input: { prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<ContainerWorkerTransportResult>;
+ readonly timeoutMs?: number;
+ run(input: { deadlineMs?: number; prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<ContainerWorkerTransportResult>;
 }
 
 export interface ContainerWorkerPass {
  guard?: {
   fence: (action: string) => void;
-  adopt: (apply: () => Promise<void>) => Promise<void>;
+  adopt: (apply: (fd?: number) => Promise<void>) => Promise<void>;
  };
  worktree: string;
  base: string;
@@ -48,8 +50,8 @@ export interface ContainerWorkerPass {
  cacheDir?: string;
 }
 
-async function git(worktree: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<RunResult> {
- return safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs });
+async function git(worktree: string, args: string[], timeoutMs = GIT_TIMEOUT_MS, guardFd?: number): Promise<RunResult> {
+ return safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs, guardFd });
 }
 
 async function revParse(worktree: string, rev: string): Promise<string | null> {
@@ -233,7 +235,7 @@ async function cleanCheckout(worktree: string, head: string): Promise<boolean> {
 
 export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, opts: RunOptions) => Promise<RunResult> {
  return async (prompt, opts) => {
-  const deadline = Date.now() + (opts.timeoutMs ?? Infinity);
+  const deadline = Date.now() + Math.min(opts.timeoutMs ?? Infinity, pass.transport.timeoutMs ?? Infinity);
   if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase)) {
    return { code: 1, stdout: "", stderr: "Reconcile the worker HEAD, index and worktree before submission" };
   }
@@ -249,7 +251,8 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
        (pass.fetchedBaseTip !== null && !refs.includes(`${pass.fetchedBaseTip} refs/remotes/origin/${pass.base}`))) {
     return { code: 1, stdout: "", stderr: "source bundle does not match the recorded worker pass" };
    }
-   const result = await pass.transport.run({ prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
+   if (pass.guard && Date.now() >= deadline) return { code: 1, stdout: "", stderr: "worker deadline expired before submission" };
+   const result = await pass.transport.run({ deadlineMs: Number.isFinite(deadline) ? deadline : undefined, prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
    const failed = (detail: string): RunResult => ({ ...result, code: 1, stderr: `${result.stderr}\n${detail}`.trim() });
    if (result.code !== 0) return result;
    const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);
@@ -266,12 +269,12 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
     const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
     if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
-    const apply = async () => {
+    const apply = async (guardFd?: number) => {
      if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
      await assertUnmoved();
-     const timeoutMs = pass.guard ? Math.min(GIT_TIMEOUT_MS, deadline - Date.now()) : GIT_TIMEOUT_MS;
+     const timeoutMs = pass.guard ? Math.min(GIT_TIMEOUT_MS, Math.min(deadline, result.deadlineMs ?? Infinity) - Date.now()) : GIT_TIMEOUT_MS;
      if (timeoutMs <= 0) throw new ReturnBundleRefusal("apply", "worker deadline expired before adoption");
-     const merged = await git(pass.worktree, ["merge", "--ff-only", "--quiet", "--no-stat", tip], timeoutMs);
+     const merged = await git(pass.worktree, ["merge", "--ff-only", "--quiet", "--no-stat", tip], timeoutMs, guardFd);
      if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase)) {
       throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
      }
