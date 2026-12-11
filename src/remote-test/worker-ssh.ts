@@ -87,13 +87,7 @@ async function reservation(root: string, request: WorkerRequest, action: "reserv
 async function exchange(target: WorkerSshTarget, context: WorkerSshContext, request: WorkerRequest,
  files: Awaited<ReturnType<typeof paths>>, source?: Buffer, onSpawn?: (pid: number) => void): Promise<RecordedPass> {
  const header = Buffer.from(JSON.stringify(request) + "\n");
- const timeoutMs = source ? request.deadlineMs - Date.now() : target.timeoutSeconds * 1000;
  const signal = context.signal;
- if (timeoutMs <= 0 || signal?.aborted) {
-  if (source) await reservation(context.stateRoot, request, "release");
-  throw new WorkerNotLaunched("Worker exchange aborted or expired before SSH");
- }
- const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, signal);
  const register = (pid: number) => {
   try {
    onSpawn?.(pid);
@@ -109,6 +103,9 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
     throw new WorkerNotLaunched("Worker generation check failed before SSH", { cause: error });
    }
   }
+  const timeoutMs = source ? request.deadlineMs - Date.now() : target.timeoutSeconds * 1000;
+  if (timeoutMs <= 0 || signal?.aborted) throw new WorkerNotLaunched("Worker exchange aborted or expired before SSH");
+  const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, signal);
   return (context.runner ?? sshRunner)({ ...invocation, responseBytes, onSpawn: onSpawn && register });
  };
  const reply = await send().catch(async (error: unknown) => {

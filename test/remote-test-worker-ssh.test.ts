@@ -214,24 +214,28 @@ test("recovery releases a saved receipt's scope exactly once even when another l
  expect(sends).toBe(2);
 });
 
-test("expiry while saving a request releases its reservation before SSH", async () => {
- const { context, input } = await fixture();
- let sends = 0;
- const runner: SshRunner = async invocation => {
-  sends++;
-  const { request } = await decode(invocation.input);
-  return { code: 0, stdout: JSON.stringify(response(request)) };
- };
- const transport = createSshWorkerTransport(target, { ...context, runner });
- const now = Date.now();
- const clock = spyOn(Date, "now").mockReturnValueOnce(now).mockReturnValue(now + input.opts.timeoutMs);
- try {
-  await expect(transport.run(input)).rejects.toThrow("expired before SSH");
- } finally { clock.mockRestore(); }
- expect(sends).toBe(0);
- expect((await transport.run(input)).code).toBe(0);
- expect(sends).toBe(1);
-});
+for (const step of ["saving a request", "checking generation"]) {
+ test(`expiry while ${step} releases its reservation before SSH`, async () => {
+  const { context, input } = await fixture();
+  let sends = 0;
+  const runner: SshRunner = async invocation => {
+   sends++;
+   const { request } = await decode(invocation.input);
+   return { code: 0, stdout: JSON.stringify(response(request)) };
+  };
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const expire = () => { clock.mockReturnValue(now + input.opts.timeoutMs); };
+  const fence = step === "checking generation" ? expire : undefined;
+  if (!fence) clock.mockReturnValueOnce(now).mockReturnValue(now + input.opts.timeoutMs);
+  try {
+   await expect(createSshWorkerTransport(target, { ...context, runner, fence }).run(input)).rejects.toThrow("expired before SSH");
+  } finally { clock.mockRestore(); }
+  expect(sends).toBe(0);
+  expect((await createSshWorkerTransport(target, { ...context, runner }).run(input)).code).toBe(0);
+  expect(sends).toBe(1);
+ });
+}
 
 test("a definitive abort after reservation but before SSH does not strand the scope", async () => {
  const { context, input } = await fixture();
