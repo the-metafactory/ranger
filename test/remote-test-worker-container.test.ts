@@ -3,8 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type RangerConfig } from "../src/config.ts";
+import type { ContainerWorkerTransportResult } from "../src/remote-test/worker-bundle.ts";
+import { startWorkerEgress } from "../src/remote-test/worker-egress.ts";
 import type { ExecutorLauncher } from "../src/remote-test/executor.ts";
-import { createContainerWorkerTransport, workerContainerProgram, WORKER_RESULT_MARKER, type ContainerWorkerSelection } from "../src/remote-test/worker-container.ts";
+import { createContainerWorkerTransport, workerContainerProgram, WORKER_RESULT_MARKER, type ContainerWorkerOptions, type ContainerWorkerSelection } from "../src/remote-test/worker-container.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -27,7 +29,6 @@ interface EngineState { Status?: string; ExitCode?: number; OOMKilled?: boolean 
 
 interface Rig {
  root: string;
- selection: ContainerWorkerSelection;
  calls: string[][];
  work: string;
  setMarker: (marker: string | null) => void;
@@ -36,7 +37,7 @@ interface Rig {
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: () => Promise<{ code: number; stdout: string; stderr: string; workerHead?: string }>;
+ run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress">) => Promise<ContainerWorkerTransportResult>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -87,11 +88,11 @@ function rig(privateConfig: Record<string, unknown> = {}): Rig {
   return { code: 0, stdout: "" };
  };
  const selection: ContainerWorkerSelection = { kind: "container", configFile, stateRoot: join(secrets, "state") };
- const run = () => createContainerWorkerTransport(selection, { config: config(), launcher, now: () => NOW }).run({
+ const run: Rig["run"] = (options) => createContainerWorkerTransport(selection, { config: config(), launcher, now: () => NOW, ...options }).run({
   prompt: "do the node", sourceBundle: join(work, "source.bundle"), returnBundle: join(work, "out.bundle"), base: "main",
   recordedBase: RECORDED_BASE, fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
  });
- return { root, selection, calls, work, launcher, run,
+ return { root, calls, work, launcher, run,
   setMarker: (value) => { marker = value; },
   setStartFailure: (value) => { startFailure = value; },
   setState: (value) => { state = value; },
@@ -162,6 +163,46 @@ describe("container worker transport", () => {
   expect(result.workerHead).toBe(RECORDED_BASE);
  });
 
+ test("accounts only for each pass's forwarded and refused requests even after failure", async () => {
+  const f = rig();
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+  let socket = "";
+  let body = "payload";
+  const startEgress: NonNullable<ContainerWorkerOptions["startEgress"]> = (input) => {
+   socket = input.socketPath;
+   return startWorkerEgress({ ...input, dial: `http://127.0.0.1:${upstream.port}` });
+  };
+  const launcher: ExecutorLauncher = async (argv, options) => {
+   if (argv[1] === "start") {
+    const accepted = await fetch("http://127.0.0.1/v1/responses", { unix: socket, method: "POST", body });
+    expect(await accepted.text()).toBe("ok");
+    const refused = await fetch("http://127.0.0.1/forbidden", { unix: socket });
+    expect(refused.status).toBe(403);
+    await refused.text();
+   }
+   return f.launcher(argv, options);
+  };
+  try {
+   for (const failure of [false, true]) {
+    body = failure ? "second payload" : "payload";
+    f.setStartFailure(failure);
+    const result = await f.run({ startEgress, launcher });
+    expect(result.code).toBe(failure ? 1 : 0);
+    expect(result.egress).toEqual({ upstreamHost: "api.openai.com", requests: 1, bytes: body.length + 2, refused: 1 });
+    expect(JSON.stringify(result)).not.toMatch(/sk-operator-only|payload|forbidden/);
+    expect(existsSync(socket)).toBe(false);
+   }
+  } finally { await upstream.stop(true); }
+ });
+
+ test("preserves accounting when container cleanup fails", async () => {
+  const f = rig();
+  const result = await f.run({ launcher: (argv, options) => argv[1] === "rm" ? Promise.resolve({ code: 1, stdout: "" }) : f.launcher(argv, options) });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("container worker cleanup failed");
+  expect(result.egress).toEqual({ upstreamHost: "api.openai.com", requests: 0, bytes: 0, refused: 0 });
+ });
+
  test("fails the pass when the engine start fails", async () => {
   const f = rig();
   f.setStartFailure(true);
@@ -230,10 +271,7 @@ describe("container worker transport", () => {
    if (argv[1] === "create") f.setMounts([{ Type: "bind", Source: "/private/credentials", Destination: "/secret" }, { Type: "tmpfs", Destination: "/tmp" }]);
    return result;
   };
-  const result = await createContainerWorkerTransport(f.selection, { config: config(), launcher, now: () => NOW }).run({
-   prompt: "do it", sourceBundle: join(f.work, "source.bundle"), returnBundle: join(f.work, "out.bundle"), base: "main",
-   recordedBase: "b".repeat(40), fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
-  });
+  const result = await f.run({ launcher });
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("mount policy");
   expect(f.calls.some(call => call[1] === "start")).toBe(false);
@@ -252,6 +290,7 @@ describe("container worker transport", () => {
   const result = await f.run();
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("codex project budget unavailable");
+  expect(result.egress).toBeUndefined();
   expect(f.calls).toEqual([]);
  });
 

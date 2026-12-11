@@ -43,6 +43,7 @@ export type ContainerWorkerSelection = NonNullable<RangerMapConfig["workerBacken
 export interface ContainerWorkerOptions {
  config: Pick<RangerConfig, "substrates">;
  launcher?: ExecutorLauncher;
+ startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
  now?: () => number;
  uid?: number;
  gid?: number;
@@ -240,7 +241,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
    await mkdir(config.socketDirectory, { recursive: true, mode: 0o700 });
    const credential = await readPrivateCredential(config.credentialFile);
-   const egress = await startWorkerEgress({ agent: "codex", socketPath, credential, projectId: config.projectId });
+   const egress = await (options.startEgress ?? startWorkerEgress)({ agent: "codex", socketPath, credential, projectId: config.projectId });
    const launcher = options.launcher ?? podmanLauncher;
    const uid = options.uid ?? WORKER_USER.uid;
    const gid = options.gid ?? WORKER_USER.gid;
@@ -301,8 +302,8 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await egress.close();
     await rm(socketPath, { force: true });
    }
-   if (cleanupFailure !== null) return { code: 1, stdout: outcome.stdout, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailure}`.trim() };
-   return outcome;
+   if (cleanupFailure !== null) outcome = { code: 1, stdout: outcome.stdout, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailure}`.trim() };
+   return { ...outcome, egress: egress.accounting() };
   },
  };
 }
