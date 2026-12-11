@@ -435,6 +435,29 @@ describe("container worker run", () => {
   });
  });
 
+ test("a readback deadline exception requires reconciliation after a merge attempt", async () => {
+  const s = scene();
+  const original = gitOps.safeGit;
+  const clock = spyOn(Date, "now");
+  let merged = false;
+  const calls = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+   const result = await original(args, options);
+   if (merged) clock.mockReturnValue(Date.now() + 60_000);
+   if (args.includes("--ff-only")) merged = true;
+   return result;
+  });
+  try {
+   const result = await containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    transport: transport(c => { commit(c, "work"); }),
+    guard: { fence: () => {}, adopt: apply => apply() },
+   })("do it", {});
+   expect(merged).toBeTrue();
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("reconcile the worker HEAD");
+  } finally { calls.mockRestore(); clock.mockRestore(); }
+ });
+
  test("a timed out merge with a partial checkout requires reconciliation", async () => {
   const s = scene();
   const original = gitOps.safeGit;

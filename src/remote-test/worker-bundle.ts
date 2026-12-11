@@ -241,8 +241,11 @@ async function adoptVerifiedTip(pass: ContainerWorkerPass, tip: string, until: n
   if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, until)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
   await assertUnmoved(pass, until);
   const merged = await git(pass.worktree, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "--no-stat", tip], until, guardFd);
-  if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, Date.now() + 30_000)) {
-   throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
+  if (pass.guard) {
+   const reconcile = "reconcile the worker HEAD, index and worktree after interrupted adoption";
+   const clean = await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, Date.now() + 30_000)
+    .catch((error: unknown) => { throw new Error(reconcile, { cause: error }); });
+   if (!clean) throw new ReturnBundleRefusal("apply", reconcile);
   }
   if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
  };
