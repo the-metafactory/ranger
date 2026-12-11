@@ -25,7 +25,7 @@ export function selectSshJob(config: SshConfig, input: unknown): RemoteTestJob {
  if (!profile) throw Error("Job profile is not operator-approved");
  return validateRemoteTestJob(input, profile);
 }
-export interface SshInvocation { args: string[]; input: AsyncIterable<Uint8Array>; timeoutMs: number; signal?: AbortSignal }
+export interface SshInvocation { args: string[]; input: AsyncIterable<Uint8Array>; timeoutMs: number; signal?: AbortSignal; onSpawn?: (pid: number) => void; responseBytes?: number }
 export type SshRunner = (invocation: SshInvocation) => Promise<{ code: number; stdout: string }>;
 export type SshOutcome = { status: "terminal"; receipt: RemoteTestReceipt } |
  { status: "revoked"; receipt: RemoteTestReceipt } |
@@ -40,7 +40,7 @@ export interface SshOptions {
  * SSH reads credentials/config locally. No Ranger, bus or forge secrets are
  * inherited, forwarded or encoded in the request. Abort kills the local group;
  * it does not assert cancellation of work on the peer. */
-export const sshRunner: SshRunner = async ({ args, input, timeoutMs, signal }) => {
+export const sshRunner: SshRunner = async ({ args, input, timeoutMs, signal, onSpawn, responseBytes = SSH_LIMITS.responseBytes }) => {
  if (signal?.aborted) throw Error("SSH interrupted");
  const child = spawn("ssh", args, { detached: true, stdio: ["pipe", "pipe", "pipe"], env: {
   PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
@@ -53,24 +53,37 @@ export const sshRunner: SshRunner = async ({ args, input, timeoutMs, signal }) =
   child.once("error", reject); child.once("close", code => resolve(code ?? -1));
  });
  child.stdin.on("error", () => { failure = true; stop(); });
- child.stdout.on("data", (chunk: Buffer) => { count += chunk.length; if (count > SSH_LIMITS.responseBytes) { failure = true; stop(); } else chunks.push(chunk); });
+ child.stdout.on("data", (chunk: Buffer) => { count += chunk.length; if (count > responseBytes) { failure = true; stop(); } else chunks.push(chunk); });
  child.stderr.resume();
  signal?.addEventListener("abort", stop, { once: true });
  const timer = setTimeout(stop, timeoutMs);
  if (signal?.aborted) stop();
- const writer = pipeline(Readable.from(input), child.stdin).catch(() => { stop(); });
- try { const code = await completion; await writer; return { code: failure || signal?.aborted ? -1 : code, stdout: Buffer.concat(chunks).toString("utf8") }; }
- finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); child.stdin.destroy(); }
+ try {
+  if (child.pid) onSpawn?.(child.pid);
+  const writer = pipeline(Readable.from(input), child.stdin).catch(() => { stop(); });
+  const code = await completion;
+  await writer;
+  return { code: failure || signal?.aborted ? -1 : code, stdout: Buffer.concat(chunks).toString("utf8") };
+ } catch (error) {
+  stop();
+  await Promise.allSettled([completion]);
+  throw error;
+ } finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); child.stdin.destroy(); }
 };
 
 // Every remote-shell word is operator-owned and quoted. Job fields never
 // parameterize the command or SSH options, even if structurally valid.
-async function invoke(config: SshConfig, header: Buffer, bundle: Buffer | undefined, options: SshOptions): Promise<Awaited<ReturnType<SshRunner>> | null> {
+export function sshInvocation(config: z.infer<typeof SshEndpointSchema>, operation: "serve-stdio" | "worker-stdio", header: Buffer, bundle: Buffer | undefined, timeoutMs: number, signal?: AbortSignal): SshInvocation {
  if (header.length > SSH_LIMITS.headerBytes) throw Error("SSH request exceeds header limit");
  const input = (async function* () { yield header; if (bundle) yield bundle; })();
- const command = [config.remoteCli, "remote-test", "serve-stdio", "--config", config.remoteConfig].map(shellQuote).join(" ");
+ const command = [config.remoteCli, "remote-test", operation, "--config", config.remoteConfig].map(shellQuote).join(" ");
+ const args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "--", config.target, command];
+ return { args, input, timeoutMs, signal };
+}
+async function invoke(config: SshConfig, header: Buffer, bundle: Buffer | undefined, options: SshOptions): Promise<Awaited<ReturnType<SshRunner>> | null> {
+ const invocation = sshInvocation(config, "serve-stdio", header, bundle, config.timeoutSeconds * 1000, options.signal);
  try {
-  return await (options.runner ?? sshRunner)({ args: ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "--", config.target, command], input, timeoutMs: config.timeoutSeconds * 1000, signal: options.signal });
+  return await (options.runner ?? sshRunner)(invocation);
  } catch { return null; }
 }
 async function exchange(config: SshConfig, job: RemoteTestJob, operation: "submit" | "status", bundle: Buffer | undefined, options: SshOptions): Promise<SshOutcome> {
@@ -111,16 +124,16 @@ export async function submitSshRemoteTest(input: { config: unknown; job: unknown
 }
 // Read a bounded snapshot; concurrently enlarged files never cause unbounded
 // allocation, and only these hashed bytes are later sent to the peer.
-async function readBundleSnapshot(path: string, digest: string): Promise<Buffer> {
+export async function readBundleSnapshot(path: string, digest?: string): Promise<Buffer> {
  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
  try {
   const info = await file.stat();
-  if (!info.isFile() || info.size <= 0 || info.size > SSH_LIMITS.bundleBytes) throw Error("Bundle exceeds SSH upload limit");
+  if (!info.isFile() || info.nlink !== 1 || info.size <= 0 || info.size > SSH_LIMITS.bundleBytes) throw Error("Bundle exceeds SSH upload limit");
   const bundle = Buffer.alloc(info.size);
   let offset = 0;
   while (offset < bundle.length) { const r = await file.read(bundle, offset, bundle.length - offset, null); if (!r.bytesRead) throw Error("Bundle changed during upload"); offset += r.bytesRead; }
   const extra = Buffer.alloc(1); if ((await file.read(extra, 0, 1, null)).bytesRead) throw Error("Bundle changed during upload");
-  if (sha256Reference(createHash("sha256").update(bundle)) !== digest) throw Error("Bundle digest does not match job");
+  if (digest !== undefined && sha256Reference(createHash("sha256").update(bundle)) !== digest) throw Error("Bundle digest does not match job");
   return bundle;
  } finally { await file.close(); }
 }
