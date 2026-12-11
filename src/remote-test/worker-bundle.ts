@@ -231,6 +231,25 @@ async function cleanCheckout(worktree: string, head: string, deadline: number): 
  return status.code === 0 && !status.stdout && await revParse(worktree, "HEAD", deadline) === head;
 }
 
+async function assertUnmoved(pass: ContainerWorkerPass, until: number): Promise<void> {
+ if (await revParse(pass.worktree, "HEAD", until) !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+ pass.guard?.fence("apply the remote worker result");
+}
+
+async function adoptVerifiedTip(pass: ContainerWorkerPass, tip: string, until: number): Promise<void> {
+ const apply = async (guardFd?: number) => {
+  if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, until)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
+  await assertUnmoved(pass, until);
+  const merged = await git(pass.worktree, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "--no-stat", tip], until, guardFd);
+  if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, Date.now() + 30_000)) {
+   throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
+  }
+  if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
+ };
+ if (pass.guard) await pass.guard.adopt(apply);
+ else await apply();
+}
+
 export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, opts: RunOptions) => Promise<RunResult> {
  const run = async (prompt: string, opts: RunOptions): Promise<RunResult> => {
   const deadline = Date.now() + Math.min(opts.timeoutMs ?? Infinity, pass.transport.timeoutMs ?? Infinity);
@@ -257,11 +276,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    try {
     const until = pass.guard ? Math.min(deadline, result.deadlineMs ?? Infinity) : Infinity;
     if (Date.now() >= until) throw new WorkerDeadline("worker deadline expired before adoption");
-    const assertUnmoved = async () => {
-     if (await revParse(pass.worktree, "HEAD", until) !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
-     pass.guard?.fence("apply the remote worker result");
-    };
-    await assertUnmoved();
+    await assertUnmoved(pass, until);
     if (!await hasReturnBundle(returnBundle)) {
      if (result.workerHead === pass.recordedBase) return result;
      throw new ReturnBundleRefusal("apply", "the container reported success and wrote no return bundle");
@@ -273,17 +288,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
      const { assertResearchReturn } = await import("./worker-research.ts");
      await assertResearchReturn(pass.worktree, pass.recordedBase, tip, until);
     }
-    const apply = async (guardFd?: number) => {
-     if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, until)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
-     await assertUnmoved();
-     const merged = await git(pass.worktree, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "--no-stat", tip], until, guardFd);
-     if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, Date.now() + 30_000)) {
-      throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
-     }
-     if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
-    };
-    if (pass.guard) await pass.guard.adopt(apply);
-    else await apply();
+    await adoptVerifiedTip(pass, tip, until);
     return result;
    } catch (error) {
     return refused(error);
