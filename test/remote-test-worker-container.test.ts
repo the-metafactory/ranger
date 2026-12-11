@@ -320,9 +320,53 @@ describe("container worker transport", () => {
 describe("container measurements", () => {
  test("transports start, clone, bridge and probe readiness, worker, bundle and container-only peak", async () => {
   const f = rig();
-  const measurements = { startMs: 10, cloneMs: 20, dependencyMs: 30, workerMs: 40, returnMs: 0, peakMemoryBytes: null };
+  const measurements = { startMs: 10, cloneMs: 20, dependencyMs: null, readinessMs: 30, workerMs: 40, returnMs: 0, peakMemoryBytes: null };
   f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements })}`);
   expect(await f.run()).toMatchObject({ code: 0, measurements });
+ });
+
+ for (const status of ["infra_failed", "ran"]) {
+  test(`preserves measurements without accepting a ${status} marker after attach failure`, async () => {
+   const f = rig();
+   const measurements = { startMs: 5, cloneMs: 8, dependencyMs: null, workerMs: null, returnMs: null, peakMemoryBytes: 4096 };
+   const marker = { status, exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements };
+   const result = await f.run({ launcher: async (argv, options) => argv[1] === "start"
+    ? { code: 3, stdout: `private log\n${WORKER_RESULT_MARKER} ${JSON.stringify(marker)}\n` }
+    : f.launcher(argv, options) });
+   expect(result).toMatchObject({ code: 1, measurements });
+   expect(result.workerHead).toBeUndefined();
+   expect(result.stderr).toContain("container engine start exited 3");
+   expect(result.stderr).not.toContain("private log");
+  });
+ }
+
+ test("proxy shutdown failure preserves counters, measurements and socket removal without leaking details", async () => {
+  const f = rig();
+  const measurements = { startMs: 10, cloneMs: 5, dependencyMs: null, workerMs: 9, returnMs: 0, peakMemoryBytes: null };
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements })}`);
+  const egress = { upstreamHost: "api.openai.com", requests: 1, bytes: 25, refused: 2 };
+  let socket = "";
+  const result = await f.run({ startEgress: async ({ socketPath, credential }) => {
+   socket = socketPath;
+   writeFileSync(socket, "");
+   return { socketPath, accounting: () => egress, close: async () => { throw Error(credential); } };
+  } });
+  expect(result).toMatchObject({ code: 1, measurements, egress });
+  expect(result.stderr).toContain("proxy");
+  expect(result.stderr).not.toContain("sk-operator-only");
+  expect(existsSync(socket)).toBe(false);
+ });
+
+ test("socket removal failure retains accounting and hides private paths", async () => {
+  const f = rig();
+  const egress = { upstreamHost: "api.openai.com", requests: 0, bytes: 0, refused: 1 };
+  const result = await f.run({ startEgress: async ({ socketPath }) => {
+   mkdirSync(socketPath);
+   return { socketPath, accounting: () => egress, close: async () => {} };
+  } });
+  expect(result).toMatchObject({ code: 1, egress });
+  expect(result.stderr).toContain("socket");
+  expect(result.stderr).not.toContain(f.root);
  });
 
  test("reported timings never override an engine failure", async () => {
@@ -358,7 +402,7 @@ test("the wrapper times checkout, bridge readiness, execution and return and rea
   });
   const result = JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length));
   expect(result.measurements).toEqual({
-   startMs: 5, cloneMs: 10, dependencyMs: 10, workerMs: 10, returnMs: 10,
+   startMs: 5, cloneMs: 10, dependencyMs: null, readinessMs: 10, workerMs: 10, returnMs: 10,
    peakMemoryBytes: /^\d+$/.test(peak) ? Number(peak) : null,
   });
  }

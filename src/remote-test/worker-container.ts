@@ -77,10 +77,11 @@ function workerReport(stdout: string): WorkerReport {
  }
 }
 
-function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string): ContainerWorkerTransportResult {
+function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string, attachCode: number): ContainerWorkerTransportResult {
  const report = workerReport(stdout);
  const reported = report.kind === "reported" ? report.outcome : undefined;
  const metrics = reported?.measurements ? { measurements: reported.measurements } : {};
+ if (attachCode !== 0) return { code: 1, stdout: "", ...metrics, stderr: `container engine start exited ${attachCode}` };
  const fail = (detail: string): ContainerWorkerTransportResult => ({ code: 1, stdout, ...metrics, stderr: `${stderr}\n${detail}`.trim() });
  if (state?.OOMKilled === true) return fail("container worker was OOM-killed");
  if (state?.Status !== "exited" && state?.Status !== "stopped") return fail("container worker did not exit");
@@ -154,7 +155,7 @@ const startedAt = ${JSON.stringify(input.startedAt ?? null)};
 const startMs = startedAt === null ? null : Date.now() - startedAt;
 const measurements = {
  startMs: Number.isSafeInteger(startMs) && startMs >= 0 ? startMs : null,
- cloneMs: null, dependencyMs: null, workerMs: null, returnMs: null, peakMemoryBytes: null,
+ cloneMs: null, dependencyMs: null, readinessMs: null, workerMs: null, returnMs: null, peakMemoryBytes: null,
 };
 const readPeak = async () => {
  try {
@@ -226,7 +227,7 @@ const run = async () => {
   const wrong = Object.keys(expected).find((name) => checks[name].observed !== expected[name]);
   if (wrong !== undefined) await fail("egress probe " + wrong);
   const prompt = await Bun.file(${JSON.stringify(containerPath("prompt.txt"))}).text();
-  finish("dependencyMs");
+  finish("readinessMs");
   const worker = spawn([...${JSON.stringify(input.agentArgv)}, prompt], "/work/repo");
   const [exitCode] = await Promise.all([worker.exited, pipe(worker.stdout, process.stdout), pipe(worker.stderr, process.stderr)]);
   finish("workerMs");
@@ -272,14 +273,20 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const launcher = options.launcher ?? podmanLauncher;
    const uid = options.uid ?? WORKER_USER.uid;
    const gid = options.gid ?? WORKER_USER.gid;
-   const runEngine = async (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void): Promise<string> => {
-    const result = await launcher(["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
+   const launch = (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void) =>
+    launcher(["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
+   const runEngine = async (argv: string[], timeoutMs: number): Promise<string> => {
+    const result = await launch(argv, timeoutMs);
     if (result.code !== 0) throw Error(`container engine ${argv[0] ?? "command"} exited ${result.code}`);
     return result.stdout;
    };
    let container: string | null = null;
    let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
-   let cleanupFailure: string | null = null;
+   const cleanupFailures: string[] = [];
+   const cleanup = async (step: string, operation: () => Promise<unknown>) => {
+    try { await operation(); }
+    catch (error) { cleanupFailures.push(error instanceof Error ? step : `${step} (unknown failure)`); }
+   };
    try {
     const startedAt = now();
     const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
@@ -313,25 +320,24 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      binds.length !== 2) throw Error("Unexpected container worker mount policy");
     const chunks: Uint8Array[] = [];
     let logBytes = 0;
-    const stdout = await runEngine(["start", "--attach", container], seconds * 1000 + ENGINE_TIMEOUT_MS, (chunk) => {
+    const attached = await launch(["start", "--attach", container], seconds * 1000 + ENGINE_TIMEOUT_MS, (chunk) => {
      if (logBytes >= LOG_LIMIT_BYTES) return;
      chunks.push(chunk);
      logBytes += chunk.byteLength;
     });
     const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
-    const state = (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
-    outcome = classifyOutcome(state, stdout, stderr);
+    const state = attached.code !== 0 ? undefined :
+     (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
+    outcome = classifyOutcome(state, attached.stdout, stderr, attached.code);
    } catch (error) {
     outcome = { ...outcome, code: 1, stderr: `container worker failed: ${message(error)}` };
    } finally {
-    if (container !== null) {
-     try { await runEngine(["rm", "--force", "--volumes", container], ENGINE_TIMEOUT_MS); }
-     catch (error) { cleanupFailure = message(error); }
-    }
-    await egress.close();
-    await rm(socketPath, { force: true });
+    const id = container;
+    if (id !== null) await cleanup("container removal", () => runEngine(["rm", "--force", "--volumes", id], ENGINE_TIMEOUT_MS));
+    await cleanup("proxy shutdown", () => egress.close());
+    await cleanup("socket removal", () => rm(socketPath, { force: true }));
    }
-   if (cleanupFailure !== null) outcome = { ...outcome, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailure}`.trim() };
+   if (cleanupFailures.length > 0) outcome = { ...outcome, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
    return { ...outcome, egress: egress.accounting() };
   },
  };

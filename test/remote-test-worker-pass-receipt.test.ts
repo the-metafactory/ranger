@@ -26,6 +26,18 @@ describe("worker pass receipt", () => {
   }
  });
 
+ test("accepts optional readiness timing separately from dependency preparation", () => {
+  for (const readinessMs of [0, 12, null]) {
+   const input = { ...receipt, measurements: { ...measurements, dependencyMs: null, readinessMs } };
+   expect(validateWorkerPassReceipt(input, binding)).toEqual(input);
+  }
+  expect(WorkerPassReceiptSchema.safeParse({ ...receipt, measurements: { ...measurements, readinessMs: -1 } }).success).toBe(false);
+ });
+
+ test("requires the worker head on successful receipts", () => {
+  expect(() => validateWorkerPassReceipt({ ...receipt, workerHead: null }, binding)).toThrow();
+ });
+
  test("binds the job, generation, executor, source, request and exact returned bytes", () => {
   for (const change of [{ jobId: "cfa461e9-477c-4481-b98e-d99dcba454cf" }, { generation: 4 }, { executorId: "other" },
    { sourceDigest: digest("d") }, { requestDigest: digest("d") }, { returnDigest: digest("d") }, { returnDigest: null }]) {

@@ -7,6 +7,7 @@ export const WorkerPassMeasurementsSchema = z.object({
  startMs: Observation,
  cloneMs: Observation,
  dependencyMs: Observation,
+ readinessMs: Observation.optional(),
  workerMs: Observation,
  returnMs: Observation,
  peakMemoryBytes: Observation,
@@ -27,7 +28,9 @@ export const WorkerPassReceiptSchema = BindingSchema.extend({
  code: z.number().int().min(0).max(255),
  egress: EgressAccountingSchema,
  measurements: WorkerPassMeasurementsSchema,
-}).strict();
+}).strict().refine(receipt => receipt.code !== 0 || receipt.workerHead !== null, {
+ path: ["workerHead"], message: "A successful worker pass requires a head",
+});
 export type WorkerPassReceipt = z.infer<typeof WorkerPassReceiptSchema>;
 
 export function validateWorkerPassReceipt(input: unknown, expected: WorkerPassBinding): WorkerPassReceipt {
