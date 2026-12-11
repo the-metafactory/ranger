@@ -59,6 +59,7 @@ test("submits the saved exact request and binary source once over fixed SSH, the
   expect(invocation.args).toContain("ForwardAgent=no");
   expect(invocation.args.slice(-2)).toEqual([target.target, "'/opt/ranger' 'remote-test' 'worker-stdio' '--config' '/private/path with spaces'"]);
   expect(body).toEqual(source);
+  expect(request.acceptsBlockedReport).toBe(true);
   expect(request.sourceDigest).toBe(workerBundleDigest(body));
   expect(request.sourceBytes).toBe(body.length);
   expect(JSON.stringify(request)).not.toContain("local-credential");

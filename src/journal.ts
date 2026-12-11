@@ -1,5 +1,8 @@
 import { conflictResume, promotedConflictReason, type ResumeReason } from "./resume-priority.ts";
-import { randomUUID } from "node:crypto";
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { journalKeyFor } from "./forge-ref.ts";
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { openDb, openDbReadOnly, type RangerDb } from "./store/db.ts";
@@ -417,6 +420,8 @@ export class Journal {
  }
 
  reserveWorker(row: WorkerRow, patch: WorkerPatch = {}, at = new Date()): number | null {
+  using lock = this.lockGeneration(row.nodeId, row.repo);
+  if (!lock) return null;
   const reserved = this.db.update(workers).set({ ...patch, status: "claimed", pid: null, workerPgid: patch.workerPgid === undefined ? row.workerPgid : patch.workerPgid,
    startedAt: at.toISOString(), finishedAt: null, generation: sql`${workers.generation} + 1` })
    .where(and(eq(workers.nodeId, row.nodeId), eq(workers.repo, row.repo),
@@ -428,12 +433,16 @@ export class Journal {
  }
 
  updateReservation(nodeId: string, repo: string, generation: number, patch: WorkerPatch): boolean {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) return false;
   return this.db.update(workers).set(patch).where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo),
    eq(workers.generation, generation), eq(workers.status, "claimed"), isNull(workers.pid)))
    .returning({ nodeId: workers.nodeId }).all().length > 0;
  }
 
  adoptReservation(nodeId: string, repo: string, generation: number, pid: number): void {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
   const adopted = this.db.update(workers).set({ status: "running", pid })
    .where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo), eq(workers.generation, generation),
     or(and(eq(workers.status, "claimed"), or(isNull(workers.pid), eq(workers.pid, pid))),
@@ -458,7 +467,7 @@ export class Journal {
   // Under test, the live journal is out of reach (node #66).
   assertNotLiveJournalUnderTest(expandHome(path));
   this.path = path;
-  const connection = opened ?? openDb(path, sqlite => seedLegacyRoots(sqlite, maps, legacyMapRoots));
+  const connection = opened ?? openDb(path, sqlite => { seedLegacyRoots(sqlite, maps, legacyMapRoots); });
   this.db = connection.db;
   this.closeDb = connection.close;
  }
@@ -572,6 +581,8 @@ export class Journal {
  }
 
  requestStop(nodeId: string, repo: string, generation: number, outcome: string, at: Date): boolean {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) return false;
   return this.db.transaction(() => {
    const rows = this.db.update(workers)
     .set({ status: "stop-requested", outcome, finishedAt: at.toISOString() })
@@ -624,6 +635,8 @@ export class Journal {
   * run-node start calls this once; the row must exist (the claim made it).
   */
  beginGeneration(nodeId: string, repo: string): number {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
   const rows = this.db
    .update(workers)
    .set({ generation: sql`${workers.generation} + 1` })
@@ -638,11 +651,34 @@ export class Journal {
   return rows[0].generation;
  }
 
- withGeneration(nodeId: string, repo: string, generation: number, action: string, fn: () => void): void {
-  this.db.transaction(() => {
-   this.assertGeneration(nodeId, repo, generation, action);
-   fn();
-  }, { behavior: "immediate" });
+ private readonly memoryGuards = new Set<string>();
+
+ private lockGeneration(nodeId: string, repo: string): Disposable | null {
+  const key = JSON.stringify([repo, nodeId]);
+  if (this.path === ":memory:") {
+   if (this.memoryGuards.has(key)) return null;
+   this.memoryGuards.add(key);
+   return { [Symbol.dispose]: () => { this.memoryGuards.delete(key); } };
+  }
+  const dir = realpathSync(this.path) + ".generations";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lock = new Database(join(dir, createHash("sha256").update(key).digest("hex")), { create: true });
+  try {
+   lock.run("PRAGMA busy_timeout = 0");
+   lock.run("BEGIN IMMEDIATE");
+   return { [Symbol.dispose]: () => { lock.close(); } };
+  } catch (error) {
+   lock.close();
+   if (error instanceof Error && "code" in error && error.code === "SQLITE_BUSY") return null;
+   throw error;
+  }
+ }
+
+ async withGeneration(nodeId: string, repo: string, generation: number, action: string, fn: () => Promise<void>): Promise<void> {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
+  this.assertGeneration(nodeId, repo, generation, action);
+  await fn();
  }
 
  /**

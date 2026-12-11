@@ -28,6 +28,7 @@ export const WorkerRequestSchema = z.object({
  sourceBytes: z.number().int().positive().max(SSH_LIMITS.bundleBytes),
  prompt: z.string().max(SSH_LIMITS.headerBytes).refine(value => value.trim() !== "" && !value.includes("\0")),
  deadlineMs: job.deadline,
+ acceptsBlockedReport: z.literal(true).optional(),
 }).strict().refine(request => Buffer.byteLength(JSON.stringify(request)) + 1 <= SSH_LIMITS.headerBytes,
  "Worker request exceeds SSH header limit");
 export type WorkerRequest = z.infer<typeof WorkerRequestSchema>;

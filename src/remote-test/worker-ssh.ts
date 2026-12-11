@@ -154,7 +154,7 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw Error("Invalid worker timeout");
    const source = await readBundleSnapshot(sourceBundle);
    const request = WorkerRequestSchema.parse({
-    version: 1, jobId: randomUUID(), scopeId: context.scopeId, generation: context.generation,
+    version: 1, acceptsBlockedReport: true, jobId: randomUUID(), scopeId: context.scopeId, generation: context.generation,
     executorId: target.executorId, repository: target.repository, base, recordedBase, fetchedBaseTip, author,
     prompt, sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs: Date.now() + timeoutMs,
    });

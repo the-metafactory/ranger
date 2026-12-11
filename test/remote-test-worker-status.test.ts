@@ -9,7 +9,7 @@ import { WorkerRequestSchema } from "../src/remote-test/worker-request.ts";
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 
-async function fixture(code = 0) {
+async function fixture(code = 0, acceptsBlockedReport = false) {
  const root = await mkdtemp(join(tmpdir(), "ranger-worker-status-"));
  roots.push(root);
  const target = {
@@ -19,6 +19,7 @@ async function fixture(code = 0) {
  const jobId = randomUUID();
  const sourceDigest = workerBundleDigest(Buffer.from("source"));
  const request = WorkerRequestSchema.parse({
+  ...(acceptsBlockedReport ? { acceptsBlockedReport: true } : {}),
   version: 1, jobId, generation: 4, scopeId: workerBundleDigest(Buffer.from("scope")), sourceDigest, sourceBytes: 6,
   base: "main", recordedBase: "a".repeat(40), fetchedBaseTip: null, executorId: target.executorId, repository: target.repository,
   prompt: "private-prompt", author: { name: "Bot", email: "bot@example.org" }, deadlineMs: 1,
@@ -113,7 +114,7 @@ test("worker-status distinguishes a verified refusal from an uncertain request",
 });
 
 test("worker-status flags a blocked pass without printing its private ruling", async () => {
- const f = await fixture();
+ const f = await fixture(0, true);
  const receipt = { ...f.receipt, workerHead: f.request.recordedBase, returnDigest: null,
   blockedReport: "private-reason\nGap: ruling security\nResume condition: private-decision" };
  await writeFile(f.replyPath, JSON.stringify({ receipt, bundle: null }));
@@ -121,4 +122,16 @@ test("worker-status flags a blocked pass without printing its private ruling", a
  expect(status).toBe(0);
  expect(JSON.parse(stdout)).toMatchObject({ blocked: true });
  expect(JSON.parse(await readFile(f.receiptPath, "utf8"))).toEqual(receipt);
+});
+
+test("worker-status rejects a blocked receipt for an older request without changing its saved header", async () => {
+ const f = await fixture();
+ const receipt = { ...f.receipt, workerHead: f.request.recordedBase, returnDigest: null,
+  blockedReport: "private-reason\nGap: ruling contract\nResume condition: private-decision" };
+ await writeFile(f.replyPath, JSON.stringify({ receipt, bundle: null }));
+ const result = await f.run();
+ expect(result.status).toBe(1);
+ expect(result.stdout).toBe("");
+ expect(await readFile(f.wirePath, "utf8")).toBe(JSON.stringify(f.request) + "\n");
+ expect(await Bun.file(f.receiptPath).exists()).toBe(false);
 });

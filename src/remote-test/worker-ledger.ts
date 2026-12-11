@@ -25,6 +25,7 @@ export function validateRecordedPass(request: WorkerRequest, result: { receipt: 
   jobId, generation, executorId, sourceDigest, requestDigest: workerRequestDigest(request),
   returnDigest: bundle === null ? null : workerBundleDigest(bundle),
  });
+ if (receipt.blockedReport !== undefined && request.acceptsBlockedReport !== true) throw Error("Worker request did not accept blocked reports");
  if ((receipt.code === 0 && receipt.workerHead !== request.recordedBase) !== (bundle !== null)) throw Error("Worker return bundle does not match outcome");
  return { receipt, bundle };
 }

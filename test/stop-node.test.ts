@@ -460,3 +460,13 @@ describe("ranger stop-node", () => {
  });
 
 });
+
+test("stop reports contention during result adoption and leaves the generation active", async () => {
+ const generation = seed("453", { status: "running" });
+ await journal.withGeneration("453", REPO, generation, "apply", async () => {
+  const response = await stopNode({ config, journal }, { nodeId: "453", map: KEY, generation });
+  expect(response.state).toBe("refused");
+  expect(response.reason).toContain("retry");
+  expect(journal.getWorker("453", REPO)?.status).toBe("running");
+ });
+});

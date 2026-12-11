@@ -69,6 +69,10 @@ The coordinator reserves one pending job per node scope. The executor admits one
 
 For a blocked implementation, the worker leaves HEAD unchanged and writes an uncommitted report. Ranger validates the reason and resume condition and routes the private receipt through the usual prerequisite or ruling workflow. Status output includes `"blocked": true` and omits the report. Treat a stopped SSH client as an uncertain remote outcome.
 
+Upgrade the executor before the coordinator. New coordinators send `"acceptsBlockedReport": true` in each new worker request. Older executors reject this field. When an older coordinator omits the field and a worker blocks, the upgraded executor returns a version 1 failure receipt with code 1 and no report. Inspect the failed pass before scheduling new work.
+
+Keep saved requests unchanged during recovery. The request digest binds the opt-in, and adding or removing it invalidates lookup. Ranger rejects any blocked report returned for a request that did not opt in.
+
 ## Recover a lost reply
 
 Use the job UUID from the diagnostic or the coordinator’s `<uuid>.request.json` in place of the example below. That private file includes the brief. Pause dispatch for this node before lookup.

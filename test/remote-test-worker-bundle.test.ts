@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadConfig, type RangerConfig, type RangerMapConfig } from "../src/config.ts";
 import { Journal } from "../src/journal.ts";
-import { Database } from "bun:sqlite";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
 import type { SshRunner } from "../src/remote-test/ssh-client.ts";
@@ -259,10 +258,24 @@ describe("container worker run", () => {
     journal: { withGeneration(node, repo, generation, action, apply) {
      expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
      fence(action);
-     apply();
+     return apply();
     } },
    })("do it", {});
    return { run, configFile, calls: () => ({ local, remote }) };
+  }
+
+  for (const path of ["partial", "staged", "index.lock"]) {
+   test(`an interrupted checkout with ${path} prevents SSH resubmission`, async () => {
+    const f = peer(() => {});
+    const map = selected(f);
+    const cwd = f.s.worktree;
+    const file = path === "index.lock" ? git(cwd, ["rev-parse", "--absolute-git-dir"]) + "/index.lock" : join(cwd, path);
+    writeFileSync(file, "partial");
+    if (path === "staged") git(cwd, ["add", path]);
+    expect((await map.run()).code).toBe(1);
+    expect(map.calls()).toEqual({ local: 0, remote: 0 });
+    expect(readFileSync(file, "utf8")).toBe("partial");
+   });
   }
 
   const ruling = "Access policy unclear\nGap: ruling security\nResume condition: principal decides who may read";
@@ -382,30 +395,43 @@ describe("container worker run", () => {
   });
  });
 
+ test("adoption stops before merging when the pass has exhausted its deadline", async () => {
+  const s = scene();
+  const result = await containerWorkerRun({
+   worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+   transport: transport(c => { commit(c, "late"); }),
+   guard: { fence: () => {}, adopt: apply => apply() },
+  })("do it", { timeoutMs: 1 });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("deadline expired before adoption");
+  expectCleanAt(s, s.recorded);
+ });
+
  for (const replaced of [false, true]) {
   test(`the generation lock ${replaced ? "rejects a replaced owner" : "covers the Git fast-forward"} at adoption`, async () => {
    const s = scene();
    const journal = new Journal(join(s.root, "journal.sqlite"));
-   const other = new Database(journal.path);
+   const other = new Journal(journal.path);
    try {
     const repo = "example/project";
     journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
     const generation = journal.beginGeneration("7", repo);
-    other.run("PRAGMA busy_timeout = 0");
-    const replace = () => other.run("UPDATE workers SET generation = generation + 1");
+    const replace = () => other.beginGeneration("7", repo);
     let head = "", adopted = "";
     const result = await containerWorkerRun({
      worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
      transport: transport(c => { head = commit(c, "work"); }),
-     fence: action => journal.assertGeneration("7", repo, generation, action),
+     guard: { fence: action => { journal.assertGeneration("7", repo, generation, action); },
      adopt: apply => {
       if (replaced) replace();
-      journal.withGeneration("7", repo, generation, "apply returned commits", () => {
-       expect(replace).toThrow(/locked|busy/i);
-       apply();
+      return journal.withGeneration("7", repo, generation, "apply returned commits", async () => {
+       expect(replace).toThrow();
+       other.upsertWorker({ nodeId: "8", repo, root: 1, status: "running" });
+       expect(other.beginGeneration("8", repo)).toBe(1);
+       await apply();
        adopted = git(s.worktree, ["rev-parse", "HEAD"]);
       });
-     },
+     } },
     })("do it", {});
     expect(result.code).toBe(replaced ? 1 : 0);
     if (replaced) expect(result.stderr).toContain("superseded");

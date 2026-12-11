@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { safeGit, safeGitSync } from "../git-ops.ts";
+import { dirtyFiles, safeGit } from "../git-ops.ts";
 import type { EgressAccounting } from "./worker-contract.ts";
 import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
 import type { RunOptions, RunResult } from "../exec.ts";
@@ -35,8 +35,10 @@ export interface ContainerWorkerTransport {
 }
 
 export interface ContainerWorkerPass {
- fence?: (action: string) => void;
- adopt?: (apply: () => void) => void;
+ guard?: {
+  fence: (action: string) => void;
+  adopt: (apply: () => Promise<void>) => Promise<void>;
+ };
  worktree: string;
  base: string;
  recordedBase: string;
@@ -46,8 +48,8 @@ export interface ContainerWorkerPass {
  cacheDir?: string;
 }
 
-async function git(worktree: string, args: string[]): Promise<RunResult> {
- return safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs: GIT_TIMEOUT_MS });
+async function git(worktree: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<RunResult> {
+ return safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs });
 }
 
 async function revParse(worktree: string, rev: string): Promise<string | null> {
@@ -217,8 +219,24 @@ export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ t
  }
 }
 
+async function cleanCheckout(worktree: string, head: string): Promise<boolean> {
+ const index = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index.lock"]);
+ if (index.code !== 0 || !index.stdout.trim()) return false;
+ try {
+  await lstat(index.stdout.trimEnd());
+  return false;
+ } catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+ }
+ return (await dirtyFiles(worktree)).length === 0 && await revParse(worktree, "HEAD") === head;
+}
+
 export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, opts: RunOptions) => Promise<RunResult> {
  return async (prompt, opts) => {
+  const deadline = Date.now() + (opts.timeoutMs ?? Infinity);
+  if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase)) {
+   return { code: 1, stdout: "", stderr: "Reconcile the worker HEAD, index and worktree before submission" };
+  }
   if (pass.cacheDir !== undefined) await mkdir(pass.cacheDir, { recursive: true, mode: 0o700 });
   const scratch = pass.cacheDir === undefined ? await mkdtemp(join(tmpdir(), "ranger-worker-bundle-")) : await mkdtemp(join(pass.cacheDir, "pass-"));
   try {
@@ -238,7 +256,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    try {
     const assertUnmoved = async () => {
      if (await revParse(pass.worktree, "HEAD") !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
-     pass.fence?.("apply the remote worker result");
+     pass.guard?.fence("apply the remote worker result");
     };
     await assertUnmoved();
     if (!await hasReturnBundle(returnBundle)) {
@@ -248,20 +266,19 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
     const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
     if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
-    const merge = ["merge", "--ff-only", "--quiet", "--no-stat", tip];
-    const checkMerge = (merged: RunResult) => {
+    const apply = async () => {
+     if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
+     await assertUnmoved();
+     const timeoutMs = pass.guard ? Math.min(GIT_TIMEOUT_MS, deadline - Date.now()) : GIT_TIMEOUT_MS;
+     if (timeoutMs <= 0) throw new ReturnBundleRefusal("apply", "worker deadline expired before adoption");
+     const merged = await git(pass.worktree, ["merge", "--ff-only", "--quiet", "--no-stat", tip], timeoutMs);
+     if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase)) {
+      throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
+     }
      if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
     };
-    if (pass.adopt) {
-     pass.adopt(() => {
-      const head = safeGitSync(["--no-replace-objects", "rev-parse", "--verify", "HEAD"], { cwd: pass.worktree, timeoutMs: 1000 });
-      if (head.code !== 0 || head.stdout.trim() !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
-      checkMerge(safeGitSync(["--no-replace-objects", ...merge], { cwd: pass.worktree, timeoutMs: 3000 }));
-     });
-    } else {
-     await assertUnmoved();
-     checkMerge(await git(pass.worktree, merge));
-    }
+    if (pass.guard) await pass.guard.adopt(apply);
+    else await apply();
     return result;
    } catch (error) {
     return refused(error);

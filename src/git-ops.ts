@@ -113,14 +113,6 @@ const NO_SUBMODULE_RECURSION = [
  "-c", "submodule.recurse=false",
 ];
 
-export function safeGitSync(args: string[], opts: { cwd: string; timeoutMs: number }): RunResult {
- const result = spawnSync("git", [...GIT_SAFETY_ARGS, ...args], {
-  cwd: opts.cwd, env: minimalGitEnv(), encoding: "utf8", timeout: opts.timeoutMs, stdio: ["ignore", "pipe", "pipe"],
- });
- if (result.error) throw result.error;
- return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
-}
-
 /**
  * Run git with hooks and fsmonitor disabled, in a minimal env. `credential`
  * adds the auth header (remote calls only) and turns submodule recursion off

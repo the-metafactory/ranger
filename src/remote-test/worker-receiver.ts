@@ -33,7 +33,8 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
   const result = await transport.run({ prompt, base, recordedBase, fetchedBaseTip, author, sourceBundle, returnBundle, opts: { timeoutMs } });
   if (result.notLaunched && result.code !== 0 && !result.cleanupFailed) throw new WorkerNotLaunched("Worker preflight refused");
   if (!result.egress || result.cleanupFailed) throw Error("Worker completion unconfirmed");
-  const code = hookStopReason(result.stdout) || Date.now() >= request.deadlineMs ? 1 : result.code;
+  const unsupportedBlock = result.blockedReport !== undefined && request.acceptsBlockedReport !== true;
+  const code = unsupportedBlock || hookStopReason(result.stdout) || Date.now() >= request.deadlineMs ? 1 : result.code;
   const workerHead = code === 0 ? result.workerHead ?? null : null;
   if (workerHead === recordedBase && await hasReturnBundle(returnBundle)) throw Error("Unexpected bundle from unchanged worker");
   const bundle = workerHead && workerHead !== recordedBase ? await readBundleSnapshot(returnBundle) : null;

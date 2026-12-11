@@ -268,9 +268,9 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
      repository, generation, scopeId, runner, fence, stateRoot: selection.stateRoot,
     });
     return await containerWorkerRun({
-     worktree: ctx.worktree, base: ctx.map.base, author, transport, fence,
+     worktree: ctx.worktree, base: ctx.map.base, author, transport,
      recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip,
-     adopt: apply => { journal.withGeneration(nodeId, ctx.map.repo, generation, "apply the remote worker result", apply); },
+     guard: { fence, adopt: apply => journal.withGeneration(nodeId, ctx.map.repo, generation, "apply the remote worker result", apply) },
     })(prompt, opts);
    } catch (error) {
     return { code: 1, stdout: "", stderr: error instanceof WorkerSubmissionPending || error instanceof WorkerSubmissionRefused ? error.message : "SSH worker failed. Inspect the private target and submission state before retrying." };
