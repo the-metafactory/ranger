@@ -45,6 +45,7 @@ export interface ContainerWorkerOptions {
  config: Pick<RangerConfig, "substrates">;
  launcher?: ExecutorLauncher;
  startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
+ deadlineMs?: number;
  now?: () => number;
  uid?: number;
  gid?: number;
@@ -253,7 +254,9 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const now = options.now ?? Date.now;
    const config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile));
    const requested = opts.timeoutMs === undefined ? config.timeoutSeconds : Math.floor(opts.timeoutMs / 1000);
-   const seconds = Math.max(60, Math.min(config.timeoutSeconds, requested));
+   const remaining = () => options.deadlineMs === undefined ? Infinity : options.deadlineMs - now();
+   const seconds = Math.min(Math.floor(remaining() / 1000), Math.max(60, Math.min(config.timeoutSeconds, requested)));
+   if (seconds < 1) return { code: 1, stdout: "", stderr: "Worker deadline expired" };
    const prepared = await prepareContainerCodexWorker({
     config: options.config,
     projectId: config.projectId,
@@ -322,7 +325,9 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      binds.length !== 2) throw Error("Unexpected container worker mount policy");
     const chunks: Uint8Array[] = [];
     let logBytes = 0;
-    const attached = await launch(["start", "--attach", container], seconds * 1000 + ENGINE_TIMEOUT_MS, (chunk) => {
+    const attachMs = Math.min(remaining(), seconds * 1000 + ENGINE_TIMEOUT_MS);
+    if (attachMs <= 0) throw Error("Worker deadline expired before launch");
+    const attached = await launch(["start", "--attach", container], attachMs, (chunk) => {
      if (logBytes >= LOG_LIMIT_BYTES) return;
      chunks.push(chunk);
      logBytes += chunk.byteLength;
@@ -341,7 +346,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await cleanup("proxy shutdown", () => egress.close());
     await cleanup("socket removal", () => rm(socketPath, { force: true }));
    }
-   if (cleanupFailures.length > 0) outcome = { ...outcome, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
+   if (cleanupFailures.length > 0) outcome = { ...outcome, cleanupFailed: true, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
    return { ...outcome, egress: egress.accounting() };
   },
  };

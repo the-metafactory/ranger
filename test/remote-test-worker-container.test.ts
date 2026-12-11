@@ -39,7 +39,7 @@ interface Rig {
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress">) => Promise<ContainerWorkerTransportResult>;
+ run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress" | "deadlineMs">) => Promise<ContainerWorkerTransportResult>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -433,4 +433,20 @@ test("the wrapper times checkout, bridge readiness, execution and return and rea
    peakMemoryBytes: /^\d+$/.test(peak) ? Number(peak) : null,
   });
  }
+});
+
+test("an expired remote deadline prevents container start", async () => {
+ const f = rig();
+ expect((await f.run({ deadlineMs: NOW })).code).toBe(1);
+ expect(f.calls.some(call => call[1] === "start")).toBe(false);
+});
+
+test("a remote deadline bounds attach even below the local minimum", async () => {
+ const f = rig();
+ let ceiling = 0;
+ await f.run({ deadlineMs: NOW + 23_000, launcher: (argv, options) => {
+  if (argv[1] === "start") ceiling = options.timeoutMs;
+  return f.launcher(argv, options);
+ } });
+ expect(ceiling).toBe(23_000);
 });

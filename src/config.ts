@@ -403,7 +403,7 @@ const ClaudeSubstrateSchema = z.object({
  session: ClaudeSessionSchema.optional(),
 });
 
-const SubstratesSchema = z.object({
+export const SubstratesSchema = z.object({
  /** 5-hour reserve at window start: eligible below this, rising toward 100% at reset (default 70). */
  fiveHourMaxUsedPct: z.number().min(0).max(100).default(70),
  /** 7-day reserve at window start: eligible below this, rising toward 100% at reset (default 80). */

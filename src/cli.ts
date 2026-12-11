@@ -828,6 +828,19 @@ remoteTest.command("bus-worker")
   finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
  });
 
+remoteTest.command("worker-stdio")
+ .description("Receive one bounded worker request or look up its result on stdin")
+ .requiredOption("--config <path>", "private worker receiver JSON configuration")
+ .action(async (options: { config: string }) => {
+  try {
+   const { workerStdio } = await import("./remote-test/worker-receiver.ts");
+   await workerStdio(options.config);
+  } catch (error) {
+   process.stderr.write(error instanceof Error ? "Worker request refused or incomplete.\n" : "Unknown worker receiver failure.\n");
+   process.exitCode = 1;
+  }
+ });
+
 remoteTest.command("serve-stdio")
  .description("Fixed operator-only SSH entry point: receive one structured request on stdin")
  .requiredOption("--config <path>", "reviewed private executor JSON configuration")

@@ -1,0 +1,78 @@
+import { expect, test, afterEach } from "bun:test";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { serveWorker } from "../src/remote-test/worker-receiver.ts";
+import type { ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
+
+const roots: string[] = [];
+afterEach(async () => { for (const dir of roots.splice(0)) await rm(dir, { recursive: true, force: true }); });
+const hash = (data: Buffer) => "sha256:" + createHash("sha256").update(data).digest("hex");
+
+async function fixture() {
+ const root = await mkdtemp(join(tmpdir(), "worker-peer-"));
+ roots.push(root);
+ const config = { executorId: "box", repository: "github:github.com/example/demo", stateRoot: root, configFile: join(root, "private.json") };
+ const source = Buffer.from([0,10,255,13]);
+ const request = { version: 1, jobId: randomUUID(), scopeId: hash(source), generation: 1, executorId: config.executorId, repository: config.repository, base: "main", recordedBase: "a".repeat(40), fetchedBaseTip: null, author: { name: "Example", email: "test@example.com" }, sourceDigest: hash(source), sourceBytes: source.length, prompt: "Fixture", deadlineMs: Date.now()+120000 };
+ let launches = 0;
+ const transport: ContainerWorkerTransport = { async run(input) {
+  launches++;
+  expect(await readFile(input.sourceBundle)).toEqual(source);
+  await writeFile(input.returnBundle, "result");
+  return { code: 0, stdout: "private log", stderr: "", workerHead: "c".repeat(40),
+   egress: { upstreamHost: "api.openai.com", bytes: 1, requests: 1, refused: 0 },
+   measurements: { startMs: 1, cloneMs: 3, dependencyMs: null, workerMs: 2, returnMs: 0, peakMemoryBytes: null } };
+ } };
+ const run = (change = {}, bytes = source, worker = transport) => {
+  const header = Buffer.from(JSON.stringify({...request, ...change})+"\n");
+  async function* chunks() { yield header.subarray(0, 4); yield Buffer.concat([header.subarray(4), bytes.subarray(0, 1)]); yield bytes.subarray(1); }
+  return serveWorker(chunks(), config, worker);
+ };
+ return { config, run, count: () => launches, request, transport };
+}
+
+test("worker receiver admits only complete, authorized source and returns the persisted pass", async () => {
+ const f = await fixture();
+ for (const change of [{executorId:"other"}, {repository:"github:github.com/example/other"}, {deadlineMs:1}, {sourceBytes:3}, {sourceBytes:5}, {sourceDigest:hash(Buffer.from("x"))}, {credential:"private"}]) {
+  await expect(f.run(change)).rejects.toThrow();
+ }
+ expect(f.count()).toBe(0);
+ const reply = await f.run();
+ expect(reply.receipt.workerHead).toBe("c".repeat(40));
+ expect(reply.bundle).toBe(Buffer.from("result").toString("base64"));
+ expect(JSON.stringify(reply)).not.toContain("private log");
+ expect(await f.run({}, Buffer.alloc(0))).toEqual(reply);
+ expect(f.count()).toBe(1);
+});
+
+test("worker receiver refuses a linked return file", async () => {
+ const f = await fixture();
+ await expect(f.run({}, undefined, {async run(input) {
+  const result = await f.transport.run(input);
+  await rm(input.returnBundle);
+  await symlink(input.sourceBundle, input.returnBundle);
+  return result;
+ }})).rejects.toThrow();
+});
+
+test("worker stdio returns an exact saved receipt and keeps malformed input private", async () => {
+ const f = await fixture();
+ const pass = await f.run();
+ const path = join(f.config.stateRoot, "receiver.json");
+ await writeFile(path, JSON.stringify(f.config), { mode: 0o600 });
+ const invoke = async (header: string) => {
+  const child = Bun.spawn([process.execPath, "src/cli.ts", "remote-test", "worker-stdio", "--config", path],
+   { stdin: new Blob([header + "\n"]), stdout: "pipe", stderr: "pipe" });
+  return Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+ };
+ const [code, text] = await invoke(JSON.stringify(f.request));
+ expect(code).toBe(0);
+ expect(JSON.parse(text)).toEqual(pass);
+ const [bad, out, err] = await invoke("private malformed request");
+ expect(bad).not.toBe(0);
+ expect(out).toBe("");
+ expect(err).not.toContain("private malformed request");
+ expect(f.count()).toBe(1);
+});
