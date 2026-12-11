@@ -178,3 +178,113 @@ test("a late immediate reply remains uncertain even if it contains a valid recei
  await expect(transport.run({ ...input, opts: { timeoutMs: 75 } })).rejects.toThrow("No verified worker result");
  expect((await readdir(context.stateRoot)).some(file => file.endsWith(".receipt.json"))).toBe(false);
 });
+
+test("recovery releases a saved receipt's scope exactly once even when another lookup finishes after the next submission", async () => {
+ const { context, input } = await fixture();
+ let first!: WorkerRequest;
+ let sends = 0;
+ let entered!: () => void;
+ let resume!: () => void;
+ const waiting = new Promise<void>(resolve => { entered = resolve; });
+ const barrier = new Promise<void>(resolve => { resume = resolve; });
+ let lookups = 0;
+ const runner: SshRunner = async invocation => {
+  const { request, body } = await decode(invocation.input);
+  if (body.length) {
+   if (++sends === 1) first = request;
+   return { code: 255, stdout: "" };
+  }
+  if (++lookups === 1) { entered(); await barrier; }
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ const ctx = { ...context, runner };
+ const transport = createSshWorkerTransport(target, ctx);
+ await expect(transport.run(input)).rejects.toThrow("No verified worker result");
+ const receipt = response(first).receipt;
+ await writeFile(join(context.stateRoot, first.jobId + ".receipt.json"), JSON.stringify(receipt), { mode: 0o600 });
+ const late = lookupSshWorkerPass(target, ctx, first.jobId);
+ await waiting;
+ try {
+  expect((await lookupSshWorkerPass(target, ctx, first.jobId)).receipt).toEqual(receipt);
+  await expect(transport.run(input)).rejects.toThrow("No verified worker result");
+ } finally { resume(); }
+ expect((await late).receipt).toEqual(receipt);
+ await expect(transport.run(input)).rejects.toThrow("unresolved submission");
+ expect(sends).toBe(2);
+});
+
+test("a definitive abort after reservation but before SSH does not strand the scope", async () => {
+ const { context, input } = await fixture();
+ const control = new AbortController();
+ let sends = 0;
+ const runner: SshRunner = async invocation => {
+  sends++;
+  const { request } = await decode(invocation.input);
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ let checks = 0;
+ const transport = createSshWorkerTransport(target, { ...context, runner, get signal() {
+  if (++checks === 2) control.abort();
+  return control.signal;
+ } });
+ await expect(transport.run(input)).rejects.toThrow("aborted");
+ expect(sends).toBe(0);
+ expect((await createSshWorkerTransport(target, { ...context, runner }).run(input)).code).toBe(0);
+});
+
+test("only a matching durable refusal releases a submitted job, including recovered refusals", async () => {
+ for (const action of ["refused", "mismatch", "lost", "malformed", "nonzero"]) {
+  const { context, input } = await fixture();
+  let first!: WorkerRequest;
+  let sends = 0;
+  const runner: SshRunner = async invocation => {
+   const { request, body } = await decode(invocation.input);
+   if (body.length && ++sends > 1) return { code: 0, stdout: JSON.stringify(response(request)) };
+   first = request;
+   const requestDigest = action === "mismatch" ? workerBundleDigest(source) : workerRequestDigest(request);
+   const code = action === "nonzero" || (action === "lost" && body.length) ? 255 : 0;
+   return { code, stdout: JSON.stringify({ refused: true, requestDigest, ...(action === "malformed" && { extra: true }) }) };
+  };
+  const ctx = { ...context, runner };
+  const transport = createSshWorkerTransport(target, ctx);
+  await expect(transport.run(input)).rejects.toThrow(action === "refused" ? "refused" : "No verified worker result");
+  if (action === "lost") await expect(lookupSshWorkerPass(target, ctx, first.jobId)).rejects.toThrow("refused");
+  if (action === "refused" || action === "lost") expect((await transport.run(input)).code).toBe(0);
+  else await expect(transport.run(input)).rejects.toThrow("unresolved submission");
+ }
+});
+
+test("the submission database must be a private single-link regular file", async () => {
+ for (const unsafe of ["public", "hardlink", "symlink"]) {
+  const { context, input } = await fixture();
+  const path = join(context.stateRoot, "worker-submissions.sqlite");
+  const other = join(context.stateRoot, "other");
+  await writeFile(other, "", { mode: 0o600 });
+  if (unsafe === "public") { await writeFile(path, ""); await chmod(path, 0o644); }
+  else if (unsafe === "hardlink") await link(other, path);
+  else await symlink(other, path);
+  let sends = 0;
+  const runner: SshRunner = async () => { sends++; return { code: 255, stdout: "" }; };
+  await expect(createSshWorkerTransport(target, { ...context, runner }).run(input)).rejects.toThrow();
+  expect(sends).toBe(0);
+ }
+});
+
+test("a conflicting local receipt retains the reservation after lookup", async () => {
+ const { context, input } = await fixture();
+ let job!: WorkerRequest;
+ let sends = 0;
+ const runner: SshRunner = async invocation => {
+  const { request, body } = await decode(invocation.input);
+  if (body.length) { sends++; job = request; return { code: 255, stdout: "" }; }
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ const ctx = { ...context, runner };
+ const transport = createSshWorkerTransport(target, ctx);
+ await expect(transport.run(input)).rejects.toThrow("No verified worker result");
+ const receipt = { ...response(job).receipt, workerHead: "f".repeat(40) };
+ await writeFile(join(context.stateRoot, job.jobId + ".receipt.json"), JSON.stringify(receipt), { mode: 0o600 });
+ await expect(lookupSshWorkerPass(target, ctx, job.jobId)).rejects.toThrow("Conflicting saved worker receipt");
+ await expect(transport.run(input)).rejects.toThrow("unresolved submission");
+ expect(sends).toBe(1);
+});

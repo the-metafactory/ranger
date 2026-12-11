@@ -25,6 +25,7 @@ export class ReturnBundleRefusal extends Error {
 export interface ContainerWorkerTransportResult extends RunResult {
  workerHead?: string;
  cleanupFailed?: boolean;
+ notLaunched?: boolean;
  egress?: EgressAccounting;
  measurements?: WorkerPassMeasurements;
 }

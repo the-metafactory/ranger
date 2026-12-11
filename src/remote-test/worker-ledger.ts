@@ -10,6 +10,8 @@ import { SSH_LIMITS } from "./ssh-protocol.ts";
 import { validateWorkerPassReceipt, type WorkerPassReceipt } from "./worker-pass-receipt.ts";
 import { WorkerRequestSchema, type WorkerRequest } from "./worker-request.ts";
 
+export class WorkerNotLaunched extends Error {}
+
 export interface RecordedPass { receipt: WorkerPassReceipt; bundle: Buffer | null }
 export const workerRequestDigest = (request: WorkerRequest) =>
  sha256Reference(createHash("sha256").update(JSON.stringify(WorkerRequestSchema.parse(request))));
@@ -27,9 +29,9 @@ export function validateRecordedPass(request: WorkerRequest, result: { receipt: 
  return { receipt, bundle };
 }
 
-async function openLedger(root: string): Promise<Database> {
+export async function openWorkerDatabase(root: string, fileName: "worker-passes.sqlite" | "worker-submissions.sqlite" = "worker-passes.sqlite"): Promise<Database> {
  await privateDirectory(root);
- const path = await privateOperatorPath(join(root, "worker-passes.sqlite"));
+ const path = await privateOperatorPath(join(root, fileName));
  const file = await open(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
  try {
   const info = await file.stat();
@@ -51,7 +53,7 @@ function initialize(db: Database, executor: string) {
   db.run(`CREATE TABLE owner (executor TEXT PRIMARY KEY) STRICT;
    CREATE TABLE passes (
     job TEXT PRIMARY KEY, digest TEXT NOT NULL, scope TEXT NOT NULL, generation INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('active','uncertain','terminal','expired')),
+    state TEXT NOT NULL CHECK (state IN ('active','uncertain','terminal','expired','refused')),
     receipt TEXT, bundle BLOB, CHECK ((state='terminal') = (receipt IS NOT NULL))
    ) STRICT;
    CREATE UNIQUE INDEX occupied ON passes ((1)) WHERE state IN ('active','uncertain');
@@ -66,13 +68,14 @@ function initialize(db: Database, executor: string) {
 interface Row { digest: string; state: string; receipt: string | null; bundle: Uint8Array | null }
 
 function admit(db: Database, request: WorkerRequest, launch: boolean): RecordedPass | null {
- return db.transaction(() => {
+ const outcome = db.transaction(() => {
   initialize(db, request.executorId);
   const digest = workerRequestDigest(request);
   const scope = JSON.stringify([request.repository, request.scopeId]);
   const row = db.query("SELECT digest,state,receipt,bundle FROM passes WHERE job=?").get(request.jobId) as Row | null;
   if (row && row.digest !== digest) throw Error("Worker job identity conflict");
-  if (db.query("SELECT 1 FROM passes WHERE scope=? AND generation>? LIMIT 1").get(scope, request.generation)) throw Error("Worker generation is stale");
+  if (row?.state === "refused") throw new WorkerNotLaunched("Worker pass previously refused");
+  if (db.query("SELECT 1 FROM passes WHERE scope=? AND generation>? AND state!='refused' LIMIT 1").get(scope, request.generation)) throw Error("Worker generation is stale");
   if (row) {
    if (row.state === "active" && !launch) return null;
    if (row.state !== "terminal" || row.receipt === null) throw Error(`Worker pass is ${row.state}`);
@@ -80,28 +83,35 @@ function admit(db: Database, request: WorkerRequest, launch: boolean): RecordedP
   }
   if (!launch) return null;
   if (Date.now() >= request.deadlineMs) throw Error("Worker request expired");
-  if (db.query("SELECT 1 FROM passes WHERE state IN ('active','uncertain') LIMIT 1").get()) throw Error("Worker executor is busy");
-  db.query("INSERT INTO passes(job,digest,scope,generation,state) VALUES(?,?,?,?,'active')").run(request.jobId, digest, scope, request.generation);
-  return null;
+  const busy = db.query("SELECT 1 FROM passes WHERE state IN ('active','uncertain') LIMIT 1").get();
+  db.query("INSERT INTO passes(job,digest,scope,generation,state) VALUES(?,?,?,?,?)")
+   .run(request.jobId, digest, scope, request.generation, busy ? "refused" : "active");
+  return busy ? new WorkerNotLaunched("Worker executor is busy") : null;
  }).immediate();
+ if (outcome instanceof WorkerNotLaunched) throw outcome;
+ return outcome;
 }
 
 export async function lookupRecordedPass(root: string, request: WorkerRequest): Promise<RecordedPass | null> {
  const job = WorkerRequestSchema.parse(request);
- const db = await openLedger(root);
+ const db = await openWorkerDatabase(root);
  try { return admit(db, job, false); } finally { db.close(); }
 }
 
 export async function runRecordedPass(root: string, request: WorkerRequest, execute: () => Promise<RecordedPass>): Promise<RecordedPass> {
  const job = WorkerRequestSchema.parse(request);
- const db = await openLedger(root);
+ const db = await openWorkerDatabase(root);
  try {
   const previous = admit(db, job, true);
   if (previous) return previous;
   let result: RecordedPass;
   try { result = validateRecordedPass(job, await execute()); }
   catch (error) {
-   db.query("UPDATE passes SET state='uncertain' WHERE job=? AND state='active'").run(job.jobId);
+   const refused = error instanceof WorkerNotLaunched;
+   const update = db.query("UPDATE passes SET state=? WHERE job=? AND state='active' AND digest=?")
+    .run(refused ? "refused" : "uncertain", job.jobId, workerRequestDigest(job));
+   if (update.changes !== 1) throw Error("Lost worker admission", { cause: error });
+   if (refused) throw error;
    throw Error("Worker execution uncertain", { cause: error });
   }
   if (result.receipt.code === 0 && Date.now() >= job.deadlineMs) {

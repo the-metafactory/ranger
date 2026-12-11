@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { lstat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { privateDirectory, syncDirectory } from "./artifacts.ts";
+import { privateDirectory } from "./artifacts.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
 import { readPrivateJson, saveJob } from "./private-io.ts";
 import { readBundleSnapshot, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
 import type { ContainerWorkerTransport } from "./worker-bundle.ts";
-import { validateRecordedPass, workerBundleDigest, type RecordedPass } from "./worker-ledger.ts";
+import { openWorkerDatabase, validateRecordedPass, workerBundleDigest, workerRequestDigest, WorkerNotLaunched, type RecordedPass } from "./worker-ledger.ts";
 import { WorkerPassReceiptSchema } from "./worker-pass-receipt.ts";
 import { WorkerRequestSchema, WorkerSshTargetSchema, type WorkerRequest, type WorkerSshTarget } from "./worker-request.ts";
 
@@ -24,11 +25,18 @@ export interface WorkerSshContext {
 
 const encodedLimit = 4 * Math.ceil(SSH_LIMITS.bundleBytes / 3);
 const responseBytes = encodedLimit + SSH_LIMITS.responseBytes;
-const wire = z.object({ receipt: WorkerPassReceiptSchema, bundle: z.string().min(1).max(encodedLimit).nullable() }).strict();
+const wire = z.union([
+ z.object({ receipt: WorkerPassReceiptSchema, bundle: z.string().min(1).max(encodedLimit).nullable() }).strict(),
+ z.object({ refused: z.literal(true), requestDigest: Sha256Schema }).strict(),
+]);
 
-function decode(request: WorkerRequest, stdout: string): RecordedPass {
+function decode(request: WorkerRequest, stdout: string): RecordedPass | "refused" {
  if (Buffer.byteLength(stdout) > responseBytes) throw Error("Worker reply too large");
  const response = wire.parse(JSON.parse(stdout));
+ if ("refused" in response) {
+  if (response.requestDigest !== workerRequestDigest(request)) throw Error("Worker refusal does not match request");
+  return "refused";
+ }
  const bundle = response.bundle === null ? null : Buffer.from(response.bundle, "base64");
  if (bundle && bundle.toString("base64") !== response.bundle) throw Error("Invalid worker bundle encoding");
  return validateRecordedPass(request, { receipt: response.receipt, bundle });
@@ -41,7 +49,6 @@ async function paths(context: WorkerSshContext, jobId: string) {
  return {
   request: await privateOperatorPath(join(stateRoot, id + ".request.json")),
   receipt: join(stateRoot, id + ".receipt.json"),
-  pending: join(stateRoot, Sha256Schema.parse(context.scopeId) + ".pending.json"),
  };
 }
 
@@ -51,25 +58,41 @@ async function saved(path: string): Promise<unknown> {
  return readPrivateJson(path);
 }
 
+async function reservation(root: string, request: WorkerRequest, action: "reserve" | "release"): Promise<boolean> {
+ const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
+ try {
+  db.run("CREATE TABLE IF NOT EXISTS pending (scope TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL) STRICT");
+  const statement = action === "reserve"
+   ? "INSERT INTO pending(scope,job,digest) VALUES (?,?,?) ON CONFLICT(scope) DO NOTHING"
+   : "DELETE FROM pending WHERE scope=? AND job=? AND digest=?";
+  return db.query(statement).run(request.scopeId, request.jobId, workerRequestDigest(request)).changes === 1;
+ } finally { db.close(); }
+}
+
 async function exchange(target: WorkerSshTarget, context: WorkerSshContext, request: WorkerRequest,
  files: Awaited<ReturnType<typeof paths>>, source?: Buffer, onSpawn?: (pid: number) => void): Promise<RecordedPass> {
  const header = Buffer.from(JSON.stringify(request) + "\n");
  const timeoutMs = source ? request.deadlineMs - Date.now() : target.timeoutSeconds * 1000;
- if (timeoutMs <= 0 || context.signal?.aborted) throw Error("Worker exchange aborted or expired");
- const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, context.signal);
+ const signal = context.signal;
+ if (timeoutMs <= 0 || signal?.aborted) {
+  if (source) await reservation(context.stateRoot, request, "release");
+  throw new WorkerNotLaunched("Worker exchange aborted or expired before SSH");
+ }
+ const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, signal);
  const reply = await (context.runner ?? sshRunner)({ ...invocation, responseBytes, onSpawn });
- if (reply.code !== 0 || context.signal?.aborted || (source && Date.now() >= request.deadlineMs)) throw Error("Worker SSH exchange interrupted");
+ if (reply.code !== 0 || signal?.aborted || (source && Date.now() >= request.deadlineMs)) throw Error("Worker SSH exchange interrupted");
  const pass = decode(request, reply.stdout);
+ if (pass === "refused") {
+  await reservation(context.stateRoot, request, "release");
+  throw new WorkerNotLaunched("Worker executor refused this request before launch");
+ }
  try {
   await saveJob(files.receipt, pass.receipt);
  } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  if (JSON.stringify(await saved(files.receipt)) !== JSON.stringify(pass.receipt)) throw Error("Conflicting saved worker receipt", { cause: error });
-  return pass;
+  if (!isDeepStrictEqual(await saved(files.receipt), pass.receipt)) throw Error("Conflicting saved worker receipt", { cause: error });
  }
- if (await saved(files.pending) !== request.jobId) throw Error("Conflicting pending worker pass");
- await unlink(files.pending);
- await syncDirectory(context.stateRoot);
+ await reservation(context.stateRoot, request, "release");
  return pass;
 }
 
@@ -100,17 +123,15 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
    });
    const files = await paths(context, request.jobId);
    await saveJob(files.request, request);
-   try {
-    await saveJob(files.pending, request.jobId);
-   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+   if (!await reservation(context.stateRoot, request, "reserve")) {
     await unlink(files.request);
-    throw Error("Worker scope already has an unresolved submission", { cause: error });
+    throw Error("Worker scope already has an unresolved submission");
    }
    let pass: RecordedPass;
    try {
     pass = await exchange(target, context, request, files, source, opts.onSpawn);
    } catch (error) {
+    if (error instanceof WorkerNotLaunched) throw error;
     throw Error(`No verified worker result. Look up saved job ${request.jobId} before resubmission`, { cause: error });
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });

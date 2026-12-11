@@ -256,7 +256,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const requested = opts.timeoutMs === undefined ? config.timeoutSeconds : Math.floor(opts.timeoutMs / 1000);
    const remaining = () => options.deadlineMs === undefined ? Infinity : options.deadlineMs - now();
    const seconds = Math.min(Math.floor(remaining() / 1000), Math.max(60, Math.min(config.timeoutSeconds, requested)));
-   if (seconds < 1) return { code: 1, stdout: "", stderr: "Worker deadline expired" };
+   if (seconds < 1) return { notLaunched: true, code: 1, stdout: "", stderr: "Worker deadline expired" };
    const prepared = await prepareContainerCodexWorker({
     config: options.config,
     projectId: config.projectId,
@@ -265,7 +265,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     maxAgeMs: config.budgetMaxAgeSeconds * 1000,
     now: now(),
    });
-   if (prepared.kind !== "ready") return { code: 1, stdout: "", stderr: `container worker refused: codex project budget ${prepared.reason}` };
+   if (prepared.kind !== "ready") return { notLaunched: true, code: 1, stdout: "", stderr: `container worker refused: codex project budget ${prepared.reason}` };
    const workDir = dirname(returnBundle);
    const sourceFile = basename(sourceBundle);
    const returnFile = basename(returnBundle);

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { lookupRecordedPass, runRecordedPass, workerBundleDigest, workerRequestDigest, type RecordedPass } from "../src/remote-test/worker-ledger.ts";
+import { WorkerNotLaunched, lookupRecordedPass, runRecordedPass, workerBundleDigest, workerRequestDigest, type RecordedPass } from "../src/remote-test/worker-ledger.ts";
 import { WorkerRequestSchema, type WorkerRequest } from "../src/remote-test/worker-request.ts";
 
 const roots: string[] = [];
@@ -56,20 +56,35 @@ test("a second process recovers the exact result after a lost reply and a duplic
  expect((await readFile(file(root))).toString()).not.toContain("private");
 });
 
-test("racing duplicate and unrelated admissions share one slot without consuming refused identities", async () => {
+test("a busy refusal survives replay without fencing an earlier generation that still owns the slot", async () => {
  const { root, request } = await fixture();
- const next = { ...request, jobId: randomUUID() };
+ const declined = { ...request, generation: request.generation + 1, jobId: randomUUID() };
  const entered = Promise.withResolvers<undefined>(), finish = Promise.withResolvers<RecordedPass>();
  const first = runRecordedPass(root, request, () => { entered.resolve(undefined); return finish.promise; });
  await entered.promise;
  try {
-  await Promise.all([request, next].map(async req => {
-   await expect(runRecordedPass(root, req, neverLaunch)).rejects.toThrow(/busy|active/);
-   expect(await lookupRecordedPass(root, req)).toBeNull();
-  }));
+  await expect(runRecordedPass(root, declined, neverLaunch)).rejects.toThrow(WorkerNotLaunched);
+  await expect(lookupRecordedPass(root, declined)).rejects.toThrow(WorkerNotLaunched);
+  await expect(runRecordedPass(root, request, neverLaunch)).rejects.toThrow(/active/);
+  expect(await lookupRecordedPass(root, request)).toBeNull();
  } finally { finish.resolve(result(request)); await first; }
+ expect(await lookupRecordedPass(root, request)).toEqual(result(request));
+ await expect(runRecordedPass(root, declined, neverLaunch)).rejects.toThrow(WorkerNotLaunched);
+ await expect(lookupRecordedPass(root, { ...declined, prompt: "changed" })).rejects.toThrow(/conflict/);
+ const next = { ...request, jobId: randomUUID() };
  expect(await runRecordedPass(root, next, async () => result(next, 2))).toEqual(result(next, 2));
  expect(await runRecordedPass(root, next, neverLaunch)).toEqual(result(next, 2));
+});
+
+test("confirmed prelaunch refusal frees the slot but permanently binds the refused identity", async () => {
+ const { root, request } = await fixture();
+ await expect(runRecordedPass(root, request, async () => { throw new WorkerNotLaunched("private budget reason"); })).rejects.toThrow(WorkerNotLaunched);
+ const next = { ...request, jobId: randomUUID(), generation: request.generation + 1 };
+ expect(await runRecordedPass(root, next, async () => result(next))).toEqual(result(next));
+ await expect(lookupRecordedPass(root, request)).rejects.toThrow(WorkerNotLaunched);
+ await expect(runRecordedPass(root, request, neverLaunch)).rejects.toThrow(WorkerNotLaunched);
+ await expect(runRecordedPass(root, { ...request, prompt: "changed" }, neverLaunch)).rejects.toThrow(/conflict/);
+ expect((await readFile(file(root))).toString()).not.toContain("private");
 });
 
 test("crashing after admission keeps the slot reserved across restart", async () => {

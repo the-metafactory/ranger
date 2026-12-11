@@ -40,7 +40,7 @@ test("worker receiver admits only complete, authorized source and returns the pe
  }
  expect(f.count()).toBe(0);
  const reply = await f.run();
- expect(reply.receipt.workerHead).toBe("c".repeat(40));
+ expect(reply.receipt?.workerHead).toBe("c".repeat(40));
  expect(reply.bundle).toBe(Buffer.from("result").toString("base64"));
  expect(JSON.stringify(reply)).not.toContain("private log");
  expect(await f.run({}, Buffer.alloc(0))).toEqual(reply);
@@ -75,4 +75,23 @@ test("worker stdio returns an exact saved receipt and keeps malformed input priv
  expect(out).toBe("");
  expect(err).not.toContain("private malformed request");
  expect(f.count()).toBe(1);
+});
+
+test("a known preflight refusal is repeatable and releases the executor for the next job", async () => {
+ const f = await fixture();
+ const refused = await f.run({}, undefined, {async run() {
+  return { code: 1, notLaunched: true, stdout: "", stderr: "operator-only budget detail" };
+ }});
+ expect(refused).toMatchObject({ refused: true, requestDigest: expect.stringMatching(/^sha256:/) });
+ expect(await f.run({}, Buffer.alloc(0))).toEqual(refused);
+ expect(JSON.stringify(refused)).not.toContain("budget");
+ expect(await f.run({jobId:randomUUID()})).toHaveProperty("receipt");
+ expect(f.count()).toBe(1);
+});
+
+test("an unchanged worker cannot conceal a returned bundle", async () => {
+ const f = await fixture();
+ await expect(f.run({}, undefined, {async run(input) {
+  return { ...await f.transport.run(input), workerHead: input.recordedBase };
+ }})).rejects.toThrow();
 });
