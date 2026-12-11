@@ -35,7 +35,7 @@ async function fixture() {
 
 test("worker receiver admits only complete, authorized source and returns the persisted pass", async () => {
  const f = await fixture();
- for (const change of [{executorId:"other"}, {repository:"github:github.com/example/other"}, {deadlineMs:1}, {sourceBytes:3}, {sourceBytes:5}, {sourceDigest:hash(Buffer.from("x"))}, {credential:"private"}]) {
+ for (const change of [{executorId:"other"}, {repository:"github:github.com/example/other"}, {sourceBytes:3}, {sourceBytes:5}, {sourceDigest:hash(Buffer.from("x"))}, {credential:"private"}]) {
   await expect(f.run(change)).rejects.toThrow();
  }
  expect(f.count()).toBe(0);
@@ -94,4 +94,14 @@ test("an unchanged worker cannot conceal a returned bundle", async () => {
  await expect(f.run({}, undefined, {async run(input) {
   return { ...await f.transport.run(input), workerHead: input.recordedBase };
  }})).rejects.toThrow();
+});
+
+test("a deadline refusal persists across exact lookup and another job can run", async () => {
+ const f = await fixture();
+ const expired = { deadlineMs: 1 };
+ const result = await f.run(expired);
+ expect(result).toMatchObject({ refused: true, requestDigest: expect.stringMatching(/^sha256:/) });
+ expect(await f.run(expired, Buffer.alloc(0))).toEqual(result);
+ expect(f.count()).toBe(0);
+ expect(await f.run({ jobId: randomUUID() })).toHaveProperty("receipt");
 });

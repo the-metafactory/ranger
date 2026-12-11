@@ -75,18 +75,20 @@ function admit(db: Database, request: WorkerRequest, launch: boolean): RecordedP
   const row = db.query("SELECT digest,state,receipt,bundle FROM passes WHERE job=?").get(request.jobId) as Row | null;
   if (row && row.digest !== digest) throw Error("Worker job identity conflict");
   if (row?.state === "refused") throw new WorkerNotLaunched("Worker pass previously refused");
-  if (db.query("SELECT 1 FROM passes WHERE scope=? AND generation>? AND state!='refused' LIMIT 1").get(scope, request.generation)) throw Error("Worker generation is stale");
+  const stale = db.query("SELECT 1 FROM passes WHERE scope=? AND generation>? AND state!='refused' LIMIT 1").get(scope, request.generation);
+  if (row && stale) throw Error("Worker generation is stale");
   if (row) {
    if (row.state === "active" && !launch) return null;
    if (row.state !== "terminal" || row.receipt === null) throw Error(`Worker pass is ${row.state}`);
    return validateRecordedPass(request, { receipt: JSON.parse(row.receipt) as unknown, bundle: row.bundle === null ? null : Buffer.from(row.bundle) });
   }
   if (!launch) return null;
-  if (Date.now() >= request.deadlineMs) throw Error("Worker request expired");
+  const expired = request.deadlineMs - Date.now() < 1000;
   const busy = db.query("SELECT 1 FROM passes WHERE state IN ('active','uncertain') LIMIT 1").get();
+  const reason = stale ? "Worker generation is stale" : expired ? "Worker request expired" : busy ? "Worker executor is busy" : null;
   db.query("INSERT INTO passes(job,digest,scope,generation,state) VALUES(?,?,?,?,?)")
-   .run(request.jobId, digest, scope, request.generation, busy ? "refused" : "active");
-  return busy ? new WorkerNotLaunched("Worker executor is busy") : null;
+   .run(request.jobId, digest, scope, request.generation, reason ? "refused" : "active");
+  return reason ? new WorkerNotLaunched(reason) : null;
  }).immediate();
  if (outcome instanceof WorkerNotLaunched) throw outcome;
  return outcome;

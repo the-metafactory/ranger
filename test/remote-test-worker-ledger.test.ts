@@ -128,7 +128,10 @@ test("a scope fences older generations across changes in HEAD, without blocking 
 
 test("refuses expired requests and corrupt stored bytes", async () => {
  const { root, request } = await fixture();
- await expect(runRecordedPass(root, { ...request, deadlineMs: 1 }, neverLaunch)).rejects.toThrow(/expired/);
+ const expired = { ...request, jobId: randomUUID(), deadlineMs: 1 };
+ await expect(runRecordedPass(root, expired, neverLaunch)).rejects.toThrow(/expired/);
+ await expect(lookupRecordedPass(root, expired)).rejects.toThrow(/refused/);
+ await expect(runRecordedPass(root, { ...request, jobId: expired.jobId }, neverLaunch)).rejects.toThrow(/conflict/);
  await runRecordedPass(root, request, async () => result(request));
  const db = new Database(file(root));
  try { db.run("UPDATE passes SET bundle=?", [Buffer.from("tampered")]); } finally { db.close(); }

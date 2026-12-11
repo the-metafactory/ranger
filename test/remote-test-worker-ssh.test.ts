@@ -102,6 +102,7 @@ test("refuses mismatched, truncated, noncanonical or noisy responses without pub
   (r: ReturnType<typeof response>) => ({ ...r, receipt: { ...r.receipt, executorId: "other" } }),
   (r: ReturnType<typeof response>) => ({ ...r, receipt: { ...r.receipt, requestDigest: workerBundleDigest(source) } }),
   (r: ReturnType<typeof response>) => ({ ...r, bundle: "QQ==" }),
+  (r: ReturnType<typeof response>) => ({ ...r, bundle: r.bundle.slice(0, -4) + "Ch==" }),
   (r: ReturnType<typeof response>) => ({ ...r, bundle: r.bundle + "!" }),
   (r: ReturnType<typeof response>) => ({ ...r, bundle: null }),
   (r: ReturnType<typeof response>) => ({ ...r, stdout: "sensitive log" }),

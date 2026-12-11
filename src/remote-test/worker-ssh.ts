@@ -30,6 +30,14 @@ const wire = z.union([
  z.object({ refused: z.literal(true), requestDigest: Sha256Schema }).strict(),
 ]);
 
+function canonicalBundle(text: string): Buffer {
+ if (text.length % 4 !== 0 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(text)) throw Error("Invalid worker bundle encoding");
+ const bundle = Buffer.from(text, "base64");
+ const tail = text.endsWith("==") ? 1 : text.endsWith("=") ? 2 : 0;
+ if (tail && bundle.subarray(-tail).toString("base64") !== text.slice(-4)) throw Error("Noncanonical worker bundle padding");
+ return bundle;
+}
+
 function decode(request: WorkerRequest, stdout: string): RecordedPass | "refused" {
  if (Buffer.byteLength(stdout) > responseBytes) throw Error("Worker reply too large");
  const response = wire.parse(JSON.parse(stdout));
@@ -37,8 +45,7 @@ function decode(request: WorkerRequest, stdout: string): RecordedPass | "refused
   if (response.requestDigest !== workerRequestDigest(request)) throw Error("Worker refusal does not match request");
   return "refused";
  }
- const bundle = response.bundle === null ? null : Buffer.from(response.bundle, "base64");
- if (bundle && bundle.toString("base64") !== response.bundle) throw Error("Invalid worker bundle encoding");
+ const bundle = response.bundle === null ? null : canonicalBundle(response.bundle);
  return validateRecordedPass(request, { receipt: response.receipt, bundle });
 }
 

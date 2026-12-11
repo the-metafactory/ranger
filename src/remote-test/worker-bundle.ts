@@ -58,7 +58,7 @@ async function isAncestor(worktree: string, ancestor: string, descendant: string
  return (await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant])).code === 0;
 }
 
-async function hasReturnBundle(path: string): Promise<boolean> {
+export async function hasReturnBundle(path: string): Promise<boolean> {
  try {
   if (!(await lstat(path)).isFile()) throw new ReturnBundleRefusal("apply", "return bundle is not a regular file");
   return true;

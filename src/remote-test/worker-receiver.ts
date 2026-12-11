@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { SubstratesSchema } from "../config.ts";
@@ -7,7 +7,7 @@ import { NameSchema, RepositoryIdSchema } from "./contract.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { readBundleSnapshot } from "./ssh-client.ts";
 import { readSshHeader } from "./ssh-server.ts";
-import type { ContainerWorkerTransport } from "./worker-bundle.ts";
+import { hasReturnBundle, type ContainerWorkerTransport } from "./worker-bundle.ts";
 import { createContainerWorkerTransport } from "./worker-container.ts";
 import { WorkerNotLaunched, lookupRecordedPass, runRecordedPass, workerBundleDigest, workerRequestDigest, type RecordedPass } from "./worker-ledger.ts";
 import { WorkerRequestSchema, type WorkerRequest } from "./worker-request.ts";
@@ -35,14 +35,7 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
   if (!result.egress || result.cleanupFailed) throw Error("Worker completion unconfirmed");
   const code = hookStopReason(result.stdout) || Date.now() >= request.deadlineMs ? 1 : result.code;
   const workerHead = code === 0 ? result.workerHead ?? null : null;
-  if (workerHead === recordedBase) {
-   try {
-    await lstat(returnBundle);
-    throw Error("Unexpected bundle from unchanged worker");
-   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-   }
-  }
+  if (workerHead === recordedBase && await hasReturnBundle(returnBundle)) throw Error("Unexpected bundle from unchanged worker");
   const bundle = workerHead && workerHead !== recordedBase ? await readBundleSnapshot(returnBundle) : null;
   return { bundle, receipt: {
    version: 1, jobId, generation, executorId, sourceDigest, requestDigest: workerRequestDigest(request),
@@ -81,7 +74,6 @@ export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unkn
   if (!source) pass = await lookupRecordedPass(stateRoot, request);
   else {
    if (count !== request.sourceBytes || workerBundleDigest(source) !== request.sourceDigest) throw Error("Invalid worker source");
-   if (request.deadlineMs - Date.now() < 1000) throw Error("Worker request expired");
    const runner = transport ?? createContainerWorkerTransport({ kind: "container", configFile, stateRoot }, { config: { substrates }, deadlineMs: request.deadlineMs });
    pass = await runRecordedPass(stateRoot, request, () => execute(stateRoot, request, source, runner));
   }
