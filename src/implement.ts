@@ -254,7 +254,7 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
  runner?: SshRunner;
  sshFence?: {
   nodeId: string; generation: number; journal: Pick<Journal, "withGeneration">;
-  fence: (action: string) => void; acceptsBlockedReport?: true;
+  fence: (action: string) => void; lane: "research" | "implement";
  };
 }): WorkerRun {
  const selection = ctx.map.workerBackend;
@@ -263,18 +263,18 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
  if (author === undefined) throw new GitSafetyError("container worker map has no machine commit identity to check the return bundle against");
  if (selection.kind === "ssh") {
   if (!pass.sshFence?.nodeId) throw new GitSafetyError("SSH worker requires a fenced node generation");
-  const { nodeId, generation, journal, fence, acceptsBlockedReport } = pass.sshFence;
+  const { nodeId, generation, journal, fence, lane } = pass.sshFence;
   const repository = somaRepo(ctx.map.repo);
   const scopeId = workerBundleDigest(Buffer.from(JSON.stringify([repository, ctx.map.root, nodeId])));
   return async (prompt, opts) => {
    try {
     const transport = ctx.workerTransport ?? createSshWorkerTransport(await readWorkerSshTarget(selection.configFile), {
-     repository, generation, scopeId, runner: pass.runner, fence, acceptsBlockedReport, stateRoot: selection.stateRoot,
+     repository, generation, scopeId, runner: pass.runner, fence, acceptsBlockedReport: lane === "implement" ? true : undefined, stateRoot: selection.stateRoot,
     });
     return await containerWorkerRun({
      worktree: ctx.worktree, base: ctx.map.base, author, transport,
      recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip,
-     guard: { fence, adopt: apply => journal.withGeneration(nodeId, ctx.map.repo, generation, "apply the remote worker result", apply) },
+     guard: { lane, fence, adopt: apply => journal.withGeneration(nodeId, ctx.map.repo, generation, "apply the remote worker result", apply) },
     })(prompt, opts);
    } catch (error) {
     return { code: 1, stdout: "", stderr: error instanceof WorkerSubmissionPending || error instanceof WorkerSubmissionRefused ? error.message : "SSH worker failed. Inspect the private target and submission state before retrying." };
@@ -3049,7 +3049,7 @@ async function checkedWorkerPass(
  const raw = await workerRunFor(ctx, {
   recordedBase: before, fetchedBaseTip: baseTip,
   sshFence: {
-   nodeId, journal, generation: ctx.generation, acceptsBlockedReport: true,
+   nodeId, journal, generation: ctx.generation, lane: "implement",
    fence: action => { journal.assertGeneration(nodeId, map.repo, ctx.generation, action); },
   },
  })(prompt, {

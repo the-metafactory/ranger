@@ -241,7 +241,7 @@ describe("container worker run", () => {
    return { s, context, serve, run, launches: () => local.saw.length };
   }
 
-  function selected(f: ReturnType<typeof peer>, repository = target.repository) {
+  function selected(f: ReturnType<typeof peer>, repository = target.repository, lane: "implement" | "research" = "implement") {
    const configFile = join(tmp(), "target.json");
    writeFileSync(configFile, JSON.stringify({ ...target, repository }), { mode: 0o600 });
    const { config, map } = loaded(`    workerBackend:
@@ -255,7 +255,7 @@ describe("container worker run", () => {
    };
    const runner: SshRunner = async input => { remote++; return f.context.runner(input); };
    const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
-    recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, runner, sshFence: { nodeId: "7", generation: 3, fence, acceptsBlockedReport: true,
+    recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, runner, sshFence: { nodeId: "7", generation: 3, fence, lane,
     journal: { withGeneration(node, repo, generation, action, apply) {
      expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
      fence(action);
@@ -278,6 +278,45 @@ describe("container worker run", () => {
     expect(readFileSync(file, "utf8")).toBe("partial");
    });
   }
+
+  test("SSH adoption preserves ignored coordinator files", async () => {
+   const f = peer(c => { commit(c, ".env"); });
+   writeFileSync(join(f.s.worktree, ".git", "info", "exclude"), ".env\n");
+   writeFileSync(join(f.s.worktree, ".env"), "local");
+   const result = await selected(f).run();
+   expect(readFileSync(join(f.s.worktree, ".env"), "utf8")).toBe("local");
+   expect(result.code).toBe(1);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  for (const extra of [true, false]) {
+   test(`SSH research enforces findings-only adoption (extra file: ${extra})`, async () => {
+    let head = "";
+    const f = peer(c => {
+     if (extra) commit(c, "out-of-scope");
+     head = commit(c, "findings.md");
+    });
+    const result = await selected(f, target.repository, "research").run();
+    expect(result.code).toBe(extra ? 1 : 0);
+    expectCleanAt(f.s, extra ? f.s.recorded : head);
+   });
+  }
+
+  test("an elapsed deadline after fast-forward still allows adoption readback", async () => {
+   let head = "";
+   const f = peer(c => { head = commit(c, "work"); });
+   const original = gitOps.safeGit;
+   const clock = spyOn(Date, "now");
+   const calls = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+    const result = await original(args, options);
+    if (args.includes("--ff-only") && result.code === 0) clock.mockReturnValue(Date.now() + 600_000);
+    return result;
+   });
+   try {
+    expect((await selected(f).run()).code).toBe(0);
+    expectCleanAt(f.s, head);
+   } finally { calls.mockRestore(); clock.mockRestore(); }
+  });
 
   const ruling = "Access policy unclear\nGap: ruling security\nResume condition: principal decides who may read";
   test("a remote ruling survives the verified receipt without moving HEAD", async () => {

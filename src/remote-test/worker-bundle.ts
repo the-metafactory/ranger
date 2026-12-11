@@ -38,6 +38,7 @@ export interface ContainerWorkerTransport {
 
 export interface ContainerWorkerPass {
  guard?: {
+  lane?: "research" | "implement";
   fence: (action: string) => void;
   adopt: (apply: (fd?: number) => Promise<void>) => Promise<void>;
  };
@@ -279,11 +280,15 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
     const { tip } = await verifyReturnBundle({ deadline: until, worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
     if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
+    if (pass.guard?.lane === "research") {
+     const { assertResearchReturn } = await import("./worker-research.ts");
+     await assertResearchReturn(pass.worktree, pass.recordedBase, tip, until);
+    }
     const apply = async (guardFd?: number) => {
      if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, until)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
      await assertUnmoved();
-     const merged = await git(pass.worktree, ["merge", "--ff-only", "--quiet", "--no-stat", tip], until, guardFd);
-     if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, until)) {
+     const merged = await git(pass.worktree, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "--no-stat", tip], until, guardFd);
+     if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, Date.now() + 30_000)) {
       throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
      }
      if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);

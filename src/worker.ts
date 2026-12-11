@@ -1172,7 +1172,7 @@ async function runResearch(
   });
   const workerRun = workerRunFor(
    { map, config, worktree, commitAuthor: ctx.commitAuthor, workerRun: localRun, workerTransport: ctx.workerTransport },
-   { recordedBase: recovered ?? baseSha, fetchedBaseTip: null, sshFence: { nodeId, journal, generation, fence } },
+   { recordedBase: recovered ?? baseSha, fetchedBaseTip: null, sshFence: { nodeId, journal, generation, fence, lane: "research" } },
   );
 
   // The run-node start check vetted this state against the known-good one.

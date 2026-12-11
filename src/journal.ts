@@ -479,6 +479,7 @@ export class Journal {
  private readonly closeDb: () => void;
  /** The sqlite file path — callers derive sibling lock/state dirs from it. */
  readonly path: string;
+ private readonly generationPath: string;
 
  constructor(
   path: string,
@@ -493,6 +494,9 @@ export class Journal {
   this.path = path;
   const connection = opened ?? openDb(path, sqlite => { seedLegacyRoots(sqlite, maps, legacyMapRoots); });
   this.db = connection.db;
+  const main = this.db.all<{ name: string; file: string }>(sql`PRAGMA database_list`).find(row => row.name === "main");
+  if (!main) throw Error("Journal has no main database");
+  this.generationPath = main.file;
   this.closeDb = connection.close;
  }
 
@@ -679,12 +683,12 @@ export class Journal {
 
  private lockGeneration(nodeId: string, repo: string): (Disposable & { fd?: number }) | null {
   const key = JSON.stringify([repo, nodeId]);
-  if (this.path === ":memory:") {
+  if (this.generationPath === "") {
    if (this.memoryGuards.has(key)) return null;
    this.memoryGuards.add(key);
    return { [Symbol.dispose]: () => { this.memoryGuards.delete(key); } };
   }
-  const dir = realpathSync(this.path) + ".generations";
+  const dir = realpathSync(this.generationPath) + ".generations";
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, createHash("sha256").update(key).digest("hex"));
   const fd = openSync(file, flags.O_RDWR | flags.O_CREAT | flags.O_NOFOLLOW, 0o600);

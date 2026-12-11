@@ -75,7 +75,7 @@ Keep the matching executor version available until outstanding passes have been 
 
 ### Adoption and interrupted checkouts
 
-Preparation, submission and adoption share one deadline. During adoption Ranger holds a per-node file lock that Git inherits. On macOS and Linux the lock releases when the last descriptor closes. Empty lock files remain in the journal’s adjacent `.generations` directory. Leave them in place while Ranger runs. A stop refused during adoption must be retried if still needed. Reconcile HEAD, the index and the working tree before resuming an interrupted Git update.
+Preparation, submission and the Git fast-forward share one deadline. After a merge attempt, Ranger allows up to 30 seconds to check the result. Cleanup has its own timeout. Research returns must contain only a regular `findings.md` at the repository root. During adoption Ranger holds a per-node file lock that Git inherits. On macOS and Linux the lock releases when the last descriptor closes. Empty lock files remain in the journal’s adjacent `.generations` directory. Leave them in place while Ranger runs. A stop refused during adoption must be retried if still needed. Reconcile HEAD, the index and the working tree before resuming an interrupted Git update.
 
 ## Recover a lost reply
 
