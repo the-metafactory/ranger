@@ -10,7 +10,7 @@ import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from ".
 import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { REMOTE_TEST_LIMITS } from "./profiles.ts";
-import { OpenAIProjectIdSchema, WORKER_USER } from "./worker-contract.ts";
+import { OpenAIProjectIdSchema, WORKER_USER, WorkerTimeoutSchema } from "./worker-contract.ts";
 import { containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
 import { bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
 import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus } from "./worker-probe.ts";
@@ -34,7 +34,7 @@ export const ContainerWorkerConfigSchema = z.object({
  socketDirectory: privatePath,
  budgetCommand: z.array(z.string().min(1).max(4096)).min(1).optional(),
  budgetMaxAgeSeconds: z.number().int().min(1).max(3600).default(300),
- timeoutSeconds: z.number().int().min(60).max(7200).default(3600),
+ timeoutSeconds: WorkerTimeoutSchema,
 }).strict();
 export type ContainerWorkerConfig = z.infer<typeof ContainerWorkerConfigSchema>;
 

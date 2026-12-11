@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { open, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
@@ -10,13 +10,9 @@ import { killProcessGroup } from "../exec.ts";
 import { isPrivateDirectory, privateOperatorPath, shellQuote } from "./baseline.ts";
 import { sha256Reference, validateProfileManifest, validateRemoteTestJob, validateRemoteTestReceipt, type RemoteTestJob, type RemoteTestReceipt } from "./contract.ts";
 import { stageSource } from "./source.ts";
-import { SSH_LIMITS, SshReceiptResponseSchema, SshResponseSchema, SshStageResponseSchema, type SshReceiptRecord } from "./ssh-protocol.ts";
+import { SSH_LIMITS, SshEndpointSchema, SshReceiptResponseSchema, SshResponseSchema, SshStageResponseSchema, type SshReceiptRecord } from "./ssh-protocol.ts";
 
-const operatorPath = z.string().max(4096).refine(p => isAbsolute(p) && !p.includes("\0") && !/[\r\n]/.test(p));
-const ConfigSchema = z.object({
- target: z.string().max(255).regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/),
- remoteCli: operatorPath, remoteConfig: operatorPath,
- executorId: z.string().max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+const ConfigSchema = SshEndpointSchema.extend({
  profiles: z.array(z.unknown().transform(validateProfileManifest)).min(1).max(32),
  timeoutSeconds: z.number().int().min(1).max(SSH_LIMITS.timeoutSeconds).default(660),
  receiptMaxAgeMs: z.number().int().positive().safe().default(86_400_000),

@@ -279,7 +279,7 @@ export interface CommitAuthor {
 }
 
 // One line, no spaces or angle brackets: git writes it between `<` and `>`.
-const COMMIT_EMAIL = /^[^\s<>@]+@[^\s<>@]+$(?![\s\S])/;
+export const COMMIT_EMAIL = /^[^\s<>@]+@[^\s<>@]+$(?![\s\S])/;
 
 /**
  * The GitLab bot's commit identity from its own `GET /user` (node #127): its

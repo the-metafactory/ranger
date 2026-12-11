@@ -433,7 +433,7 @@ function configRecords(
  * starting with `.` or ending in `.lock`; no trailing `.` and no leading `-`.
  * `refs/heads/@` is a branch: only the whole refname `@` is refused.
  */
-function isTrackedHead(ref: string): boolean {
+export function isTrackedHead(ref: string): boolean {
  const prefix = "refs/heads/";
  if (!ref.startsWith(prefix)) return false;
  const name = ref.slice(prefix.length);
