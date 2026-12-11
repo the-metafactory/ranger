@@ -143,6 +143,8 @@ describe("container worker transport", () => {
   const create = f.calls.find(call => call[1] === "create");
   expect(create).toBeDefined();
   expect(create).toContain("--network=none");
+  expect(create).toContain("--userns=keep-id:uid=10001,gid=10001");
+  expect(create).toContain("--user=10001:10001");
   expect(create).toContain("--pull=never");
   expect(create).toContain("--read-only");
   expect(create).toContain("--cap-drop=ALL");
@@ -394,17 +396,21 @@ describe("container measurements", () => {
 });
 
 test("the wrapper times checkout, bridge readiness, execution and return and reads only the worker cgroup peak", async () => {
- const program = programFor({ fetchedBaseTip: null, startedAt: NOW });
- const isolated = program.replace(/^import .*$/gm, "");
  const blocked = () => { throw Error("blocked"); };
  const read = (s: string) => new Response(s).body;
  for (const peak of ["12345", "0", "", "unavailable"]) {
+  const home = join(tmp(), ".codex");
+  const env = { ...PROGRAM_INPUT.env, CODEX_HOME: home };
+  const isolated = programFor({ fetchedBaseTip: null, startedAt: NOW, env }).replace(/^import .*$/gm, "");
+  let homeMode: number | undefined;
+  let probeBody: unknown;
   const changed = peak === "12345";
   let head = RECORDED_BASE;
   let bundles = 0;
   const output = (cmd: string, action: string) => {
    if (cmd === "bun") return "ranger_egress_bridge_ready";
    if (cmd !== "git") {
+    homeMode = fs.statSync(home, { throwIfNoEntry: false })?.mode;
     if (changed) head = "c".repeat(40);
     return "";
    }
@@ -425,9 +431,15 @@ test("the wrapper times checkout, bridge readiness, execution and return and rea
    fs, Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
    lookup: blocked, connect: blocked, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
    process: { stderr: { write: () => {} }, exit: blocked },
-   fetch: async (url: string) => url.startsWith("http://127.0.0.1:") ? { status: 200 } : blocked(),
+   fetch: async (url: string, init: { body: string }) => {
+    if (!url.startsWith("http://127.0.0.1:")) return blocked();
+    probeBody = JSON.parse(init.body);
+    return { status: 200 };
+   },
   });
   const result = JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length));
+  expect(probeBody).toEqual({ model: PROGRAM_INPUT.model, input: "ping", max_output_tokens: 16 });
+  expect(homeMode === undefined ? undefined : homeMode & 0o777).toBe(0o700);
   expect(result.head).toBe(changed ? "c".repeat(40) : RECORDED_BASE);
   expect(bundles).toBe(changed ? 1 : 0);
   expect(result.measurements).toEqual({
@@ -481,7 +493,8 @@ test("the generated wrapper reads only a bounded regular untracked report from a
   const path = join(dir, BLOCKED_REPORT_FILE);
   const other = join(dir, "other");
   writeFileSync(other, ruling);
-  const source = programFor({ fetchedBaseTip: null }).replace(/^import .*$/gm, "").replaceAll("/work/repo", dir);
+  const env = { ...PROGRAM_INPUT.env, CODEX_HOME: join(tmp(), ".codex") };
+  const source = programFor({ fetchedBaseTip: null, env }).replace(/^import .*$/gm, "").replaceAll("/work/repo", dir);
   let launched = false;
   const block = () => { throw Error("blocked"); };
   const stream = (s: string) => new Response(s).body;

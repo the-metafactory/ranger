@@ -34,7 +34,7 @@ describe("container Codex launch", () => {
  });
 
  test("the complete container environment is fixed and holds only the placeholder", () => {
-  expect(containerCodexEnv()).toEqual({ HOME: "/tmp", CODEX_HOME: "/tmp/.codex", PATH: "/usr/local/bin:/usr/bin:/bin", [CODEX_BRIDGE_ENV_KEY]: CODEX_BRIDGE_PLACEHOLDER });
+  expect(containerCodexEnv()).toEqual({ HOME: "/tmp", CODEX_HOME: "/work/.codex", PATH: "/usr/local/bin:/usr/bin:/bin", [CODEX_BRIDGE_ENV_KEY]: CODEX_BRIDGE_PLACEHOLDER });
   expect(containerCodexEnv()).not.toHaveProperty("CODEX_API_KEY");
   expect(containerCodexEnv()).not.toHaveProperty("OPENAI_API_KEY");
   const changed = containerCodexEnv();

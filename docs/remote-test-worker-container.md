@@ -58,3 +58,15 @@ The container prints one `RANGER_WORKER_RESULT` line with its status, the agent 
 `test/remote-test-worker-container.test.ts` drives the transport with an injected engine launcher and checks the argv policy, the mount policy, the image digest, a non-eligible budget, a probe that reached something, an agent failure, an engine start failure, an OOM-killed container, a container that printed no result, the reason a non-zero container carries, and the generated in-container program's syntax and head guard.
 
 These are offline tests. They do not start a container, reach a model service or prove `--network=none` enforcement, the socket bridge or the codex CLI inside the image. Those are live pilot checks: node #598 provisions the lane, runs the egress probes on the Clawbox and measures the pass's stages and memory peak.
+
+## Rootless worker smoke test
+
+Run the following on an idle rootless Podman executor with a locally built, digest-pinned worker image. Use the real Podman binary. The worker maps the invoking account to UID and GID 10001 inside its user namespace so it can write the private work directory without changing its permissions. Remote tests retain their existing caller mapping.
+
+```sh
+bun test/probes/worker-container.ts "$WORKER_IMAGE_REFERENCE"
+```
+
+The probe exercises the installed Codex CLI with a synthetic upstream. It needs no project key. A paid model pass requires separate operator approval.
+
+When the kernel lacks `memory.peak`, leave the receipt field null. Pair the receipt with the worker container ID, the enforced `memory.max` and `memory.swap.max` values, and the largest observed `memory.current` value from that container's cgroup. Record the sample count and interval. The sampled value is a lower bound and can miss short spikes.

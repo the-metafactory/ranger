@@ -59,7 +59,7 @@ export function containerCodexCommandFor(config: Pick<RangerConfig, "substrates"
 export function containerCodexEnv(): Record<string, string> {
  return {
   HOME: "/tmp",
-  CODEX_HOME: "/tmp/.codex",
+  CODEX_HOME: "/work/.codex",
   PATH: "/usr/local/bin:/usr/bin:/bin",
   [CODEX_BRIDGE_ENV_KEY]: CODEX_BRIDGE_PLACEHOLDER,
  };

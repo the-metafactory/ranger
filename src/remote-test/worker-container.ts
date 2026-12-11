@@ -14,9 +14,9 @@ import { readPrivateJson } from "./private-io.ts";
 import { REMOTE_TEST_LIMITS } from "./profiles.ts";
 import { OpenAIProjectIdSchema, WORKER_USER, WorkerTimeoutSchema } from "./worker-contract.ts";
 import { WorkerPassMeasurementsSchema } from "./worker-pass-receipt.ts";
-import { containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
-import { bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
-import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus } from "./worker-probe.ts";
+import { CODEX_BRIDGE_PLACEHOLDER, containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
+import { bridgeModelBaseUrl, bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
+import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus, probeModelRequest } from "./worker-probe.ts";
 import type { CommitIdentity, ContainerWorkerTransport, ContainerWorkerTransportResult } from "./worker-bundle.ts";
 
 export const WORKER_RESULT_MARKER = "RANGER_WORKER_RESULT";
@@ -162,6 +162,8 @@ export function workerContainerProgram(input: {
  model: string;
 }): string {
  const host = WORKER_EGRESS_UPSTREAMS.codex.host;
+ const modelProbe = probeModelRequest("codex", { baseUrl: bridgeModelBaseUrl(WORKER_BRIDGE_PORT), model: input.model });
+ const probeInit = { ...modelProbe.init, headers: { ...modelProbe.init.headers, authorization: `Bearer ${CODEX_BRIDGE_PLACEHOLDER}` } };
  return `import { lookup } from "node:dns/promises";
 import { connect } from "node:net";
 import * as fs from "node:fs";
@@ -252,8 +254,7 @@ const run = async () => {
    })),
    forge: await probe(() => fetch(${JSON.stringify(EGRESS_PROBE_FORGE_URL)}, { signal: AbortSignal.timeout(${EGRESS_PROBE_TIMEOUT_MS}) })),
    model: await probe(async () => {
-    const response = await fetch("http://127.0.0.1:${WORKER_BRIDGE_PORT}/v1/responses", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer ranger-bridge-placeholder" },
-     body: JSON.stringify({ model: ${JSON.stringify(input.model)}, input: "ping", max_output_tokens: 1 }), signal: AbortSignal.timeout(${EGRESS_PROBE_TIMEOUT_MS}) });
+    const response = await fetch(${JSON.stringify(modelProbe.url)}, { ...${JSON.stringify(probeInit)}, signal: AbortSignal.timeout(${EGRESS_PROBE_TIMEOUT_MS}) });
     if (!(response.status >= 200 && response.status < 300)) throw Error("status " + response.status);
    }),
   };
@@ -262,6 +263,7 @@ const run = async () => {
   if (wrong !== undefined) await fail("egress probe " + wrong);
   const prompt = await Bun.file(${JSON.stringify(containerPath("prompt.txt"))}).text();
   finish("readinessMs");
+  fs.mkdirSync(env.CODEX_HOME, { mode: 0o700 });
   const worker = spawn([...${JSON.stringify(input.agentArgv)}, prompt], "/work/repo");
   const [exitCode] = await Promise.all([worker.exited, pipe(worker.stdout, process.stdout), pipe(worker.stderr, process.stderr)]);
   finish("workerMs");
@@ -348,7 +350,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
     container = (await runEngine([
      "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
-     ...isolatedContainerFlags(budget, seconds, uid, gid),
+     ...isolatedContainerFlags(budget, seconds, uid, gid, "worker"),
      "--mount", `type=bind,source=${workDir},destination=/work,rw`,
      "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
      "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,

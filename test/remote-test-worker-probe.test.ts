@@ -85,7 +85,7 @@ describe("negative egress probe", () => {
   expect(result.checks.model.detail).toContain("connection refused");
  });
 
- test("asks for one token on each substrate's own endpoint and sends no credential", () => {
+ test("requests a bounded response on each substrate's own endpoint and sends no credential", () => {
   const pi = probeModelRequest("pi", { baseUrl: BASE_URL, model: "fake-model" });
   expect(pi.url).toBe(`${BASE_URL}/api/v1/chat/completions`);
   expect(JSON.parse(pi.init.body)).toEqual({ model: "fake-model", messages: [{ role: "user", content: "ping" }], max_tokens: 1 });
@@ -93,7 +93,7 @@ describe("negative egress probe", () => {
 
   const codex = probeModelRequest("codex", { baseUrl: BASE_URL, model: "fake-model" });
   expect(codex.url).toBe(`${BASE_URL}/v1/responses`);
-  expect(JSON.parse(codex.init.body)).toEqual({ model: "fake-model", input: "ping", max_output_tokens: 1 });
+  expect(JSON.parse(codex.init.body)).toEqual({ model: "fake-model", input: "ping", max_output_tokens: 16 });
   expect(Object.keys(codex.init.headers)).toEqual(["content-type"]);
  });
 

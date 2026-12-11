@@ -1,3 +1,4 @@
+import { codexResponse } from "./codex-response.ts";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,19 +13,12 @@ const socketPath = join(scratch, "egress.sock");
 const credential = "synthetic-proxy-only-key";
 const projectId = "proj_probe";
 const seen: { path: string; authorization: string | null; project: string | null }[] = [];
-const message = { id: "msg_probe", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "RANGER_BRIDGE_OK", annotations: [] }] };
-const response = { id: "resp_probe", model: "gpt-6.1-sol", status: "completed", output: [message], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
 const upstream = Bun.serve({
  hostname: "127.0.0.1", port: 0,
  fetch: async (request) => {
   await request.text();
   seen.push({ path: new URL(request.url).pathname, authorization: request.headers.get("authorization"), project: request.headers.get("openai-project") });
-  const events = [
-   { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
-   { type: "response.output_item.done", output_index: 0, item: message },
-   { type: "response.completed", response },
-  ];
-  return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  return codexResponse("gpt-6.1-sol");
  },
 });
 let proxy: Awaited<ReturnType<typeof startWorkerEgress>> | undefined;
