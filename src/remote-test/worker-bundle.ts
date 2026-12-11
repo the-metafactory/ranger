@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dirtyFiles, safeGit } from "../git-ops.ts";
+import { safeGit } from "../git-ops.ts";
 import type { EgressAccounting } from "./worker-contract.ts";
 import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
 import type { RunOptions, RunResult } from "../exec.ts";
@@ -50,18 +50,24 @@ export interface ContainerWorkerPass {
  cacheDir?: string;
 }
 
-async function git(worktree: string, args: string[], timeoutMs = GIT_TIMEOUT_MS, guardFd?: number): Promise<RunResult> {
- return safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs, guardFd });
+class WorkerDeadline extends Error {}
+
+async function git(worktree: string, args: string[], deadline = Infinity, guardFd?: number): Promise<RunResult> {
+ const timeoutMs = Math.min(GIT_TIMEOUT_MS, deadline - Date.now());
+ if (timeoutMs <= 0) throw new WorkerDeadline("worker deadline expired");
+ const result = await safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs, guardFd, processGroup: Number.isFinite(deadline) });
+ if (result.timedOut && deadline <= Date.now()) throw new WorkerDeadline("worker deadline expired during Git");
+ return result;
 }
 
-async function revParse(worktree: string, rev: string): Promise<string | null> {
- const r = await git(worktree, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]);
+async function revParse(worktree: string, rev: string, deadline?: number): Promise<string | null> {
+ const r = await git(worktree, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], deadline);
  const sha = r.stdout.trim();
  return r.code === 0 && SHA.test(sha) ? sha : null;
 }
 
-async function isAncestor(worktree: string, ancestor: string, descendant: string): Promise<boolean> {
- return (await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant])).code === 0;
+async function isAncestor(worktree: string, ancestor: string, descendant: string, deadline?: number): Promise<boolean> {
+ return (await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant], deadline)).code === 0;
 }
 
 export async function hasReturnBundle(path: string): Promise<boolean> {
@@ -110,15 +116,15 @@ async function pruneCache(dir: string): Promise<void> {
  for (const stale of dated.slice(CACHED_SOURCE_BUNDLES)) await unlink(join(dir, stale.name));
 }
 
-export async function createSourceBundle(input: { worktree: string; base: string; fetchedBaseTip: string | null; outPath: string; cacheDir?: string }): Promise<void> {
+export async function createSourceBundle(input: { deadline?: number; worktree: string; base: string; fetchedBaseTip: string | null; outPath: string; cacheDir?: string }): Promise<void> {
  const baseRef = `refs/remotes/origin/${input.base}`;
  const refs = ["HEAD"];
  if (input.fetchedBaseTip !== null) {
-  if (await revParse(input.worktree, baseRef) !== input.fetchedBaseTip) throw Error(`${baseRef} is not the supervisor-fetched base tip`);
+  if (await revParse(input.worktree, baseRef, input.deadline) !== input.fetchedBaseTip) throw Error(`${baseRef} is not the supervisor-fetched base tip`);
   refs.push(baseRef);
  }
  const build = async (outPath: string): Promise<void> => {
-  const made = await git(input.worktree, ["bundle", "create", outPath, ...refs]);
+  const made = await git(input.worktree, ["bundle", "create", outPath, ...refs], input.deadline);
   if (made.code !== 0) throw Error(`source bundle failed: ${made.stderr.trim().slice(0, 300)}`);
  };
  if (input.cacheDir === undefined) {
@@ -126,19 +132,19 @@ export async function createSourceBundle(input: { worktree: string; base: string
   return;
  }
  await mkdir(input.cacheDir, { recursive: true, mode: 0o700 });
- const head = await revParse(input.worktree, "HEAD");
+ const head = await revParse(input.worktree, "HEAD", input.deadline);
  if (head === null) throw Error("worktree HEAD is not a commit");
  const key = createHash("sha256").update(JSON.stringify([head, input.fetchedBaseTip, input.base])).digest("hex");
  for (const cached of await cachedBundles({ cacheDir: input.cacheDir, key })) {
   if (await copyWithDigest(cached.path, input.outPath) !== cached.digest) continue;
-  if ((await git(input.worktree, ["bundle", "verify", input.outPath])).code !== 0) continue;
+  if ((await git(input.worktree, ["bundle", "verify", input.outPath], input.deadline)).code !== 0) continue;
   return;
  }
  const temporary = join(input.cacheDir, `source-pending-${randomUUID()}.bundle`);
  try {
   await build(temporary);
-  if ((await git(input.worktree, ["bundle", "verify", temporary])).code !== 0) throw Error("source bundle does not verify");
-  if (await revParse(input.worktree, "HEAD") !== head) throw Error("worktree HEAD moved while the source bundle was built");
+  if ((await git(input.worktree, ["bundle", "verify", temporary], input.deadline)).code !== 0) throw Error("source bundle does not verify");
+  if (await revParse(input.worktree, "HEAD", input.deadline) !== head) throw Error("worktree HEAD moved while the source bundle was built");
   const packed = join(input.cacheDir, `source-${key}-${await sha256File(temporary)}.bundle`);
   await rename(temporary, packed);
   await copyFile(packed, input.outPath);
@@ -174,6 +180,7 @@ export async function bundlePrerequisites(bundlePath: string): Promise<string[]>
 }
 
 export interface VerifyReturnBundle {
+ deadline?: number;
  worktree: string;
  bundlePath: string;
  recordedBase: string;
@@ -188,10 +195,10 @@ export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ t
  if (prerequisites.length === 0) throw new ReturnBundleRefusal("prerequisite", "return bundle declares no prerequisite: it is not a range above the recorded base");
  for (const prerequisite of prerequisites) {
   let allowed = known.includes(prerequisite);
-  for (const tip of known) allowed = allowed || await isAncestor(worktree, prerequisite, tip);
+  for (const tip of known) allowed = allowed || await isAncestor(worktree, prerequisite, tip, input.deadline);
   if (!allowed) throw new ReturnBundleRefusal("prerequisite", `return bundle prerequisite ${prerequisite.slice(0, 12)} is neither the recorded base, the fetched base tip nor an ancestor of one`);
  }
- const verified = await git(worktree, ["bundle", "verify", bundlePath]);
+ const verified = await git(worktree, ["bundle", "verify", bundlePath], input.deadline);
  if (verified.code !== 0) throw new ReturnBundleRefusal("verify", `git bundle verify failed: ${verified.stderr.trim().slice(0, 300)}`);
 
  const quarantine = `refs/ranger/quarantine/${randomUUID()}`;
@@ -202,12 +209,12 @@ export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ t
    "-c", "fetch.fsckObjects=true",
    "-c", "fetch.recurseSubmodules=false",
    "fetch", "--no-tags", "--no-write-fetch-head", bundlePath, `+HEAD:${quarantine}`,
-  ]);
+  ], input.deadline);
   if (fetched.code !== 0) throw new ReturnBundleRefusal("fetch", `return bundle fetch failed: ${fetched.stderr.trim().slice(0, 300)}`);
-  const tip = await revParse(worktree, quarantine);
+  const tip = await revParse(worktree, quarantine, input.deadline);
   if (tip === null) throw new ReturnBundleRefusal("fetch", "return bundle fetched no commit");
-  if (!await isAncestor(worktree, recordedBase, tip)) throw new ReturnBundleRefusal("base", "return bundle does not descend from the recorded base");
-  const range = await git(worktree, ["log", `--format=%H${FIELD}%an${FIELD}%ae${FIELD}%cn${FIELD}%ce`, tip, ...known.map(sha => `^${sha}`)]);
+  if (!await isAncestor(worktree, recordedBase, tip, input.deadline)) throw new ReturnBundleRefusal("base", "return bundle does not descend from the recorded base");
+  const range = await git(worktree, ["log", `--format=%H${FIELD}%an${FIELD}%ae${FIELD}%cn${FIELD}%ce`, tip, ...known.map(sha => `^${sha}`)], input.deadline);
   if (range.code !== 0) throw new ReturnBundleRefusal("author", "return bundle commit range could not be read");
   for (const line of range.stdout.split("\n").filter(Boolean)) {
    const [sha = "", an, ae, cn, ce] = line.split(FIELD);
@@ -221,8 +228,8 @@ export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ t
  }
 }
 
-async function cleanCheckout(worktree: string, head: string): Promise<boolean> {
- const index = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index.lock"]);
+async function cleanCheckout(worktree: string, head: string, deadline: number): Promise<boolean> {
+ const index = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index.lock"], deadline);
  if (index.code !== 0 || !index.stdout.trim()) return false;
  try {
   await lstat(index.stdout.trimEnd());
@@ -230,13 +237,14 @@ async function cleanCheckout(worktree: string, head: string): Promise<boolean> {
  } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
  }
- return (await dirtyFiles(worktree)).length === 0 && await revParse(worktree, "HEAD") === head;
+ const status = await git(worktree, ["status", "--porcelain"], deadline);
+ return status.code === 0 && !status.stdout && await revParse(worktree, "HEAD", deadline) === head;
 }
 
 export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, opts: RunOptions) => Promise<RunResult> {
- return async (prompt, opts) => {
+ const run = async (prompt: string, opts: RunOptions): Promise<RunResult> => {
   const deadline = Date.now() + Math.min(opts.timeoutMs ?? Infinity, pass.transport.timeoutMs ?? Infinity);
-  if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase)) {
+  if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, deadline)) {
    return { code: 1, stdout: "", stderr: "Reconcile the worker HEAD, index and worktree before submission" };
   }
   if (pass.cacheDir !== undefined) await mkdir(pass.cacheDir, { recursive: true, mode: 0o700 });
@@ -244,8 +252,8 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
   try {
    const sourceBundle = join(scratch, "source.bundle");
    const returnBundle = join(scratch, "out.bundle");
-   await createSourceBundle({ worktree: pass.worktree, base: pass.base, fetchedBaseTip: pass.fetchedBaseTip, outPath: sourceBundle, ...(pass.cacheDir === undefined ? {} : { cacheDir: pass.cacheDir }) });
-   const source = await git(pass.worktree, ["bundle", "list-heads", sourceBundle]);
+   await createSourceBundle({ deadline: pass.guard ? deadline : undefined, worktree: pass.worktree, base: pass.base, fetchedBaseTip: pass.fetchedBaseTip, outPath: sourceBundle, ...(pass.cacheDir === undefined ? {} : { cacheDir: pass.cacheDir }) });
+   const source = await git(pass.worktree, ["bundle", "list-heads", sourceBundle], pass.guard ? deadline : undefined);
    const refs = source.stdout.trim().split("\n");
    if (source.code !== 0 || !refs.includes(`${pass.recordedBase} HEAD`) ||
        (pass.fetchedBaseTip !== null && !refs.includes(`${pass.fetchedBaseTip} refs/remotes/origin/${pass.base}`))) {
@@ -257,8 +265,10 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    if (result.code !== 0) return result;
    const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);
    try {
+    const until = pass.guard ? Math.min(deadline, result.deadlineMs ?? Infinity) : Infinity;
+    if (Date.now() >= until) throw new WorkerDeadline("worker deadline expired before adoption");
     const assertUnmoved = async () => {
-     if (await revParse(pass.worktree, "HEAD") !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+     if (await revParse(pass.worktree, "HEAD", until) !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
      pass.guard?.fence("apply the remote worker result");
     };
     await assertUnmoved();
@@ -267,15 +277,13 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
      throw new ReturnBundleRefusal("apply", "the container reported success and wrote no return bundle");
     }
     if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
-    const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
+    const { tip } = await verifyReturnBundle({ deadline: until, worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
     if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
     const apply = async (guardFd?: number) => {
-     if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
+     if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, until)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
      await assertUnmoved();
-     const timeoutMs = pass.guard ? Math.min(GIT_TIMEOUT_MS, Math.min(deadline, result.deadlineMs ?? Infinity) - Date.now()) : GIT_TIMEOUT_MS;
-     if (timeoutMs <= 0) throw new ReturnBundleRefusal("apply", "worker deadline expired before adoption");
-     const merged = await git(pass.worktree, ["merge", "--ff-only", "--quiet", "--no-stat", tip], timeoutMs, guardFd);
-     if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase)) {
+     const merged = await git(pass.worktree, ["merge", "--ff-only", "--quiet", "--no-stat", tip], until, guardFd);
+     if (pass.guard && !await cleanCheckout(pass.worktree, merged.code === 0 ? tip : pass.recordedBase, until)) {
       throw new ReturnBundleRefusal("apply", "reconcile the worker HEAD, index and worktree after interrupted adoption");
      }
      if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
@@ -290,4 +298,8 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    await rm(scratch, { recursive: true, force: true });
   }
  };
+ return (prompt, opts) => run(prompt, opts).catch((error: unknown) => {
+  if (error instanceof WorkerDeadline) return { code: 1, stdout: "", stderr: error.message };
+  throw error;
+ });
 }

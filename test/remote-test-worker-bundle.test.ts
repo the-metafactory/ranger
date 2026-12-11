@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadConfig, type RangerConfig, type RangerMapConfig } from "../src/config.ts";
 import { Journal } from "../src/journal.ts";
+import * as gitOps from "../src/git-ops.ts";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
 import type { SshRunner } from "../src/remote-test/ssh-client.ts";
@@ -393,6 +394,23 @@ describe("container worker run", () => {
    expect(f.launches()).toBe(2);
    expectCleanAt(f.s, f.s.recorded);
   });
+ });
+
+ test("Git preparation and verification use the remaining pass budget", async () => {
+  const s = scene();
+  const commands = spyOn(gitOps, "safeGit");
+  try {
+   const result = await containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    transport: transport(c => { commit(c, "work"); }),
+    guard: { fence: () => {}, adopt: apply => apply() },
+   })("do it", { timeoutMs: 20_000 });
+   expect(result.code).toBe(0);
+   const calls = commands.mock.calls.filter(([args]) => !args.includes("update-ref"));
+   expect(calls.some(([args]) => args.includes("create"))).toBeTrue();
+   expect(calls.some(([args]) => args.includes("fetch"))).toBeTrue();
+   for (const [, options] of calls) expect(options.timeoutMs).toBeLessThanOrEqual(20_000);
+  } finally { commands.mockRestore(); }
  });
 
  test("a pass that expires in preparation never reaches the SSH transport", async () => {

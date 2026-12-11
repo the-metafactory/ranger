@@ -123,7 +123,7 @@ const NO_SUBMODULE_RECURSION = [
  */
 export async function safeGit(
  args: string[],
- opts: { cwd: string; credential?: GitCredential; canonical?: string; timeoutMs?: number; stdin?: string; guardFd?: number },
+ opts: { cwd: string; credential?: GitCredential; canonical?: string; timeoutMs?: number; stdin?: string; guardFd?: number; processGroup?: boolean },
 ): Promise<RunResult> {
  if (opts.credential !== undefined) {
   assertCredential(opts.credential, `\`git ${args[0]}\``);
@@ -149,6 +149,7 @@ export async function safeGit(
    timeoutMs: opts.timeoutMs ?? 60_000,
    stdin: opts.stdin,
    guardFd: opts.guardFd,
+   processGroup: opts.processGroup,
   },
  );
 }
