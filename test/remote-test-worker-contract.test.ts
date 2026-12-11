@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isolatedContainerFlags } from "../src/remote-test/executor.ts";
 import { isExactPackageSpec } from "../src/remote-test/package-spec.ts";
 import { REMOTE_TEST_LIMITS } from "../src/remote-test/profiles.ts";
@@ -110,6 +112,29 @@ describe("worker image", () => {
  test("the validator CLI exits 1 on a bad spec and 0 on exact ones", () => {
   expect(Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, "@earendil/pi@0.1.2", "@openai/codex@latest"]).exitCode).toBe(1);
   expect(Bun.spawnSync(["bun", PACKAGE_SPEC_SCRIPT, "@earendil/pi@0.1.2", "@openai/codex@0.1.2"]).exitCode).toBe(0);
+ });
+
+ test.each(["aarch64", "x86_64"])("launches the copied tools on %s without global bin links or Node", arch => {
+  const dir = mkdtempSync(join(tmpdir(), "ranger-tools-"));
+  try {
+   const tools = join(dir, "node_modules");
+   const pi = join(tools, "@earendil-works/pi-coding-agent/dist");
+   const codex = join(tools, "@openai/codex-linux-" + (arch === "aarch64" ? "arm64" : "x64"), "vendor", arch + "-unknown-linux-musl/bin");
+   mkdirSync(pi, { recursive: true });
+   mkdirSync(codex, { recursive: true });
+   writeFileSync(join(pi, "cli.js"), "console.log(process.argv[2])");
+   writeFileSync(join(codex, "codex"), '#!/bin/sh\necho "$1"', { mode: 0o755 });
+   const install = definition.split("COPY --from=build /root/.bun/install/global /opt/ranger-worker-tools\n")[1].split("RUN groupadd")[0]
+    .replace(/^RUN /m, "").replaceAll("/opt/ranger-worker-tools", dir).replaceAll("/usr/local/bin", dir).replaceAll("$(uname -m)", arch);
+   expect(Bun.spawnSync(["sh", "-ec", install]).exitCode).toBe(0);
+   for (const tool of ["pi", "codex"]) {
+    const run = Bun.spawnSync(["sh", "-c", '"$0" "one argument"', join(dir, tool)]);
+    expect(run.stdout.toString().trim()).toBe("one argument");
+    expect(run.exitCode).toBe(0);
+   }
+  } finally {
+   rmSync(dir, { recursive: true, force: true });
+  }
  });
 
  test("the definition ends as the non-root user and pins its inputs", () => {

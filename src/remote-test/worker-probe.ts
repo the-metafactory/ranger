@@ -52,7 +52,7 @@ export function probeModelRequest(agent: EgressAgent, input: { baseUrl: string; 
 } {
  const body = agent === "pi"
   ? { model: input.model, messages: [{ role: "user", content: "ping" }], max_tokens: 1 }
-  : { model: input.model, input: "ping", max_output_tokens: 1 };
+  : { model: input.model, input: "ping", max_output_tokens: 16 };
  const path = agent === "pi" ? "/api/v1/chat/completions" : "/v1/responses";
  return { url: `${input.baseUrl}${path}`, init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } };
 }

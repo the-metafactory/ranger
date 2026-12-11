@@ -146,12 +146,12 @@ ${needsNats ? ` let ready = false;
  if (!ready) throw Error("Job-private NATS not ready");` : ''}`;
 }
 
-export function isolatedContainerFlags(budget: ContainerBudget, seconds: number, uid: number, gid: number): string[] {
+export function isolatedContainerFlags(budget: ContainerBudget, seconds: number, uid: number, gid: number, identity: "caller" | "worker" = "caller"): string[] {
  return ["--pid=private", "--ipc=private", "--uts=private", "--cgroupns=private", "--cgroups=enabled",
   `--cpus=${budget.cpuCores}`, `--memory=${budget.memoryBytes}`, `--memory-swap=${budget.memoryBytes}`, `--pids-limit=${budget.pids}`,
   `--timeout=${seconds}`, "--stop-timeout=0", "--restart=no", "--read-only", "--read-only-tmpfs=false",
   "--tmpfs=/tmp:rw,nosuid,nodev,size=67108864,mode=1777", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-  "--userns=keep-id", `--user=${uid}:${gid}`, "--http-proxy=false", "--unsetenv-all", "--env=PATH=/usr/local/bin:/usr/bin:/bin", "--env=HOME=/tmp",
+  identity === "worker" ? `--userns=keep-id:uid=${uid},gid=${gid}` : "--userns=keep-id", `--user=${uid}:${gid}`, "--http-proxy=false", "--unsetenv-all", "--env=PATH=/usr/local/bin:/usr/bin:/bin", "--env=HOME=/tmp",
   "--image-volume=ignore", "--no-healthcheck", "--systemd=false", "--log-driver=none", "--workdir=/tmp"];
 }
 

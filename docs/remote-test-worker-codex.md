@@ -6,7 +6,7 @@
 
 The `ranger_bridge` custom provider uses the Responses API at `http://127.0.0.1:<bridgePort>/v1`. Its `env_key` names `RANGER_CODEX_BRIDGE_KEY`, whose value is the fixed, non-secret `ranger-bridge-placeholder`. It sets `requires_openai_auth=false`.
 
-`containerCodexEnv()` builds a fresh environment with `HOME=/tmp`, `CODEX_HOME=/tmp/.codex` and a fixed image PATH. It contains neither `CODEX_API_KEY` nor `OPENAI_API_KEY` and accepts no host environment. The executor must use this environment without spreading the host environment into it. Its temporary home belongs to the disposable container; no host auth directory is mounted.
+`containerCodexEnv()` builds a fresh environment with `HOME=/tmp`, `CODEX_HOME=/work/.codex` and a fixed image PATH. It contains neither `CODEX_API_KEY` nor `OPENAI_API_KEY` and accepts no host environment. The executor must use this environment without spreading the host environment into it. The launcher creates a private Codex home beside the checkout in the disposable work directory before starting the CLI. It mounts no host authentication directory.
 
 ## Project budget admission
 
