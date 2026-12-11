@@ -6,6 +6,9 @@ import { spawnSync } from "node:child_process";
 import { loadConfig, type RangerConfig, type RangerMapConfig } from "../src/config.ts";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
+import type { SshRunner } from "../src/remote-test/ssh-client.ts";
+import { serveWorker } from "../src/remote-test/worker-receiver.ts";
+import { createSshWorkerTransport, lookupSshWorkerPass } from "../src/remote-test/worker-ssh.ts";
 import { bundlePrerequisites, containerWorkerRun, createSourceBundle, verifyReturnBundle, type ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
 
 const bot = { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" };
@@ -190,8 +193,9 @@ describe("container worker run", () => {
     const c = container(root, sourceBundle);
     saw.push(git(c, ["ls-remote", sourceBundle]));
     work(c);
-    if (code === 0) git(c, ["bundle", "create", returnBundle, `${recordedBase}..HEAD`]);
-    return { code, stdout: code === 0 ? "ok" : "failed", stderr: "", workerHead: git(c, ["rev-parse", "HEAD"]) };
+    const workerHead = git(c, ["rev-parse", "HEAD"]);
+    if (code === 0 && workerHead !== recordedBase) bundle(c, returnBundle, `${recordedBase}..HEAD`);
+    return { code, stdout: code === 0 ? "ok" : "failed", stderr: "", workerHead };
    },
   };
  };
@@ -204,6 +208,83 @@ describe("container worker run", () => {
   expect(git(s.worktree, ["status", "--porcelain"])).toBe("");
   expect(git(s.worktree, ["for-each-ref", "refs/ranger"])).toBe("");
  }
+
+ describe("offline SSH handoff", () => {
+  const target = {
+   executorId: "peer", repository: "github:github.com/example/project", timeoutSeconds: 120,
+   target: "worker@box", remoteCli: "/opt/ranger", remoteConfig: "/private/receiver.json",
+  };
+
+  function peer(work: (cwd: string) => void) {
+   const s = scene();
+   const config = { executorId: target.executorId, repository: target.repository, stateRoot: tmp(), configFile: "/private/worker.json" };
+   const local = transport(work);
+   const worker: ContainerWorkerTransport = { async run(input) {
+    const result = await local.run(input);
+    return { ...result, egress: { upstreamHost: "api.openai.com", requests: 1, bytes: 24, refused: 0 } };
+   } };
+   const serve = (input: AsyncIterable<Uint8Array>) => serveWorker(input, config, worker);
+   const runner: SshRunner = async ({ input }) => ({ code: 0, stdout: JSON.stringify(await serve(input)) });
+   const context = { repository: target.repository, scopeId: "sha256:" + "a".repeat(64), generation: 1, stateRoot: tmp(), runner };
+   const run = (overrides: Partial<typeof context> = {}) => runPass(s, createSshWorkerTransport(target, { ...context, ...overrides }));
+   return { s, context, serve, run, launches: () => local.saw.length };
+  }
+
+  test("fast-forwards only the verified remote tip", async () => {
+   let head = "";
+   const f = peer(c => { head = commit(c, "changed"); });
+   expect((await f.run()).code).toBe(0);
+   expectCleanAt(f.s, head);
+   expect(readFileSync(join(f.s.worktree, "changed"), "utf8")).toBe("changed\n");
+  });
+
+  test("a no-op leaves the original checkout clean", async () => {
+   const f = peer(() => {});
+   expect((await f.run()).code).toBe(0);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  test("an untrusted author fails verification even with a matching receipt", async () => {
+   const f = peer(c => { commit(c, "untrusted", upstream); });
+   const result = await f.run();
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("return bundle refused");
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  test("a dropped reply and duplicate submission recover the original result with one launch", async () => {
+   const f = peer(c => { commit(c, "changed"); });
+   const wire: Uint8Array[] = [];
+   const replay = () => f.serve((async function* () { yield* wire; })());
+   let original: Awaited<ReturnType<typeof replay>> | undefined;
+   const drop: SshRunner = async ({ input }) => {
+    for await (const chunk of input) wire.push(chunk);
+    original = await replay();
+    return { code: 255, stdout: "" };
+   };
+   await expect(f.run({ runner: drop })).rejects.toThrow("No verified worker result");
+   if (!original?.receipt || !original.bundle) throw Error("Expected a changed worker result");
+   await expect(f.run()).rejects.toThrow("unresolved submission");
+   expect(await replay()).toEqual(original);
+   const recovered = await lookupSshWorkerPass(target, f.context, original.receipt.jobId);
+   expect(recovered.receipt).toEqual(original.receipt);
+   expect(recovered.bundle?.toString("base64")).toEqual(original.bundle);
+   expect(f.launches()).toBe(1);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  test("an older generation is refused and cannot replay a stale result", async () => {
+   const f = peer(() => {});
+   expect((await f.run()).code).toBe(0);
+   const saved = readdirSync(f.context.stateRoot).find(name => name.endsWith(".receipt.json"));
+   if (!saved) throw Error("Missing receipt");
+   expect((await f.run({ generation: 2 })).code).toBe(0);
+   await expect(lookupSshWorkerPass(target, f.context, saved.split(".")[0])).rejects.toThrow("stale");
+   await expect(f.run()).rejects.toThrow("refused this request before launch");
+   expect(f.launches()).toBe(2);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+ });
 
  for (const reported of ["missing", "unchanged", "different"]) {
   test(`refuses a real bundle when the reported head is ${reported}`, async () => {
