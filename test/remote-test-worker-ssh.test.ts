@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -212,6 +212,25 @@ test("recovery releases a saved receipt's scope exactly once even when another l
  expect((await late).receipt).toEqual(receipt);
  await expect(transport.run(input)).rejects.toThrow("unresolved submission");
  expect(sends).toBe(2);
+});
+
+test("expiry while saving a request releases its reservation before SSH", async () => {
+ const { context, input } = await fixture();
+ let sends = 0;
+ const runner: SshRunner = async invocation => {
+  sends++;
+  const { request } = await decode(invocation.input);
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ const transport = createSshWorkerTransport(target, { ...context, runner });
+ const now = Date.now();
+ const clock = spyOn(Date, "now").mockReturnValueOnce(now).mockReturnValue(now + input.opts.timeoutMs);
+ try {
+  await expect(transport.run(input)).rejects.toThrow("expired before SSH");
+ } finally { clock.mockRestore(); }
+ expect(sends).toBe(0);
+ expect((await transport.run(input)).code).toBe(0);
+ expect(sends).toBe(1);
 });
 
 test("a definitive abort after reservation but before SSH does not strand the scope", async () => {

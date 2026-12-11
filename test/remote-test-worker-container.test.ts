@@ -1,6 +1,8 @@
 import type { WorkerPassMeasurements } from "../src/remote-test/worker-pass-receipt.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import { BLOCKED_REPORT_FILE } from "../src/blocked-report.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -420,7 +422,7 @@ test("the wrapper times checkout, bridge readiness, execution and return and rea
   };
   let tick = 0;
   await runInNewContext(isolated, {
-   Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
+   fs, Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
    lookup: blocked, connect: blocked, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
    process: { stderr: { write: () => {} }, exit: blocked },
    fetch: async (url: string) => url.startsWith("http://127.0.0.1:") ? { status: 200 } : blocked(),
@@ -449,4 +451,78 @@ test("a remote deadline bounds attach even below the local minimum", async () =>
   return f.launcher(argv, options);
  } });
  expect(ceiling).toBe(23_000);
+});
+
+const ruling = "Need the principal to approve access.\nResume condition: approval recorded.\nGap: ruling security\n";
+
+test("only a successful unchanged worker may return a complete blocked report", async () => {
+ const f = rig();
+ const result = async (blockedReport: string, exitCode = 0, head = RECORDED_BASE) => {
+  f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", head, exitCode, probe: readyProbe(), blockedReport })}`);
+  return f.run();
+ };
+ const accepted = await result(ruling);
+ expect(accepted).toMatchObject({ code: 0, blockedReport: ruling, workerHead: RECORDED_BASE });
+ expect(accepted.stdout).not.toContain("Need the principal");
+ for (const rejected of [
+  await result(""), await result("Missing a resume condition."), await result("é".repeat(8192) + ruling),
+  await result(ruling + "\0"), await result(ruling, 1), await result(ruling, 0, "d".repeat(40)),
+ ]) {
+  expect(rejected.code).not.toBe(0);
+  expect(rejected.blockedReport).toBeUndefined();
+ }
+ writeFileSync(join(f.work, "out.bundle"), "unexpected");
+ expect((await result(ruling)).code).not.toBe(0);
+});
+
+test("the generated wrapper reads only a bounded regular untracked report from an unchanged checkout", async () => {
+ for (const variant of ["valid", "changed", "indexed", "tracked", "dirty", "hardlink", "symlink", "directory", "oversized", "invalid-utf8"]) {
+  const dir = tmp();
+  const path = join(dir, BLOCKED_REPORT_FILE);
+  const other = join(dir, "other");
+  writeFileSync(other, ruling);
+  const source = programFor({ fetchedBaseTip: null }).replace(/^import .*$/gm, "").replaceAll("/work/repo", dir);
+  let launched = false;
+  const block = () => { throw Error("blocked"); };
+  const stream = (s: string) => new Response(s).body;
+  const output = (argv: string[]) => {
+   if (argv[0] === "bun") return "ranger_egress_bridge_ready";
+   if (argv[0] !== "git") {
+    launched = true;
+    if (variant === "hardlink") fs.linkSync(other, path);
+    else if (variant === "symlink") fs.symlinkSync(other, path);
+    else if (variant === "directory") mkdirSync(path);
+    else if (variant === "oversized") writeFileSync(path, "x".repeat(16_385));
+    else if (variant === "invalid-utf8") writeFileSync(path, Buffer.from([255]));
+    else writeFileSync(path, ruling);
+   }
+   if (argv[1] === "rev-parse") return variant === "changed" && launched ? "c".repeat(40) : RECORDED_BASE;
+   if (argv[1] === "ls-files" && variant === "indexed") return BLOCKED_REPORT_FILE;
+   if (argv[1] === "ls-tree" && variant === "tracked") return BLOCKED_REPORT_FILE;
+   if (argv[1] === "status" && variant === "dirty") return " M file";
+   return "";
+  };
+  let report = "";
+  const bun = {
+   file: () => ({ text: async () => "prompt" }),
+   spawn: (argv: string[]) => ({ exited: Promise.resolve(0), kill: () => {}, stderr: stream(""), stdout: stream(output(argv)) }),
+   write: (_stream: unknown, text: string) => { report = text; },
+  };
+  await runInNewContext(source, {
+   fs, Bun: bun, performance, lookup: block, connect: block, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
+   process: { stderr: { write: () => {} }, exit: () => {} },
+   fetch: async (url: string) => url.startsWith("http://127.0.0.1:") ? { status: 200 } : block(),
+  });
+  const outcome = JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length));
+  expect(outcome.status).toBe(variant === "valid" ? "ran" : "infra_failed");
+  expect(outcome.blockedReport).toBe(variant === "valid" ? ruling : undefined);
+ }
+});
+
+test("failed cleanup invalidates a blocked worker result", async () => {
+ const f = rig();
+ f.setMarker(`${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", head: RECORDED_BASE, exitCode: 0, probe: readyProbe(), blockedReport: ruling })}`);
+ const result = await f.run({ launcher: (argv, options) => argv[1] === "rm" ? Promise.resolve({ code: 1, stdout: "" }) : f.launcher(argv, options) });
+ expect(result.code).toBe(1);
+ expect(result.blockedReport).toBeUndefined();
 });

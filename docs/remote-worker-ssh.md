@@ -67,6 +67,8 @@ The coordinator reserves one pending job per node scope. The executor admits one
 3. Compare the private receipt with the saved request. Check job, generation, executor, source and return digests, worker head, exit code and egress counts. The single worker container is limited to two CPU cores, 1.5 GiB and 256 PIDs. `peakMemoryBytes` covers its cgroup only. Measure aggregate usage separately.
 4. Inspect startup, clone, bridge and probe readiness, worker and return-bundle creation times in milliseconds. This path has no separate dependency install. `dependencyMs` is null, as is `returnMs` when no bundle was built. Missing measurements remain unknown. Time SSH transfer and end-to-end latency separately.
 
+For a blocked implementation, the worker leaves HEAD unchanged and writes an uncommitted report. Ranger validates the reason and resume condition and routes the private receipt through the usual prerequisite or ruling workflow. Status output includes `"blocked": true` and omits the report. Treat a stopped SSH client as an uncertain remote outcome.
+
 ## Recover a lost reply
 
 Use the job UUID from the diagnostic or the coordinator’s `<uuid>.request.json` in place of the example below. That private file includes the brief. Pause dispatch for this node before lookup.
@@ -76,7 +78,7 @@ ranger remote-test worker-status --config /private/ranger/target.json \
   --state-root /private/ranger/submissions --job f0e583bb-8123-43fb-b743-4d7c785d20df
 ```
 
-Lookup sends only the saved header. It never starts a worker or applies commits. A verified reply saves `<uuid>.receipt.json` privately and clears the matching reservation. The printed summary omits the executor ID, upstream host, logs and bundle.
+Lookup sends only the saved header. A successful reply can include the entire return bundle, up to 64 MiB before base64 encoding. Ranger verifies the digest before releasing the reservation and discards the bundle after lookup. It never starts a worker or applies commits. A verified reply saves `<uuid>.receipt.json` privately and clears the matching reservation. The printed summary omits the executor ID, upstream host, logs and bundle.
 
 - Exit 0 means the worker reported success. Verify adoption separately. Exit 1 with a receipt means the pass failed.
 - `Worker request refused before launch.` means the executor declined this job. Correct the cause before allowing a new pass.

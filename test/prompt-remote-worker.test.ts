@@ -29,7 +29,7 @@ test("both remote lanes describe the isolated checkout and only return committed
  expect(research).not.toContain("findings branch");
 });
 
-test("remote implementation keeps review boundaries without relying on local-only files or services", () => {
+test("remote implementation reports principal rulings separately from committed work", () => {
  const prompt = assembleImplementPrompt({ ...remote, refusedPark: "Earlier report", review: { round: 2, body: "A reviewer wrote this." } });
  expect(prompt).toContain("unmet precondition");
  expect(prompt).toContain("Do not commit a blocker note");
@@ -37,8 +37,12 @@ test("remote implementation keeps review boundaries without relying on local-onl
  expect(prompt).toContain("Default:");
  expect(prompt).toContain("<review-fixture>");
  expect(prompt).toContain("<refused-park-fixture>");
- expect(prompt).not.toContain(BLOCKED_REPORT_FILE);
- expect(prompt).not.toContain("Gap: ruling");
+ expect(prompt).toContain(BLOCKED_REPORT_FILE);
+ expect(prompt).toContain("Gap: ruling");
+ expect(prompt).toContain("security");
+ expect(prompt).toContain("Resume condition:");
+ expect(prompt).toContain("unchanged HEAD");
+ expect(prompt).not.toContain("Uncommitted reports cannot reach");
  expect(prompt).not.toContain("git lfs pull");
  expect(prompt).not.toContain("this host, as the supervisor does");
  expect(prompt).not.toContain("previous commits are on this branch");
@@ -53,7 +57,7 @@ test("remote test ownership applies to remote CI, probe and merge passes", () =>
   const prompt = assembleImplementPrompt({ ...remote, ...pass, remoteTests: true });
   expect(prompt).toContain("Do not run those commands locally");
   expect(prompt).not.toContain(input.testCommand);
-  expect(prompt).not.toContain(BLOCKED_REPORT_FILE);
+  expect(prompt).toContain(BLOCKED_REPORT_FILE);
   if (pass.baseMerge) expect(prompt).toContain("git merge --no-edit origin/trunk");
  }
 });

@@ -83,7 +83,7 @@ import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { FencedError, type EventKind, type ImplementPhase, type Journal } from "./journal.ts";
 import { assembleImplementPrompt } from "./prompt.ts";
 import { branchDefaults, defaultsFromBody, defaultsSection } from "./defaults.ts";
-import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
+import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
 import {
@@ -251,15 +251,15 @@ function testBackendFor(ctx: ImplementContext): TestBackend {
 }
 export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "worktree" | "commitAuthor" | "workerRun" | "workerTransport">, pass: {
  recordedBase: string; fetchedBaseTip: string | null;
- nodeId?: string; generation?: number; fence?: (action: string) => void; runner?: SshRunner;
+ nodeId?: string; generation?: number; journal?: Pick<Journal, "withGeneration">; fence?: (action: string) => void; runner?: SshRunner;
 }): WorkerRun {
  const selection = ctx.map.workerBackend;
  if (selection === undefined) return ctx.workerRun;
  const author = commitAuthorFor(ctx.config, ctx.map.repo, ctx.commitAuthor);
  if (author === undefined) throw new GitSafetyError("container worker map has no machine commit identity to check the return bundle against");
  if (selection.kind === "ssh") {
-  const { nodeId, generation, fence, runner } = pass;
-  if (!nodeId || generation === undefined || !fence) throw new GitSafetyError("SSH worker requires a fenced node generation");
+  const { nodeId, generation, journal, fence, runner } = pass;
+  if (!nodeId || generation === undefined || !fence || !journal) throw new GitSafetyError("SSH worker requires a fenced node generation");
   const repository = somaRepo(ctx.map.repo);
   const scopeId = workerBundleDigest(Buffer.from(JSON.stringify([repository, ctx.map.root, nodeId])));
   return async (prompt, opts) => {
@@ -267,7 +267,11 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
     const transport = ctx.workerTransport ?? createSshWorkerTransport(await readWorkerSshTarget(selection.configFile), {
      repository, generation, scopeId, runner, fence, stateRoot: selection.stateRoot,
     });
-    return await containerWorkerRun({ worktree: ctx.worktree, base: ctx.map.base, author, transport, ...pass })(prompt, opts);
+    return await containerWorkerRun({
+     worktree: ctx.worktree, base: ctx.map.base, author, transport, fence,
+     recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip,
+     adopt: apply => { journal.withGeneration(nodeId, ctx.map.repo, generation, "apply the remote worker result", apply); },
+    })(prompt, opts);
    } catch (error) {
     return { code: 1, stdout: "", stderr: error instanceof WorkerSubmissionPending || error instanceof WorkerSubmissionRefused ? error.message : "SSH worker failed. Inspect the private target and submission state before retrying." };
    }
@@ -3039,7 +3043,7 @@ async function checkedWorkerPass(
  fenceSpawn();
  const output = workerOutputFor(ctx.substrate);
  const raw = await workerRunFor(ctx, {
-  recordedBase: before, fetchedBaseTip: baseTip, nodeId, generation: ctx.generation,
+  recordedBase: before, fetchedBaseTip: baseTip, nodeId, journal, generation: ctx.generation,
   fence: action => { journal.assertGeneration(nodeId, map.repo, ctx.generation, action); },
  })(prompt, {
   cwd: worktree,
@@ -3078,7 +3082,9 @@ async function checkedWorkerPass(
  if (stopped !== null) throw new ParkSignal(policyBlockedOutcome({ pass, reason: stopped, log }));
  // The worker said the node cannot be done yet: park on its reason, before
  // any commit it made is tested or pushed.
- const blocked = result.code === 0 ? readBlockedReport(worktree) : null;
+ const blocked = result.code !== 0 ? null : result.blockedReport === undefined
+  ? readBlockedReport(worktree)
+  : parseBlockedReport(result.blockedReport);
  const blockerNote = blocked === null ? null : await blockerNoteBranch(worktree, map.base);
  if (blocked !== null && refusesRulingPark(spec, blocked) && blockerNote === null && await headSha(worktree) === before) {
   journal.recordEvent("refused", { nodeId, repo: map.repo, detail: `${pass} parked on a ruling with no class: refused, the build runs once more and takes a default`.slice(0, 400) });

@@ -638,6 +638,13 @@ export class Journal {
   return rows[0].generation;
  }
 
+ withGeneration(nodeId: string, repo: string, generation: number, action: string, fn: () => void): void {
+  this.db.transaction(() => {
+   this.assertGeneration(nodeId, repo, generation, action);
+   fn();
+  }, { behavior: "immediate" });
+ }
+
  /**
   * The fence: throw unless `generation` is still the row's. Called before
   * every outward action (push, PR, review, ready, close, decisions). The

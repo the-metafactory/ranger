@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { safeGit } from "../git-ops.ts";
+import { safeGit, safeGitSync } from "../git-ops.ts";
 import type { EgressAccounting } from "./worker-contract.ts";
 import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
 import type { RunOptions, RunResult } from "../exec.ts";
@@ -36,6 +36,7 @@ export interface ContainerWorkerTransport {
 
 export interface ContainerWorkerPass {
  fence?: (action: string) => void;
+ adopt?: (apply: () => void) => void;
  worktree: string;
  base: string;
  recordedBase: string;
@@ -247,9 +248,20 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
     const { tip } = await verifyReturnBundle({ worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
     if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
-    await assertUnmoved();
-    const merged = await git(pass.worktree, ["merge", "--ff-only", tip]);
-    if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
+    const merge = ["merge", "--ff-only", "--quiet", "--no-stat", tip];
+    const checkMerge = (merged: RunResult) => {
+     if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
+    };
+    if (pass.adopt) {
+     pass.adopt(() => {
+      const head = safeGitSync(["--no-replace-objects", "rev-parse", "--verify", "HEAD"], { cwd: pass.worktree, timeoutMs: 1000 });
+      if (head.code !== 0 || head.stdout.trim() !== pass.recordedBase) throw new ReturnBundleRefusal("apply", "worktree HEAD moved while the container worker ran");
+      checkMerge(safeGitSync(["--no-replace-objects", ...merge], { cwd: pass.worktree, timeoutMs: 3000 }));
+     });
+    } else {
+     await assertUnmoved();
+     checkMerge(await git(pass.worktree, merge));
+    }
     return result;
    } catch (error) {
     return refused(error);

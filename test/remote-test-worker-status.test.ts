@@ -111,3 +111,14 @@ test("worker-status distinguishes a verified refusal from an uncertain request",
  expect(result.stdout).toBe("");
  expect(result.stderr).toContain("Worker status unavailable");
 });
+
+test("worker-status flags a blocked pass without printing its private ruling", async () => {
+ const f = await fixture();
+ const receipt = { ...f.receipt, workerHead: f.request.recordedBase, returnDigest: null,
+  blockedReport: "private-reason\nGap: ruling security\nResume condition: private-decision" };
+ await writeFile(f.replyPath, JSON.stringify({ receipt, bundle: null }));
+ const { status, stdout } = await f.run();
+ expect(status).toBe(0);
+ expect(JSON.parse(stdout)).toMatchObject({ blocked: true });
+ expect(JSON.parse(await readFile(f.receiptPath, "utf8"))).toEqual(receipt);
+});

@@ -176,7 +176,7 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });
    const { code, workerHead, measurements, egress } = pass.receipt;
-   return { code, workerHead: workerHead ?? undefined, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   return { code, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

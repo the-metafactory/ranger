@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadConfig, type RangerConfig, type RangerMapConfig } from "../src/config.ts";
+import { Journal } from "../src/journal.ts";
+import { Database } from "bun:sqlite";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
 import type { SshRunner } from "../src/remote-test/ssh-client.ts";
@@ -224,13 +226,13 @@ describe("container worker run", () => {
    target: "worker@box", remoteCli: "/opt/ranger", remoteConfig: "/private/receiver.json",
   };
 
-  function peer(work: (cwd: string) => void) {
+  function peer(work: (cwd: string) => void, blockedReport?: string) {
    const s = scene();
    const config = { executorId: target.executorId, repository: target.repository, stateRoot: tmp(), configFile: "/private/worker.json" };
    const local = transport(work);
    const worker: ContainerWorkerTransport = { async run(input) {
     const result = await local.run(input);
-    return { ...result, egress: { upstreamHost: "api.openai.com", requests: 1, bytes: 24, refused: 0 } };
+    return { ...result, blockedReport, egress: { upstreamHost: "api.openai.com", requests: 1, bytes: 24, refused: 0 } };
    } };
    const serve = (input: AsyncIterable<Uint8Array>) => serveWorker(input, config, worker);
    const runner: SshRunner = async ({ input }) => ({ code: 0, stdout: JSON.stringify(await serve(input)) });
@@ -254,9 +256,28 @@ describe("container worker run", () => {
    const runner: SshRunner = async input => { remote++; return f.context.runner(input); };
    const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
     recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, nodeId: "7", generation: 3, runner, fence,
+    journal: { withGeneration(node, repo, generation, action, apply) {
+     expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
+     fence(action);
+     apply();
+    } },
    })("do it", {});
    return { run, configFile, calls: () => ({ local, remote }) };
   }
+
+  const ruling = "Access policy unclear\nGap: ruling security\nResume condition: principal decides who may read";
+  test("a remote ruling survives the verified receipt without moving HEAD", async () => {
+   const f = peer(() => {}, ruling);
+   const result = await selected(f).run();
+   expect(result.blockedReport).toBe(ruling);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+  test("a remote ruling cannot accompany a changed HEAD or omit the resume condition", async () => {
+   for (const f of [peer(c => { commit(c, "mixed"); }, ruling), peer(() => {}, "missing resume")]) {
+    expect((await selected(f).run()).code).toBe(1);
+    expectCleanAt(f.s, f.s.recorded);
+   }
+  });
 
   test("a loaded SSH map dispatches one generation and adopts its verified head", async () => {
    let head = "";
@@ -360,6 +381,44 @@ describe("container worker run", () => {
    expectCleanAt(f.s, f.s.recorded);
   });
  });
+
+ for (const replaced of [false, true]) {
+  test(`the generation lock ${replaced ? "rejects a replaced owner" : "covers the Git fast-forward"} at adoption`, async () => {
+   const s = scene();
+   const journal = new Journal(join(s.root, "journal.sqlite"));
+   const other = new Database(journal.path);
+   try {
+    const repo = "example/project";
+    journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
+    const generation = journal.beginGeneration("7", repo);
+    other.run("PRAGMA busy_timeout = 0");
+    const replace = () => other.run("UPDATE workers SET generation = generation + 1");
+    let head = "", adopted = "";
+    const result = await containerWorkerRun({
+     worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+     transport: transport(c => { head = commit(c, "work"); }),
+     fence: action => journal.assertGeneration("7", repo, generation, action),
+     adopt: apply => {
+      if (replaced) replace();
+      journal.withGeneration("7", repo, generation, "apply returned commits", () => {
+       expect(replace).toThrow(/locked|busy/i);
+       apply();
+       adopted = git(s.worktree, ["rev-parse", "HEAD"]);
+      });
+     },
+    })("do it", {});
+    expect(result.code).toBe(replaced ? 1 : 0);
+    if (replaced) expect(result.stderr).toContain("superseded");
+    expect(adopted).toBe(replaced ? "" : head);
+    expectCleanAt(s, replaced ? s.recorded : head);
+    if (!replaced) replace();
+    expect(journal.getWorker("7", repo)?.generation).toBe(generation + 1);
+   } finally {
+    other.close();
+    journal.close();
+   }
+  });
+ }
 
  for (const reported of ["missing", "unchanged", "different"]) {
   test(`refuses a real bundle when the reported head is ${reported}`, async () => {

@@ -13,6 +13,7 @@ export async function workerStatus(options: { config: string; stateRoot: string;
  const { version, jobId, generation, sourceDigest, requestDigest, returnDigest, code, workerHead, measurements } = receipt;
  const { requests, bytes, refused } = receipt.egress;
  return {
+  ...(receipt.blockedReport === undefined ? {} : { blocked: true }),
   version, jobId, generation, sourceDigest, requestDigest, returnDigest, code, workerHead, measurements,
   egress: { requests, bytes, refused },
  };

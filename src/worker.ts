@@ -691,11 +691,13 @@ function refuseLocalFallback(): never {
 
 async function prepareSshWorker(ctx: RunNodeContext, nodeId: string, generation: number, lane: "implement" | "research") {
  const { config, map, journal } = ctx;
- const { checks } = await nodePreflight({ config, map, lane, requiresModel: true, probe: ctx.endpointProbe });
+ const { checks, substrate } = await nodePreflight({ config, map, lane, requiresModel: true, probe: ctx.endpointProbe });
+ if (substrate === undefined) throw new GitSafetyError("SSH preflight selected no substrate");
  const repo = map.repo;
  completeRecoveryChecks(journal, nodeRecoveryScope(repo, nodeId), checks, { nodeId, repo, generation });
- journal.updateWorker(nodeId, repo, { substrate: "codex" });
- journal.recordEvent("worker-start", { nodeId, repo, detail: "substrate codex (SSH worker)" });
+ journal.updateWorker(nodeId, repo, { substrate });
+ journal.recordEvent("worker-start", { nodeId, repo, detail: `substrate ${substrate} (SSH worker)` });
+ return substrate;
 }
 
 /** What every implement session of a node shares; runSession adds the substrate. */
@@ -713,12 +715,12 @@ async function runSession(
 ): Promise<ImplementOutcome> {
  const { journal } = session;
  if (session.map.workerBackend?.kind === "ssh") {
-  await prepareSshWorker(ctx, nodeId, session.generation, "implement");
+  const substrate = await prepareSshWorker(ctx, nodeId, session.generation, "implement");
   return runImplement({
    ...session,
    workerSource: "model",
    workerRun: refuseLocalFallback,
-   substrate: "codex",
+   substrate,
    excludedSubstrates: capped,
   });
  }
@@ -1170,7 +1172,7 @@ async function runResearch(
   });
   const workerRun = workerRunFor(
    { map, config, worktree, commitAuthor: ctx.commitAuthor, workerRun: localRun, workerTransport: ctx.workerTransport },
-   { recordedBase: recovered ?? baseSha, fetchedBaseTip: null, nodeId, generation, fence },
+   { recordedBase: recovered ?? baseSha, fetchedBaseTip: null, nodeId, journal, generation, fence },
   );
 
   // The run-node start check vetted this state against the known-good one.

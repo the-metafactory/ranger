@@ -39,7 +39,7 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
   const bundle = workerHead && workerHead !== recordedBase ? await readBundleSnapshot(returnBundle) : null;
   return { bundle, receipt: {
    version: 1, jobId, generation, executorId, sourceDigest, requestDigest: workerRequestDigest(request),
-   code, workerHead, returnDigest: bundle ? workerBundleDigest(bundle) : null,
+   code, workerHead, ...(code === 0 && result.blockedReport !== undefined ? { blockedReport: result.blockedReport } : {}), returnDigest: bundle ? workerBundleDigest(bundle) : null,
    egress: result.egress,
    measurements: result.measurements ?? { startMs: null, cloneMs: null, dependencyMs: null, workerMs: null, returnMs: null, peakMemoryBytes: null },
   } };

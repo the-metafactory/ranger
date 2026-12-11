@@ -1,3 +1,4 @@
+import { validWorkerReport } from "../blocked-report.ts";
 import { z } from "zod";
 import { NameSchema, RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
 import { EgressAccountingSchema } from "./worker-contract.ts";
@@ -24,11 +25,12 @@ export type WorkerPassBinding = z.infer<typeof BindingSchema>;
 
 export const WorkerPassReceiptSchema = BindingSchema.extend({
  version: z.literal(1),
+ blockedReport: z.string().refine(validWorkerReport).optional(),
  workerHead: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
  code: z.number().int().min(0).max(255),
  egress: EgressAccountingSchema,
  measurements: WorkerPassMeasurementsSchema,
-}).strict().refine(receipt => receipt.code !== 0 || receipt.workerHead !== null, {
+}).strict().refine(receipt => receipt.blockedReport === undefined || (receipt.code === 0 && receipt.returnDigest === null), "Blocked passes require success without a bundle").refine(receipt => receipt.code !== 0 || receipt.workerHead !== null, {
  path: ["workerHead"], message: "A successful worker pass requires a head",
 });
 export type WorkerPassReceipt = z.infer<typeof WorkerPassReceiptSchema>;

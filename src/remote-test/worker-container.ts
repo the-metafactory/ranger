@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import type { RangerConfig, RangerMapConfig } from "../config.ts";
+import { BLOCKED_REPORT_FILE, MAX_REPORT_BYTES, validWorkerReport } from "../blocked-report.ts";
 import { runCmd } from "../exec.ts";
 import { privateOperatorPath } from "./baseline.ts";
 import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
@@ -54,6 +55,7 @@ export interface ContainerWorkerOptions {
 const WorkerOutcomeSchema = z.object({
  status: z.enum(["ran", "infra_failed"]),
  exitCode: z.number().int().min(0).max(255).nullish(),
+ blockedReport: z.string().refine(validWorkerReport).optional(),
  head: z.string().regex(/^[0-9a-f]{40}$/).nullish(),
  reason: z.string().max(512).optional(),
  probe: z.unknown().optional(),
@@ -78,7 +80,7 @@ function workerReport(stdout: string): WorkerReport {
  }
 }
 
-function classifyOutcome(state: EngineState | undefined, stdout: string, stderr: string, attachCode: number, report: WorkerReport): ContainerWorkerTransportResult {
+function classifyOutcome(recordedBase: string, state: EngineState | undefined, stdout: string, stderr: string, attachCode: number, report: WorkerReport): ContainerWorkerTransportResult {
  const reported = report.kind === "reported" ? report.outcome : undefined;
  const metrics = reported?.measurements ? { measurements: reported.measurements } : {};
  if (attachCode !== 0) return { code: 1, stdout: "", ...metrics, stderr: `container engine start exited ${attachCode}` };
@@ -93,6 +95,10 @@ function classifyOutcome(state: EngineState | undefined, stdout: string, stderr:
  if (report.kind === "unreadable") return fail(`container worker printed an unreadable result: ${report.detail}`);
  if (reported === undefined) return fail("container worker printed no result");
  if (egressProbeStatus(reported.probe) !== "ready") return fail("container egress probe is not ready");
+ if (reported.blockedReport !== undefined) {
+  if (reported.exitCode !== 0 || reported.head !== recordedBase) return fail("Blocked report requires an unchanged successful pass");
+  return { code: 0, stdout: "", stderr, ...metrics, workerHead: recordedBase, blockedReport: reported.blockedReport };
+ }
  return { code: reported.exitCode ?? 1, stdout, stderr, ...metrics, ...(typeof reported.head === "string" ? { workerHead: reported.head } : {}) };
 }
 
@@ -151,6 +157,7 @@ export function workerContainerProgram(input: {
  const host = WORKER_EGRESS_UPSTREAMS.codex.host;
  return `import { lookup } from "node:dns/promises";
 import { connect } from "node:net";
+import * as fs from "node:fs";
 const startedAt = ${JSON.stringify(input.startedAt ?? null)};
 const startMs = startedAt === null ? null : Date.now() - startedAt;
 const measurements = {
@@ -178,6 +185,26 @@ const git = async (cwd, args) => {
  if (err) note(err);
  if (code !== 0) throw Error("git " + args[0] + " exited " + code);
  return out.trim();
+};
+const readBlocked = async (head) => {
+ const name = ${JSON.stringify(BLOCKED_REPORT_FILE)};
+ const path = "/work/repo/" + name;
+ const max = ${MAX_REPORT_BYTES};
+ if (await git("/work/repo", ["ls-tree", "--name-only", "HEAD", "--", name])) throw Error("Tracked blocked report");
+ const before = fs.lstatSync(path, { throwIfNoEntry: false });
+ if (!before) return undefined;
+ if (head !== ${JSON.stringify(input.recordedBase)} || !before.isFile() || before.nlink !== 1 ||
+     await git("/work/repo", ["ls-files", "--cached", "--", name]) ||
+     await git("/work/repo", ["status", "--porcelain", "--", ".", ":(exclude)" + name])) throw Error("Invalid or mixed blocked report");
+ const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+ try {
+  const info = fs.fstatSync(fd);
+  if (!info.isFile() || info.nlink !== 1 || info.ino !== before.ino || info.dev !== before.dev ||
+      info.size < 1 || info.size > max) throw Error("Invalid blocked report");
+  const bytes = new Uint8Array(info.size + 1);
+  if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== info.size) throw Error("Blocked report changed");
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, info.size));
+ } finally { fs.closeSync(fd); }
 };
 const probe = async (operation) => { try { await operation(); return { observed: "succeed", detail: null }; } catch (error) { return { observed: "fail", detail: message(error).slice(0, 512) }; } };
 const bridgeReady = async (child) => {
@@ -232,8 +259,10 @@ const run = async () => {
   const [exitCode] = await Promise.all([worker.exited, pipe(worker.stdout, process.stdout), pipe(worker.stderr, process.stderr)]);
   finish("workerMs");
   let head = null;
+  let blockedReport;
   if (exitCode === 0) {
    head = await git("/work/repo", ["rev-parse", "HEAD"]);
+   blockedReport = await readBlocked(head);
    if (head !== ${JSON.stringify(input.recordedBase)}) {
     last = performance.now();
     await git("/work/repo", ["bundle", "create", ${JSON.stringify(containerPath(input.returnFile))}, ${JSON.stringify(`${input.recordedBase}..HEAD`)}]);
@@ -241,7 +270,7 @@ const run = async () => {
    }
   }
   await readPeak();
-  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, probe: { agent: "codex", checks }, measurements }) + "\\n");
+  await say("\\n" + marker + " " + JSON.stringify({ status: "ran", exitCode, head, blockedReport, probe: { agent: "codex", checks }, measurements }) + "\\n");
  } finally { bridge.kill(); }
 };
 run().catch(async (error) => { await fail(message(error)); });
@@ -338,7 +367,11 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     if (report.kind === "reported" && report.outcome.measurements) outcome.measurements = report.outcome.measurements;
     const state = attached.code !== 0 ? undefined :
      (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
-    outcome = classifyOutcome(state, attached.stdout, stderr, attached.code, report);
+    if (report.kind === "reported" && report.outcome.blockedReport !== undefined) {
+     try { await lstat(returnBundle); throw Error("Blocked worker also returned a bundle"); }
+     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    outcome = classifyOutcome(recordedBase, state, attached.stdout, stderr, attached.code, report);
    } catch (error) {
     outcome = { ...outcome, code: 1, stderr: `container worker failed: ${message(error)}` };
    } finally {
@@ -347,7 +380,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await cleanup("proxy shutdown", () => egress.close());
     await cleanup("socket removal", () => rm(socketPath, { force: true }));
    }
-   if (cleanupFailures.length > 0) outcome = { ...outcome, cleanupFailed: true, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
+   if (cleanupFailures.length > 0) outcome = { ...outcome, cleanupFailed: true, blockedReport: undefined, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
    return { ...outcome, egress: egress.accounting() };
   },
  };
