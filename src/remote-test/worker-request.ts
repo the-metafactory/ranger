@@ -13,6 +13,7 @@ const authorField = z.string().min(1).max(256).refine(value =>
 export const WorkerRequestSchema = z.object({
  version: z.literal(1),
  jobId: job.jobId,
+ scopeId: Sha256Schema,
  generation: job.generation,
  executorId: SshEndpointSchema.shape.executorId,
  repository: RepositoryIdSchema,

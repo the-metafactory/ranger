@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -191,16 +191,99 @@ describe("container worker run", () => {
     saw.push(git(c, ["ls-remote", sourceBundle]));
     work(c);
     if (code === 0) git(c, ["bundle", "create", returnBundle, `${recordedBase}..HEAD`]);
-    return { code, stdout: code === 0 ? "ok" : "failed", stderr: "" };
+    return { code, stdout: code === 0 ? "ok" : "failed", stderr: "", workerHead: git(c, ["rev-parse", "HEAD"]) };
    },
   };
  };
 
+ const runPass = (s: ReturnType<typeof scene>, peer: ContainerWorkerTransport) =>
+  containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: peer })("do it", {});
+
+ function expectCleanAt(s: ReturnType<typeof scene>, head: string) {
+  expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(head);
+  expect(git(s.worktree, ["status", "--porcelain"])).toBe("");
+  expect(git(s.worktree, ["for-each-ref", "refs/ranger"])).toBe("");
+ }
+
+ for (const reported of ["missing", "unchanged", "different"]) {
+  test(`refuses a real bundle when the reported head is ${reported}`, async () => {
+   const s = scene();
+   const t = transport(c => { commit(c, "work"); });
+   const result = await runPass(s, { async run(input) {
+    const output = await t.run(input);
+    if (reported === "missing") delete output.workerHead;
+    else output.workerHead = reported === "unchanged" ? s.recorded : s.a;
+    return output;
+   } });
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("worker head");
+   expectCleanAt(s, s.recorded);
+  });
+ }
+
+ test("refuses a no-op report with a bundle that ends at the recorded base", async () => {
+  const s = scene();
+  const result = await runPass(s, { async run(input) {
+   bundle(s.worktree, input.returnBundle, `${s.a}..HEAD`);
+   return { code: 0, workerHead: s.recorded, stdout: "", stderr: "" };
+  } });
+  expect(result.code).toBe(1);
+  expectCleanAt(s, s.recorded);
+ });
+
+ test("never dispatches a source revision different from the recorded base", async () => {
+  const s = scene();
+  const moved = commit(s.worktree, "moved");
+  let dispatched = false;
+  const result = await runPass(s, { async run() {
+   dispatched = true;
+   return { code: 0, workerHead: s.recorded, stdout: "", stderr: "" };
+  } });
+  expect(dispatched).toBe(false);
+  expect(result.code).toBe(1);
+  expectCleanAt(s, moved);
+ });
+
+ test("refuses a no-op if the source head moves while the worker runs", async () => {
+  const s = scene();
+  let moved = "";
+  const result = await runPass(s, { async run() {
+   moved = commit(s.worktree, "moved");
+   return { code: 0, workerHead: s.recorded, stdout: "", stderr: "" };
+  } });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("HEAD moved");
+  expectCleanAt(s, moved);
+ });
+
+ test("refuses a still fast-forwardable HEAD moved during bundle verification", async () => {
+  const s = scene();
+  const path = process.env.PATH;
+  const real = Bun.which("git");
+  if (!real) throw Error("git required");
+  const bin = tmp();
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+case "$*" in
+ *"update-ref -d refs/ranger/quarantine/"*) "${real}" -c core.hooksPath=/dev/null checkout -q --detach HEAD~1 || exit 1 ;;
+esac
+exec "${real}" "$@"
+`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${path}`;
+  try {
+   const result = await runPass(s, transport(c => { commit(c, "work"); }));
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("HEAD moved");
+   expectCleanAt(s, s.a);
+  } finally {
+   if (path === undefined) delete process.env.PATH;
+   else process.env.PATH = path;
+  }
+ });
+
  test("carries the base tip in the source bundle and fast-forwards to the verified tip", async () => {
   const s = scene();
   const t = transport(c => { commit(c, "work"); });
-  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
-  const result = await run("do it", {});
+  const result = await runPass(s, t);
   expect(result.code).toBe(0);
   expect(t.saw[0]).toContain("refs/remotes/origin/main");
   expect(git(s.worktree, ["rev-parse", "HEAD~1"])).toBe(s.recorded);
@@ -209,8 +292,7 @@ describe("container worker run", () => {
  test("a refused bundle fails the pass and leaves the worktree where it was", async () => {
   const s = scene();
   const t = transport(c => { commit(c, "work", upstream); });
-  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
-  const result = await run("do it", {});
+  const result = await runPass(s, t);
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("return bundle refused");
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
@@ -219,8 +301,7 @@ describe("container worker run", () => {
  test("a pass that commits nothing succeeds without a return bundle", async () => {
   const s = scene();
   const t: ContainerWorkerTransport = { async run() { return { code: 0, stdout: "ok", stderr: "", workerHead: s.recorded }; } };
-  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
-  const result = await run("do it", {});
+  const result = await runPass(s, t);
   expect(result.code).toBe(0);
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
  });
@@ -228,8 +309,7 @@ describe("container worker run", () => {
  test("a worker head above the recorded base without a bundle fails the pass", async () => {
   const s = scene();
   const t: ContainerWorkerTransport = { async run() { return { code: 0, stdout: "ok", stderr: "", workerHead: "c".repeat(40) }; } };
-  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
-  const result = await run("do it", {});
+  const result = await runPass(s, t);
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("no return bundle");
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
@@ -238,18 +318,26 @@ describe("container worker run", () => {
  test("a successful transport that writes no return bundle fails the pass", async () => {
   const s = scene();
   const t: ContainerWorkerTransport & { saw: string[] } = { saw: [], async run() { return { code: 0, stdout: "ok", stderr: "" }; } };
-  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
-  const result = await run("do it", {});
+  const result = await runPass(s, t);
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("no return bundle");
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
  });
 
+ test("a dangling symlink cannot substitute for an absent bundle", async () => {
+  const s = scene();
+  const result = await runPass(s, { async run({ returnBundle }) {
+   symlinkSync("absent", returnBundle);
+   return { code: 0, stdout: "", stderr: "", workerHead: s.recorded };
+  } });
+  expect(result.code).toBe(1);
+  expectCleanAt(s, s.recorded);
+ });
+
  test("a directory in place of the return bundle fails the pass", async () => {
   const s = scene();
-  const t: ContainerWorkerTransport & { saw: string[] } = { saw: [], async run({ returnBundle }) { mkdirSync(returnBundle); return { code: 0, stdout: "", stderr: "" }; } };
-  const run = containerWorkerRun({ worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot, transport: t });
-  const result = await run("do it", {});
+  const t: ContainerWorkerTransport & { saw: string[] } = { saw: [], async run({ returnBundle }) { mkdirSync(returnBundle); return { code: 0, stdout: "", stderr: "", workerHead: s.recorded }; } };
+  const result = await runPass(s, t);
   expect(result.code).toBe(1);
   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
  });

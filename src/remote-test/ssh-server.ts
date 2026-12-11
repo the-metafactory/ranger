@@ -111,21 +111,10 @@ async function receive(input: AsyncIterable<Uint8Array>, operatorConfig: unknown
  await privateDirectory(root);
  context.jobsRoot = root;
  context.stage = "header";
- const iterator = input[Symbol.asyncIterator]();
- const parts: Buffer[] = []; let headerBytes = 0, rest = Buffer.alloc(0);
- for (;;) {
-  if (options.signal?.aborted) throw new TaggedReceiverFailure("interrupted", "SSH request interrupted");
-  const next = await iterator.next(); if (next.done) throw new TaggedReceiverFailure("incomplete_header", "Incomplete SSH header");
-  const chunk = Buffer.from(next.value), newline = chunk.indexOf(10);
-  const part = newline < 0 ? chunk : chunk.subarray(0, newline);
-  headerBytes += part.length;
-  if (headerBytes > SSH_LIMITS.headerBytes) throw new TaggedReceiverFailure("header_limit", "SSH header exceeds limit");
-  parts.push(part);
-  if (newline >= 0) { rest = chunk.subarray(newline + 1); break; }
- }
+ const { iterator, rest, header } = await readSshHeader(input, options.signal);
  context.stage = "request";
  let request;
- try { request = SshRequestSchema.parse(JSON.parse(Buffer.concat(parts, headerBytes).toString("utf8"))); }
+ try { request = SshRequestSchema.parse(JSON.parse(header.toString("utf8"))); }
  catch { throw new TaggedReceiverFailure("malformed_request", "Malformed SSH request"); }
  context.operation = request.operation;
  options.onProtocolVersion?.(request.version);
@@ -238,5 +227,20 @@ export async function serveSshResponse(input: AsyncIterable<Uint8Array>, config:
   if (staging) return { version: 3, error: "receiver_failed" };
   if (receipts) return { version: 4, error: "receiver_failed" };
   return { version, error: e instanceof InvalidSshReceipt || e instanceof InvalidStoredRemoteTestReceipt ? "invalid_receipt" : "receiver_failed" };
+ }
+}
+
+export async function readSshHeader(input: AsyncIterable<Uint8Array>, signal?: AbortSignal) {
+ const iterator = input[Symbol.asyncIterator]();
+ const parts: Buffer[] = []; let headerBytes = 0;
+ for (;;) {
+  if (signal?.aborted) throw new TaggedReceiverFailure("interrupted", "SSH request interrupted");
+  const next = await iterator.next(); if (next.done) throw new TaggedReceiverFailure("incomplete_header", "Incomplete SSH header");
+  const chunk = Buffer.from(next.value), newline = chunk.indexOf(10);
+  const part = newline < 0 ? chunk : chunk.subarray(0, newline);
+  headerBytes += part.length;
+  if (headerBytes > SSH_LIMITS.headerBytes) throw new TaggedReceiverFailure("header_limit", "SSH header exceeds limit");
+  if (part.length) parts.push(part);
+  if (newline >= 0) return { iterator, rest: chunk.subarray(newline + 1), header: Buffer.concat(parts, headerBytes) };
  }
 }
