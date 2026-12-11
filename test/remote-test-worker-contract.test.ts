@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isolatedContainerFlags } from "../src/remote-test/executor.ts";
@@ -117,6 +117,7 @@ describe("worker image", () => {
  test.each(["aarch64", "x86_64"])("launches the copied tools on %s without global bin links or Node", arch => {
   const dir = mkdtempSync(join(tmpdir(), "ranger-tools-"));
   try {
+   symlinkSync(process.execPath, join(dir, "bun"));
    const tools = join(dir, "node_modules");
    const pi = join(tools, "@earendil-works/pi-coding-agent/dist");
    const codex = join(tools, "@openai/codex-linux-" + (arch === "aarch64" ? "arm64" : "x64"), "vendor", arch + "-unknown-linux-musl/bin");
@@ -130,7 +131,7 @@ describe("worker image", () => {
     .replace(/^RUN /m, "").replaceAll("/opt/ranger-worker-tools", dir).replaceAll("/usr/local/bin", dir).replaceAll("$(uname -m)", arch);
    expect(Bun.spawnSync(["sh", "-ec", install]).exitCode).toBe(0);
    for (const tool of ["pi", "codex"]) {
-    const run = Bun.spawnSync(["sh", "-c", '"$0" "one argument"', join(dir, tool)]);
+    const run = Bun.spawnSync(["/bin/sh", "-c", '"$0" "one argument"', join(dir, tool)], { env: { PATH: dir } });
     expect(run.stdout.toString().trim()).toBe("one argument");
     expect(run.exitCode).toBe(0);
    }
