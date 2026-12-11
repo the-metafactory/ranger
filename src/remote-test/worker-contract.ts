@@ -11,6 +11,8 @@ export const WORKER_IMAGE_DEFINITION = "ops/worker-image/Containerfile";
 export const WORKER_USER = { uid: 10001, gid: 10001 } as const;
 export const OpenAIProjectIdSchema = z.string().min(6).max(256).regex(/^proj_[a-zA-Z0-9_-]+$/);
 
+export const WorkerTimeoutSchema = z.number().int().min(60).max(7200).default(3600);
+
 const AgentSchema = z.enum(WORKER_AGENTS);
 
 export const WorkerJobSchema = z.object({

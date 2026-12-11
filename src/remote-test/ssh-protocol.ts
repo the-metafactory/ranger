@@ -1,9 +1,17 @@
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { NameSchema, Sha256Schema, type RemoteTestJob, type RemoteTestReceipt } from "./contract.ts";
 
 /** `timeoutSeconds` is the client SSH ceiling; the receiver sizes pending-upload expiry from it. */
 export const SSH_LIMITS = { bundleBytes: 64 * 1024 ** 2, responseBytes: 65_536, headerBytes: 65_536, timeoutSeconds: 900,
  receiptPage: 256, receiptBytes: 16_384 } as const;
+const operatorPath = z.string().max(4096).refine(p => isAbsolute(p) && !p.includes("\0") && !/[\r\n]/.test(p));
+export const SshEndpointSchema = z.object({
+ target: z.string().max(255).regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/),
+ remoteCli: operatorPath, remoteConfig: operatorPath,
+ executorId: NameSchema,
+}).strict();
+
 export const SshRequestSchema = z.discriminatedUnion("operation", [
  z.object({ version: z.union([z.literal(1), z.literal(2)]), operation: z.literal("submit"), job: z.unknown(), bundleBytes: z.number().int().min(1).max(SSH_LIMITS.bundleBytes) }).strict(),
  z.object({ version: z.union([z.literal(1), z.literal(2)]), operation: z.literal("status"), job: z.unknown() }).strict(),

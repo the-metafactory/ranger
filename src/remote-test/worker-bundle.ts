@@ -4,6 +4,8 @@ import { copyFile, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { safeGit } from "../git-ops.ts";
+import type { EgressAccounting } from "./worker-contract.ts";
+import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
 import type { RunOptions, RunResult } from "../exec.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -22,6 +24,8 @@ export class ReturnBundleRefusal extends Error {
 
 export interface ContainerWorkerTransportResult extends RunResult {
  workerHead?: string;
+ egress?: EgressAccounting;
+ measurements?: WorkerPassMeasurements;
 }
 
 export interface ContainerWorkerTransport {

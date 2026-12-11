@@ -1,10 +1,14 @@
+import type { WorkerPassMeasurements } from "../src/remote-test/worker-pass-receipt.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { loadConfig, type RangerConfig } from "../src/config.ts";
+import type { ContainerWorkerTransportResult } from "../src/remote-test/worker-bundle.ts";
+import { startWorkerEgress } from "../src/remote-test/worker-egress.ts";
 import type { ExecutorLauncher } from "../src/remote-test/executor.ts";
-import { createContainerWorkerTransport, workerContainerProgram, WORKER_RESULT_MARKER, type ContainerWorkerSelection } from "../src/remote-test/worker-container.ts";
+import { createContainerWorkerTransport, workerContainerProgram, WORKER_RESULT_MARKER, type ContainerWorkerOptions, type ContainerWorkerSelection } from "../src/remote-test/worker-container.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -27,7 +31,6 @@ interface EngineState { Status?: string; ExitCode?: number; OOMKilled?: boolean 
 
 interface Rig {
  root: string;
- selection: ContainerWorkerSelection;
  calls: string[][];
  work: string;
  setMarker: (marker: string | null) => void;
@@ -36,7 +39,7 @@ interface Rig {
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: () => Promise<{ code: number; stdout: string; stderr: string; workerHead?: string }>;
+ run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress">) => Promise<ContainerWorkerTransportResult>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -87,11 +90,11 @@ function rig(privateConfig: Record<string, unknown> = {}): Rig {
   return { code: 0, stdout: "" };
  };
  const selection: ContainerWorkerSelection = { kind: "container", configFile, stateRoot: join(secrets, "state") };
- const run = () => createContainerWorkerTransport(selection, { config: config(), launcher, now: () => NOW }).run({
+ const run: Rig["run"] = (options) => createContainerWorkerTransport(selection, { config: config(), launcher, now: () => NOW, ...options }).run({
   prompt: "do the node", sourceBundle: join(work, "source.bundle"), returnBundle: join(work, "out.bundle"), base: "main",
   recordedBase: RECORDED_BASE, fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
  });
- return { root, selection, calls, work, launcher, run,
+ return { root, calls, work, launcher, run,
   setMarker: (value) => { marker = value; },
   setStartFailure: (value) => { startFailure = value; },
   setState: (value) => { state = value; },
@@ -123,14 +126,6 @@ describe("container worker program", () => {
   expect(program).toContain(JSON.stringify("a".repeat(40)));
  });
 
- test("the program bundles only a moved head and reports the head it reached", () => {
-  const program = programFor({ fetchedBaseTip: null });
-  const line = program.split("\n").find(candidate => candidate.includes('["bundle", "create"'));
-  expect(line?.trim().startsWith(`if (head !== ${JSON.stringify(RECORDED_BASE)})`)).toBe(true);
-  expect(program).toContain("head = await git(\"/work/repo\", [\"rev-parse\", \"HEAD\"])");
-  expect(program).toContain('{ status: "ran", exitCode, head, probe:');
- });
-
  test("the program materializes the base ref only when the supervisor fetched a tip", () => {
   const build = (fetchedBaseTip: string | null) => programFor({ fetchedBaseTip });
   expect(build("a".repeat(40))).toContain("update-ref");
@@ -160,6 +155,46 @@ describe("container worker transport", () => {
   expect(existsSync(join(f.root, "private", "egress"))).toBe(true);
   expect(f.calls.filter(call => call[1] === "rm")).toHaveLength(1);
   expect(result.workerHead).toBe(RECORDED_BASE);
+ });
+
+ test("accounts only for each pass's forwarded and refused requests even after failure", async () => {
+  const f = rig();
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+  let socket = "";
+  let body = "payload";
+  const startEgress: NonNullable<ContainerWorkerOptions["startEgress"]> = (input) => {
+   socket = input.socketPath;
+   return startWorkerEgress({ ...input, dial: `http://127.0.0.1:${upstream.port}` });
+  };
+  const launcher: ExecutorLauncher = async (argv, options) => {
+   if (argv[1] === "start") {
+    const accepted = await fetch("http://127.0.0.1/v1/responses", { unix: socket, method: "POST", body });
+    expect(await accepted.text()).toBe("ok");
+    const refused = await fetch("http://127.0.0.1/forbidden", { unix: socket });
+    expect(refused.status).toBe(403);
+    await refused.text();
+   }
+   return f.launcher(argv, options);
+  };
+  try {
+   for (const failure of [false, true]) {
+    body = failure ? "second payload" : "payload";
+    f.setStartFailure(failure);
+    const result = await f.run({ startEgress, launcher });
+    expect(result.code).toBe(failure ? 1 : 0);
+    expect(result.egress).toEqual({ upstreamHost: "api.openai.com", requests: 1, bytes: body.length + 2, refused: 1 });
+    expect(JSON.stringify(result)).not.toMatch(/sk-operator-only|payload|forbidden/);
+    expect(existsSync(socket)).toBe(false);
+   }
+  } finally { await upstream.stop(true); }
+ });
+
+ test("preserves accounting when container cleanup fails", async () => {
+  const f = rig();
+  const result = await f.run({ launcher: (argv, options) => argv[1] === "rm" ? Promise.resolve({ code: 1, stdout: "" }) : f.launcher(argv, options) });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("container worker cleanup failed");
+  expect(result.egress).toEqual({ upstreamHost: "api.openai.com", requests: 0, bytes: 0, refused: 0 });
  });
 
  test("fails the pass when the engine start fails", async () => {
@@ -230,10 +265,7 @@ describe("container worker transport", () => {
    if (argv[1] === "create") f.setMounts([{ Type: "bind", Source: "/private/credentials", Destination: "/secret" }, { Type: "tmpfs", Destination: "/tmp" }]);
    return result;
   };
-  const result = await createContainerWorkerTransport(f.selection, { config: config(), launcher, now: () => NOW }).run({
-   prompt: "do it", sourceBundle: join(f.work, "source.bundle"), returnBundle: join(f.work, "out.bundle"), base: "main",
-   recordedBase: "b".repeat(40), fetchedBaseTip: "a".repeat(40), author: { name: "ivy-agent", email: "ivy-agent@users.noreply.github.com" }, opts: {},
-  });
+  const result = await f.run({ launcher });
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("mount policy");
   expect(f.calls.some(call => call[1] === "start")).toBe(false);
@@ -252,6 +284,7 @@ describe("container worker transport", () => {
   const result = await f.run();
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("codex project budget unavailable");
+  expect(result.egress).toBeUndefined();
   expect(f.calls).toEqual([]);
  });
 
@@ -275,4 +308,129 @@ describe("container worker transport", () => {
   const result = await f.run();
   expect(result.code).toBe(2);
  });
+});
+
+function successfulMarker(measurements: WorkerPassMeasurements) {
+ return `${WORKER_RESULT_MARKER} ${JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements })}`;
+}
+
+describe("container measurements", () => {
+ for (const code of [0, 1]) {
+  test(`failed post-run inspection retains measurements without accepting the head (exit ${code})`, async () => {
+   const f = rig();
+   const measurements = { startMs: 2, cloneMs: 4, dependencyMs: null, workerMs: 8, returnMs: null, peakMemoryBytes: 64 };
+   f.setMarker(successfulMarker(measurements));
+   let attached = false;
+   const result = await f.run({ launcher: async (argv, options) => {
+    if (attached && argv[1] === "inspect") return { code, stdout: "invalid" };
+    if (argv[1] === "start") attached = true;
+    return f.launcher(argv, options);
+   } });
+   expect(result).toMatchObject({ code: 1, measurements });
+   expect(result.workerHead).toBeUndefined();
+  });
+ }
+
+ test("transports start, clone, bridge and probe readiness, worker, bundle and container-only peak", async () => {
+  const f = rig();
+  const measurements = { startMs: 10, cloneMs: 20, dependencyMs: null, readinessMs: 30, workerMs: 40, returnMs: 0, peakMemoryBytes: null };
+  f.setMarker(successfulMarker(measurements));
+  expect(await f.run()).toMatchObject({ code: 0, measurements });
+ });
+
+ for (const status of ["infra_failed", "ran"]) {
+  test(`preserves measurements without accepting a ${status} marker after attach failure`, async () => {
+   const f = rig();
+   const measurements = { startMs: 5, cloneMs: 8, dependencyMs: null, workerMs: null, returnMs: null, peakMemoryBytes: 4096 };
+   const marker = { status, exitCode: 0, head: RECORDED_BASE, probe: readyProbe(), measurements };
+   const result = await f.run({ launcher: async (argv, options) => argv[1] === "start"
+    ? { code: 3, stdout: `private log\n${WORKER_RESULT_MARKER} ${JSON.stringify(marker)}\n` }
+    : f.launcher(argv, options) });
+   expect(result).toMatchObject({ code: 1, measurements });
+   expect(result.workerHead).toBeUndefined();
+   expect(result.stderr).toContain("container engine start exited 3");
+   expect(result.stderr).not.toContain("private log");
+  });
+ }
+
+ test("proxy shutdown failure preserves counters, measurements and socket removal without leaking details", async () => {
+  const f = rig();
+  const measurements = { startMs: 10, cloneMs: 5, dependencyMs: null, workerMs: 9, returnMs: 0, peakMemoryBytes: null };
+  f.setMarker(successfulMarker(measurements));
+  const egress = { upstreamHost: "api.openai.com", requests: 1, bytes: 25, refused: 2 };
+  let socket = "";
+  const result = await f.run({ startEgress: async ({ socketPath, credential }) => {
+   socket = socketPath;
+   writeFileSync(socket, "");
+   return { socketPath, accounting: () => egress, close: async () => { throw Error(credential); } };
+  } });
+  expect(result).toMatchObject({ code: 1, measurements, egress });
+  expect(result.stderr).toContain("proxy");
+  expect(result.stderr).not.toContain("sk-operator-only");
+  expect(existsSync(socket)).toBe(false);
+ });
+
+ test("socket removal failure retains accounting and hides private paths", async () => {
+  const f = rig();
+  const egress = { upstreamHost: "api.openai.com", requests: 0, bytes: 0, refused: 1 };
+  const result = await f.run({ startEgress: async ({ socketPath }) => {
+   mkdirSync(socketPath);
+   return { socketPath, accounting: () => egress, close: async () => {} };
+  } });
+  expect(result).toMatchObject({ code: 1, egress });
+  expect(result.stderr).toContain("socket");
+  expect(result.stderr).not.toContain(f.root);
+ });
+
+ test("reported timings never override an engine failure", async () => {
+  const f = rig();
+  const measurements = { startMs: 0, cloneMs: 0, dependencyMs: 0, workerMs: 0, returnMs: 0, peakMemoryBytes: 0 };
+  f.setMarker(successfulMarker(measurements));
+  f.setState({ Status: "exited", ExitCode: 1, OOMKilled: true });
+  expect(await f.run()).toMatchObject({ code: 1 });
+ });
+});
+
+test("the wrapper times checkout, bridge readiness, execution and return and reads only the worker cgroup peak", async () => {
+ const program = programFor({ fetchedBaseTip: null, startedAt: NOW });
+ const isolated = program.replace(/^import .*$/gm, "");
+ const blocked = () => { throw Error("blocked"); };
+ const read = (s: string) => new Response(s).body;
+ for (const peak of ["12345", "0", "", "unavailable"]) {
+  const changed = peak === "12345";
+  let head = RECORDED_BASE;
+  let bundles = 0;
+  const output = (cmd: string, action: string) => {
+   if (cmd === "bun") return "ranger_egress_bridge_ready";
+   if (cmd !== "git") {
+    if (changed) head = "c".repeat(40);
+    return "";
+   }
+   if (action === "bundle") bundles++;
+   return action === "rev-parse" ? head : "";
+  };
+  let report = "";
+  const bun = {
+   file: (path: string) => ({ text: async () => path === "/sys/fs/cgroup/memory.peak" ? peak : "prompt" }),
+   spawn: ([cmd, action]: string[]) => ({
+    exited: Promise.resolve(0), kill: () => {}, stderr: read(""),
+    stdout: read(output(cmd, action)),
+   }),
+   write: (_stream: unknown, text: string) => { report = text; },
+  };
+  let tick = 0;
+  await runInNewContext(isolated, {
+   Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
+   lookup: blocked, connect: blocked, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
+   process: { stderr: { write: () => {} }, exit: blocked },
+   fetch: async (url: string) => url.startsWith("http://127.0.0.1:") ? { status: 200 } : blocked(),
+  });
+  const result = JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length));
+  expect(result.head).toBe(changed ? "c".repeat(40) : RECORDED_BASE);
+  expect(bundles).toBe(changed ? 1 : 0);
+  expect(result.measurements).toEqual({
+   startMs: 5, cloneMs: 10, dependencyMs: null, readinessMs: 10, workerMs: 10, returnMs: changed ? 10 : null,
+   peakMemoryBytes: /^\d+$/.test(peak) ? Number(peak) : null,
+  });
+ }
 });
