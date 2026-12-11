@@ -32,7 +32,7 @@ const WORKTREE_PRIMITIVES = [
 const CANONICAL_BASE_FAST_FORWARD = '["merge", "--ff-only", `origin/${base}`]';
 const SAVED_CHECKPOINT_RECOVERY = '["merge", "--ff-only", target]';
 const PROBE_BRANCH_FAST_FORWARD = '["merge", "--ff-only", remote]';
-const VERIFIED_RETURN_BUNDLE_FAST_FORWARD = '["merge", "--ff-only", tip]';
+const VERIFIED_RETURN_BUNDLE_FAST_FORWARD = '["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "--no-stat", tip]';
 
 const ALLOWED_CALLS: Record<string, string[]> = {
  "git-ops.ts": [CANONICAL_BASE_FAST_FORWARD, PROBE_BRANCH_FAST_FORWARD],
@@ -61,6 +61,8 @@ describe("prepareWorktree owns every move of a node worktree to a head or the ba
 
  test("the guard fails on a caller outside the owner", () => {
   const owner = "async function machineMerge(ctx) {\n return git([\"merge\"]);\n}\n";
+  expect(violations("remote-test/worker-bundle.ts", '["merge", "--ff-only", tip]')).toHaveLength(2);
+  expect(violations("remote-test/worker-bundle.ts", VERIFIED_RETURN_BUNDLE_FAST_FORWARD.repeat(2))).toHaveLength(2);
   expect(violations("implement.ts", owner)).toEqual([]);
   expect(violations("implement.ts", `${owner}async function rogue(ctx) {\n await machineMerge(ctx);\n}\n`)).toEqual(["implement.ts: \\bmachineMerge\\("]);
   expect(violations("worker.ts", `await safeGit(["reset", "--ff-only"]);\n`)).toEqual([`worker.ts: "--ff-only"`]);

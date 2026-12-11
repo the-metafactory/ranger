@@ -71,7 +71,7 @@ export async function prepareContainerCodexWorker(options: {
  bridgePort: number;
  readBudget: () => Promise<unknown>;
  maxAgeMs: number;
- now?: number;
+ now?: number | (() => number);
 }): Promise<ContainerCodexPrepared> {
  let budget: unknown;
  try {
@@ -81,7 +81,7 @@ export async function prepareContainerCodexWorker(options: {
  }
  const eligibility = codexContainerEligibility(budget, {
   projectId: options.projectId,
-  now: options.now ?? Date.now(),
+  now: typeof options.now === "function" ? options.now() : options.now ?? Date.now(),
   maxAgeMs: options.maxAgeMs,
  });
  if (eligibility.kind === "ineligible") return eligibility;

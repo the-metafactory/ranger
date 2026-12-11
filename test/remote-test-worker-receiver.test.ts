@@ -105,3 +105,25 @@ test("a deadline refusal persists across exact lookup and another job can run", 
  expect(f.count()).toBe(0);
  expect(await f.run({ jobId: randomUUID() })).toHaveProperty("receipt");
 });
+
+test("a blocked pass returns an ordinary v1 failure unless the exact request opted into the report", async () => {
+ const blockedReport = "Need a ruling.\nGap: ruling security\nResume condition: permitted.";
+ for (const accepts of [false, true]) {
+  const f = await fixture();
+  const options = accepts ? { acceptsBlockedReport: true } : {};
+  const reply = await f.run(options, undefined, { async run(input) {
+   const result = await f.transport.run(input);
+   await rm(input.returnBundle);
+   return { ...result, workerHead: f.request.recordedBase, blockedReport };
+  } });
+  expect(reply.bundle).toBeNull();
+  if (accepts) expect(reply.receipt).toMatchObject({ code: 0, blockedReport, workerHead: f.request.recordedBase });
+  else {
+   expect(reply.receipt).toMatchObject({ code: 1, workerHead: null, returnDigest: null });
+   expect(reply.receipt).not.toHaveProperty("blockedReport");
+  }
+  expect(await f.run(options, Buffer.alloc(0))).toEqual(reply);
+  await expect(f.run(accepts ? {} : { acceptsBlockedReport: true }, Buffer.alloc(0))).rejects.toThrow();
+  expect(f.count()).toBe(1);
+ }
+});

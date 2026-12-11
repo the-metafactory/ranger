@@ -1,5 +1,9 @@
 import { conflictResume, promotedConflictReason, type ResumeReason } from "./resume-priority.ts";
-import { randomUUID } from "node:crypto";
+import { dlopen, read } from "bun:ffi";
+import { constants } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants as flags, mkdirSync, openSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { journalKeyFor } from "./forge-ref.ts";
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { openDb, openDbReadOnly, type RangerDb } from "./store/db.ts";
@@ -91,6 +95,29 @@ export interface WorkerRow {
 export type WorkerPatch = Partial<
  Omit<WorkerRow, "nodeId" | "repo" | "root" | "generation">
 >;
+
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+
+function loadFlock() {
+ const darwin = process.platform === "darwin";
+ if (!darwin && process.platform !== "linux") throw new Error("Generation locks require macOS or Linux");
+ const errno = { args: [], returns: "ptr" } as const;
+ const { symbols } = dlopen(darwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+  flock: { args: ["int", "int"], returns: "int" },
+  ...(darwin ? { __error: errno } : { __errno_location: errno }),
+ });
+ return (fd: number): boolean => {
+  const address = "__error" in symbols ? symbols.__error() : symbols.__errno_location();
+  if (!address) throw new Error("Unable to read flock errno");
+  if (symbols.flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
+  const error = read.i32(address);
+  if (error === constants.errno.EAGAIN) return false;
+  throw new Error(`Generation lock failed (errno ${error})`);
+ };
+}
+
+let tryFlock: ReturnType<typeof loadFlock> | undefined;
 
 /**
  * Thrown when a supervisor's generation is no longer the row's — a newer
@@ -417,6 +444,8 @@ export class Journal {
  }
 
  reserveWorker(row: WorkerRow, patch: WorkerPatch = {}, at = new Date()): number | null {
+  using lock = this.lockGeneration(row.nodeId, row.repo);
+  if (!lock) return null;
   const reserved = this.db.update(workers).set({ ...patch, status: "claimed", pid: null, workerPgid: patch.workerPgid === undefined ? row.workerPgid : patch.workerPgid,
    startedAt: at.toISOString(), finishedAt: null, generation: sql`${workers.generation} + 1` })
    .where(and(eq(workers.nodeId, row.nodeId), eq(workers.repo, row.repo),
@@ -428,12 +457,16 @@ export class Journal {
  }
 
  updateReservation(nodeId: string, repo: string, generation: number, patch: WorkerPatch): boolean {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) return false;
   return this.db.update(workers).set(patch).where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo),
    eq(workers.generation, generation), eq(workers.status, "claimed"), isNull(workers.pid)))
    .returning({ nodeId: workers.nodeId }).all().length > 0;
  }
 
  adoptReservation(nodeId: string, repo: string, generation: number, pid: number): void {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
   const adopted = this.db.update(workers).set({ status: "running", pid })
    .where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo), eq(workers.generation, generation),
     or(and(eq(workers.status, "claimed"), or(isNull(workers.pid), eq(workers.pid, pid))),
@@ -446,6 +479,7 @@ export class Journal {
  private readonly closeDb: () => void;
  /** The sqlite file path — callers derive sibling lock/state dirs from it. */
  readonly path: string;
+ private readonly generationPath: string;
 
  constructor(
   path: string,
@@ -458,8 +492,11 @@ export class Journal {
   // Under test, the live journal is out of reach (node #66).
   assertNotLiveJournalUnderTest(expandHome(path));
   this.path = path;
-  const connection = opened ?? openDb(path, sqlite => seedLegacyRoots(sqlite, maps, legacyMapRoots));
+  const connection = opened ?? openDb(path, sqlite => { seedLegacyRoots(sqlite, maps, legacyMapRoots); });
   this.db = connection.db;
+  const main = this.db.all<{ name: string; file: string }>(sql`PRAGMA database_list`).find(row => row.name === "main");
+  if (!main) throw Error("Journal has no main database");
+  this.generationPath = main.file;
   this.closeDb = connection.close;
  }
 
@@ -572,6 +609,8 @@ export class Journal {
  }
 
  requestStop(nodeId: string, repo: string, generation: number, outcome: string, at: Date): boolean {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) return false;
   return this.db.transaction(() => {
    const rows = this.db.update(workers)
     .set({ status: "stop-requested", outcome, finishedAt: at.toISOString() })
@@ -624,6 +663,8 @@ export class Journal {
   * run-node start calls this once; the row must exist (the claim made it).
   */
  beginGeneration(nodeId: string, repo: string): number {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
   const rows = this.db
    .update(workers)
    .set({ generation: sql`${workers.generation} + 1` })
@@ -636,6 +677,37 @@ export class Journal {
    );
   }
   return rows[0].generation;
+ }
+
+ private readonly memoryGuards = new Set<string>();
+
+ private lockGeneration(nodeId: string, repo: string): (Disposable & { fd?: number }) | null {
+  const key = JSON.stringify([repo, nodeId]);
+  if (this.generationPath === "") {
+   if (this.memoryGuards.has(key)) return null;
+   this.memoryGuards.add(key);
+   return { [Symbol.dispose]: () => { this.memoryGuards.delete(key); } };
+  }
+  const dir = realpathSync(this.generationPath) + ".generations";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, createHash("sha256").update(key).digest("hex"));
+  const fd = openSync(file, flags.O_RDWR | flags.O_CREAT | flags.O_NOFOLLOW, 0o600);
+  try {
+   tryFlock ??= loadFlock();
+   if (tryFlock(fd)) return { fd, [Symbol.dispose]: () => { closeSync(fd); } };
+  } catch (error) {
+   closeSync(fd);
+   throw error;
+  }
+  closeSync(fd);
+  return null;
+ }
+
+ async withGeneration(nodeId: string, repo: string, generation: number, action: string, fn: (fd?: number) => Promise<void>): Promise<void> {
+  using lock = this.lockGeneration(nodeId, repo);
+  if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
+  this.assertGeneration(nodeId, repo, generation, action);
+  await fn(lock.fd);
  }
 
  /**

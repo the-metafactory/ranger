@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadConfig, type RangerConfig, type RangerMapConfig } from "../src/config.ts";
+import { Journal } from "../src/journal.ts";
+import * as gitOps from "../src/git-ops.ts";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
 import type { SshRunner } from "../src/remote-test/ssh-client.ts";
@@ -33,6 +35,15 @@ function commit(cwd: string, file: string, who = bot, overrides: Record<string, 
  return git(cwd, ["rev-parse", "HEAD"]);
 }
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "bundle-test-")); roots.push(d); return d; };
+
+function loaded(extra: string, repo = "acme/widgets"): { config: RangerConfig; map: RangerMapConfig } {
+ const dir = tmp();
+ writeFileSync(join(dir, "ranger.yaml"), `bot:\n  identity: ivy-agent\nmaps:\n  - repo: ${repo}\n    root: 1\n${extra}`);
+ const { config } = loadConfig(join(dir, "ranger.yaml"), {});
+ const map = config.maps[0];
+ if (map === undefined) throw Error("fixture map is missing");
+ return { config, map };
+}
 
 function scene() {
  const root = tmp();
@@ -215,13 +226,13 @@ describe("container worker run", () => {
    target: "worker@box", remoteCli: "/opt/ranger", remoteConfig: "/private/receiver.json",
   };
 
-  function peer(work: (cwd: string) => void) {
+  function peer(work: (cwd: string) => void, blockedReport?: string) {
    const s = scene();
    const config = { executorId: target.executorId, repository: target.repository, stateRoot: tmp(), configFile: "/private/worker.json" };
    const local = transport(work);
    const worker: ContainerWorkerTransport = { async run(input) {
     const result = await local.run(input);
-    return { ...result, egress: { upstreamHost: "api.openai.com", requests: 1, bytes: 24, refused: 0 } };
+    return { ...result, blockedReport, egress: { upstreamHost: "api.openai.com", requests: 1, bytes: 24, refused: 0 } };
    } };
    const serve = (input: AsyncIterable<Uint8Array>) => serveWorker(input, config, worker);
    const runner: SshRunner = async ({ input }) => ({ code: 0, stdout: JSON.stringify(await serve(input)) });
@@ -229,6 +240,141 @@ describe("container worker run", () => {
    const run = (overrides: Partial<typeof context> = {}) => runPass(s, createSshWorkerTransport(target, { ...context, ...overrides }));
    return { s, context, serve, run, launches: () => local.saw.length };
   }
+
+  function selected(f: ReturnType<typeof peer>, repository = target.repository, lane: "implement" | "research" = "implement") {
+   const configFile = join(tmp(), "target.json");
+   writeFileSync(configFile, JSON.stringify({ ...target, repository }), { mode: 0o600 });
+   const { config, map } = loaded(`    workerBackend:
+      kind: ssh
+      configFile: ${configFile}
+      stateRoot: ${f.context.stateRoot}
+`, "example/project");
+   let local = 0, remote = 0;
+   const ctx = { config, map, worktree: f.s.worktree, commitAuthor: bot,
+    workerRun: async () => { local++; return { code: 0, stdout: "", stderr: "" }; },
+   };
+   const runner: SshRunner = async input => { remote++; return f.context.runner(input); };
+   const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
+    recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, runner, sshFence: { nodeId: "7", generation: 3, fence, lane,
+    journal: { withGeneration(node, repo, generation, action, apply) {
+     expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
+     fence(action);
+     return apply();
+    } } },
+   })("do it", {});
+   return { run, configFile, calls: () => ({ local, remote }) };
+  }
+
+  for (const path of ["partial", "staged", "index.lock"]) {
+   test(`an interrupted checkout with ${path} prevents SSH resubmission`, async () => {
+    const f = peer(() => {});
+    const map = selected(f);
+    const cwd = f.s.worktree;
+    const file = path === "index.lock" ? git(cwd, ["rev-parse", "--absolute-git-dir"]) + "/index.lock" : join(cwd, path);
+    writeFileSync(file, "partial");
+    if (path === "staged") git(cwd, ["add", path]);
+    expect((await map.run()).code).toBe(1);
+    expect(map.calls()).toEqual({ local: 0, remote: 0 });
+    expect(readFileSync(file, "utf8")).toBe("partial");
+   });
+  }
+
+  test("SSH adoption preserves ignored coordinator files", async () => {
+   const f = peer(c => { commit(c, ".env"); });
+   writeFileSync(join(f.s.worktree, ".git", "info", "exclude"), ".env\n");
+   writeFileSync(join(f.s.worktree, ".env"), "local");
+   const result = await selected(f).run();
+   expect(readFileSync(join(f.s.worktree, ".env"), "utf8")).toBe("local");
+   expect(result.code).toBe(1);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  for (const extra of [true, false]) {
+   test(`SSH research enforces findings-only adoption (extra file: ${extra})`, async () => {
+    let head = "";
+    const f = peer(c => {
+     if (extra) commit(c, "out-of-scope");
+     head = commit(c, "findings.md");
+    });
+    const result = await selected(f, target.repository, "research").run();
+    expect(result.code).toBe(extra ? 1 : 0);
+    expectCleanAt(f.s, extra ? f.s.recorded : head);
+   });
+  }
+
+  test("an elapsed deadline after fast-forward still allows adoption readback", async () => {
+   let head = "";
+   const f = peer(c => { head = commit(c, "work"); });
+   const original = gitOps.safeGit;
+   const clock = spyOn(Date, "now");
+   const calls = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+    const result = await original(args, options);
+    if (args.includes("--ff-only") && result.code === 0) clock.mockReturnValue(Date.now() + 600_000);
+    return result;
+   });
+   try {
+    expect((await selected(f).run()).code).toBe(0);
+    expectCleanAt(f.s, head);
+   } finally { calls.mockRestore(); clock.mockRestore(); }
+  });
+
+  const ruling = "Access policy unclear\nGap: ruling security\nResume condition: principal decides who may read";
+  test("a remote ruling survives the verified receipt without moving HEAD", async () => {
+   const f = peer(() => {}, ruling);
+   const result = await selected(f).run();
+   expect(result.blockedReport).toBe(ruling);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+  test("a remote ruling cannot accompany a changed HEAD or omit the resume condition", async () => {
+   for (const f of [peer(c => { commit(c, "mixed"); }, ruling), peer(() => {}, "missing resume")]) {
+    expect((await selected(f).run()).code).toBe(1);
+    expectCleanAt(f.s, f.s.recorded);
+   }
+  });
+
+  test("a loaded SSH map dispatches one generation and adopts its verified head", async () => {
+   let head = "";
+   const f = peer(c => { head = commit(c, "remote-change"); });
+   const map = selected(f);
+   expect((await map.run()).code).toBe(0);
+   expect(map.calls()).toEqual({ local: 0, remote: 1 });
+   expect(f.launches()).toBe(1);
+   expectCleanAt(f.s, head);
+   const saved = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
+   expect(saved).toHaveLength(1);
+   const request = JSON.parse(readFileSync(join(f.context.stateRoot, saved[0]), "utf8")) as unknown;
+   expect(request).toMatchObject({
+    scopeId: expect.stringMatching(/^sha256:[0-9a-f]{64}$/), generation: 3,
+    repository: target.repository, recordedBase: f.s.recorded,
+   });
+  });
+
+  test("a loaded SSH map keeps private configuration errors out of worker diagnostics", async () => {
+   const map = selected(peer(() => {}));
+   writeFileSync(map.configFile, JSON.stringify({ ...target, "private-setting": true }));
+   const result = await map.run();
+   expect(result.code).toBe(1);
+   expect(result.stderr).not.toContain("private-setting");
+   expect(map.calls()).toEqual({ local: 0, remote: 0 });
+  });
+
+  test("a loaded SSH map refuses another repository before local or remote execution", async () => {
+   const f = peer(() => {});
+   const map = selected(f, "github:github.com/example/other");
+   expect((await map.run()).code).toBe(1);
+   expect(map.calls()).toEqual({ local: 0, remote: 0 });
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  test("a loaded SSH map rejects a superseded generation before adopting returned commits", async () => {
+   const f = peer(c => { commit(c, "late"); });
+   const map = selected(f);
+   const result = await map.run(action => { if (f.launches() > 0) throw Error(`superseded during ${action}`); });
+   expect(result.code).toBe(1);
+   expect(map.calls()).toEqual({ local: 0, remote: 1 });
+   expect(f.launches()).toBe(1);
+   expectCleanAt(f.s, f.s.recorded);
+  });
 
   test("fast-forwards only the verified remote tip", async () => {
    let head = "";
@@ -288,6 +434,136 @@ describe("container worker run", () => {
    expectCleanAt(f.s, f.s.recorded);
   });
  });
+
+ test("a readback deadline exception requires reconciliation after a merge attempt", async () => {
+  const s = scene();
+  const original = gitOps.safeGit;
+  const clock = spyOn(Date, "now");
+  let merged = false;
+  const calls = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+   const result = await original(args, options);
+   if (merged) clock.mockReturnValue(Date.now() + 60_000);
+   if (args.includes("--ff-only")) merged = true;
+   return result;
+  });
+  try {
+   const result = await containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    transport: transport(c => { commit(c, "work"); }),
+    guard: { fence: () => {}, adopt: apply => apply() },
+   })("do it", {});
+   expect(merged).toBeTrue();
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("reconcile the worker HEAD");
+  } finally { calls.mockRestore(); clock.mockRestore(); }
+ });
+
+ test("a timed out merge with a partial checkout requires reconciliation", async () => {
+  const s = scene();
+  const original = gitOps.safeGit;
+  const clock = spyOn(Date, "now");
+  const calls = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+   if (!args.includes("--ff-only")) return original(args, options);
+   writeFileSync(join(s.worktree, "b"), "partially updated");
+   clock.mockReturnValue(Date.now() + 60_000);
+   return { code: -1, stdout: "", stderr: "", timedOut: true };
+  });
+  try {
+   const result = await containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    transport: transport(c => { commit(c, "work"); }),
+    guard: { fence: () => {}, adopt: apply => apply() },
+   })("do it", { timeoutMs: 20_000 });
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("reconcile the worker HEAD");
+   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
+  } finally { calls.mockRestore(); clock.mockRestore(); }
+ });
+
+ test("Git preparation and verification use the remaining pass budget", async () => {
+  const s = scene();
+  const commands = spyOn(gitOps, "safeGit");
+  try {
+   const result = await containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    transport: transport(c => { commit(c, "work"); }),
+    guard: { fence: () => {}, adopt: apply => apply() },
+   })("do it", { timeoutMs: 20_000 });
+   expect(result.code).toBe(0);
+   const calls = commands.mock.calls.filter(([args]) => !args.includes("update-ref"));
+   expect(calls.some(([args]) => args.includes("create"))).toBeTrue();
+   expect(calls.some(([args]) => args.includes("fetch"))).toBeTrue();
+   const merge = calls.findIndex(([args]) => args.includes("--ff-only"));
+   expect(merge).toBeGreaterThan(0);
+   for (const [, options] of calls.slice(0, merge + 1)) expect(options.timeoutMs).toBeLessThanOrEqual(20_000);
+   const readback = calls.slice(merge + 1);
+   expect(readback.some(([args]) => args.includes("status"))).toBeTrue();
+   for (const [, options] of readback) expect(options.timeoutMs).toBeLessThanOrEqual(30_000);
+  } finally { commands.mockRestore(); }
+ });
+
+ test("a pass that expires in preparation never reaches the SSH transport", async () => {
+  const s = scene();
+  const peer = transport(() => {});
+  const result = await containerWorkerRun({
+   worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+   transport: peer, guard: { fence: () => {}, adopt: apply => apply() },
+  })("do it", { timeoutMs: 1 });
+  expect(result.code).toBe(1);
+  expect(peer.saw).toHaveLength(0);
+ });
+
+ test("adoption stops before merging when the pass has exhausted its deadline", async () => {
+  const s = scene();
+  const peer = transport(c => { commit(c, "late"); });
+  const result = await containerWorkerRun({
+   worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+   transport: { async run(input) { return { ...await peer.run(input), deadlineMs: Date.now() - 1 }; } },
+   guard: { fence: () => {}, adopt: apply => apply() },
+  })("do it", {});
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("deadline expired before adoption");
+  expectCleanAt(s, s.recorded);
+ });
+
+ for (const replaced of [false, true]) {
+  test(`the generation lock ${replaced ? "rejects a replaced owner" : "covers the Git fast-forward"} at adoption`, async () => {
+   const s = scene();
+   const journal = new Journal(join(s.root, "journal.sqlite"));
+   const other = new Journal(journal.path);
+   try {
+    const repo = "example/project";
+    journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
+    const generation = journal.beginGeneration("7", repo);
+    const replace = () => other.beginGeneration("7", repo);
+    let head = "", adopted = "";
+    const result = await containerWorkerRun({
+     worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+     transport: transport(c => { head = commit(c, "work"); }),
+     guard: { fence: action => { journal.assertGeneration("7", repo, generation, action); },
+     adopt: apply => {
+      if (replaced) replace();
+      return journal.withGeneration("7", repo, generation, "apply returned commits", async () => {
+       expect(replace).toThrow();
+       other.upsertWorker({ nodeId: "8", repo, root: 1, status: "running" });
+       expect(other.beginGeneration("8", repo)).toBe(1);
+       await apply();
+       adopted = git(s.worktree, ["rev-parse", "HEAD"]);
+      });
+     } },
+    })("do it", {});
+    expect(result.code).toBe(replaced ? 1 : 0);
+    if (replaced) expect(result.stderr).toContain("superseded");
+    expect(adopted).toBe(replaced ? "" : head);
+    expectCleanAt(s, replaced ? s.recorded : head);
+    if (!replaced) replace();
+    expect(journal.getWorker("7", repo)?.generation).toBe(generation + 1);
+   } finally {
+    other.close();
+    journal.close();
+   }
+  });
+ }
 
  for (const reported of ["missing", "unchanged", "different"]) {
   test(`refuses a real bundle when the reported head is ${reported}`, async () => {
@@ -429,14 +705,6 @@ exec "${real}" "$@"
 
 describe("worker backend selection", () => {
  const local = async () => ({ code: 0, stdout: "", stderr: "" });
- function loaded(extra: string): { config: RangerConfig; map: RangerMapConfig } {
-  const dir = tmp();
-  writeFileSync(join(dir, "ranger.yaml"), `bot:\n  identity: ivy-agent\nmaps:\n  - repo: acme/widgets\n    root: 1\n${extra}`);
-  const { config } = loadConfig(join(dir, "ranger.yaml"), {});
-  const map = config.maps[0];
-  if (map === undefined) throw Error("fixture map is missing");
-  return { config, map };
- }
  const pass = { recordedBase: "a".repeat(40), fetchedBaseTip: null };
 
  test("defaults to the local worker", () => {

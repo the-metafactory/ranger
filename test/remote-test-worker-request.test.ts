@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import { SSH_LIMITS } from "../src/remote-test/ssh-protocol.ts";
 import { WorkerRequestSchema, WorkerSshTargetSchema, type WorkerRequest } from "../src/remote-test/worker-request.ts";
 
@@ -13,6 +14,16 @@ const request: WorkerRequest = {
 };
 
 describe("worker pass request", () => {
+ test("a saved v1 digest stays stable and explicit blocked-report support changes it", () => {
+  const legacy = "sha256:f15744aa40b9eba605a452ea7df16ad8a7b7867d80a0dee0730180bb55a07e0d";
+  expect(workerRequestDigest(request)).toBe(legacy);
+  const current = WorkerRequestSchema.parse({ ...request, acceptsBlockedReport: true });
+  expect(workerRequestDigest(current)).not.toBe(legacy);
+  for (const value of [false, 1, "true", null]) {
+   expect(WorkerRequestSchema.safeParse({ ...request, acceptsBlockedReport: value }).success).toBe(false);
+  }
+ });
+
  test("round-trips both a fetched base and an absent tip", () => {
   for (const fetchedBaseTip of [request.fetchedBaseTip, null]) {
    const value = { ...request, fetchedBaseTip };

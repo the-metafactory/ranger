@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 
 export interface RunResult {
+  blockedReport?: string;
   outcome?: import("./operation-outcome.ts").OperationOutcome;
   code: number;
   stdout: string;
@@ -31,6 +32,7 @@ export function splitLines(buffer: string): { lines: string[]; rest: string } {
 }
 
 export interface RunOptions {
+  guardFd?: number;
   stdin?: string;
   /** Full env for the child. When `env` is provided it replaces the child env entirely. */
   env?: NodeJS.ProcessEnv;
@@ -92,7 +94,7 @@ export function runCmd(
     const child = spawn(niced ? "nice" : bin, niced ? ["-n", String(opts.nice), bin, ...args] : args, {
       env: opts.env ?? process.env,
       cwd: opts.cwd,
-      stdio: [opts.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      stdio: [opts.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe", ...(opts.guardFd === undefined ? [] : [opts.guardFd])],
       detached: opts.processGroup === true,
     });
     child.stdin?.on("error", () => undefined);

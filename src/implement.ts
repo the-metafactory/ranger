@@ -83,7 +83,7 @@ import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { FencedError, type EventKind, type ImplementPhase, type Journal } from "./journal.ts";
 import { assembleImplementPrompt } from "./prompt.ts";
 import { branchDefaults, defaultsFromBody, defaultsSection } from "./defaults.ts";
-import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
+import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
 import {
@@ -105,6 +105,9 @@ import { captureViews, redactViewsReason, saveViewsRecord, viewsComment, viewsDi
 import { NEEDS_EYE_LABEL } from "./labels.ts";
 import { resolveSageReviewToken } from "./sage-auth.ts";
 import { containerWorkerRun, type ContainerWorkerTransport } from "./remote-test/worker-bundle.ts";
+import type { SshRunner } from "./remote-test/ssh-client.ts";
+import { workerBundleDigest } from "./remote-test/worker-ledger.ts";
+import { createSshWorkerTransport, readWorkerSshTarget, WorkerSubmissionPending, WorkerSubmissionRefused } from "./remote-test/worker-ssh.ts";
 import { createContainerWorkerTransport } from "./remote-test/worker-container.ts";
 import { createShadowTestBackend, measureShadowTests, runShadowMeasured } from "./remote-test/shadow.ts";
 import { assertTestEvidence, assertTestSource, createSshTestBackend, localTestBackend, runTestBackend, testCorrelationId, type TestBackend, type TestRequest, type TestResult } from "./remote-test/supervisor-backend.ts";
@@ -246,13 +249,40 @@ function testBackendFor(ctx: ImplementContext): TestBackend {
  }
  return backend;
 }
-export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "worktree" | "commitAuthor" | "workerRun" | "workerTransport">, pass: { recordedBase: string; fetchedBaseTip: string | null }): WorkerRun {
+export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "worktree" | "commitAuthor" | "workerRun" | "workerTransport">, pass: {
+ recordedBase: string; fetchedBaseTip: string | null;
+ runner?: SshRunner;
+ sshFence?: {
+  nodeId: string; generation: number; journal: Pick<Journal, "withGeneration">;
+  fence: (action: string) => void; lane: "research" | "implement";
+ };
+}): WorkerRun {
  const selection = ctx.map.workerBackend;
  if (selection === undefined) return ctx.workerRun;
  const author = commitAuthorFor(ctx.config, ctx.map.repo, ctx.commitAuthor);
  if (author === undefined) throw new GitSafetyError("container worker map has no machine commit identity to check the return bundle against");
+ if (selection.kind === "ssh") {
+  if (!pass.sshFence?.nodeId) throw new GitSafetyError("SSH worker requires a fenced node generation");
+  const { nodeId, generation, journal, fence, lane } = pass.sshFence;
+  const repository = somaRepo(ctx.map.repo);
+  const scopeId = workerBundleDigest(Buffer.from(JSON.stringify([repository, ctx.map.root, nodeId])));
+  return async (prompt, opts) => {
+   try {
+    const transport = ctx.workerTransport ?? createSshWorkerTransport(await readWorkerSshTarget(selection.configFile), {
+     repository, generation, scopeId, runner: pass.runner, fence, acceptsBlockedReport: lane === "implement" ? true : undefined, stateRoot: selection.stateRoot,
+    });
+    return await containerWorkerRun({
+     worktree: ctx.worktree, base: ctx.map.base, author, transport,
+     recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip,
+     guard: { lane, fence, adopt: apply => journal.withGeneration(nodeId, ctx.map.repo, generation, "apply the remote worker result", apply) },
+    })(prompt, opts);
+   } catch (error) {
+    return { code: 1, stdout: "", stderr: error instanceof WorkerSubmissionPending || error instanceof WorkerSubmissionRefused ? error.message : "SSH worker failed. Inspect the private target and submission state before retrying." };
+   }
+  };
+ }
  const transport = ctx.workerTransport ?? createContainerWorkerTransport(selection, { config: ctx.config });
- return containerWorkerRun({ worktree: ctx.worktree, base: ctx.map.base, author, transport, cacheDir: join(selection.stateRoot, "source-bundles"), ...pass });
+ return containerWorkerRun({ worktree: ctx.worktree, base: ctx.map.base, author, transport, cacheDir: join(selection.stateRoot, "source-bundles"), recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip });
 }
 function remoteTests(ctx: ImplementContext): boolean { return testBackendFor(ctx).kind === "ssh"; }
 function testRequest(ctx: ImplementContext, sha: string): TestRequest {
@@ -2996,7 +3026,8 @@ async function checkedWorkerPass(
   },
   map: { title: ctx.rootNode.node.title, body: ctx.rootNode.body ?? "" },
   branch,
-  worktree,
+  worktree: map.workerBackend?.kind === "ssh" ? "/work/repo" : worktree,
+  remoteWorker: map.workerBackend?.kind === "ssh",
   botIdentity,
   testCommand,
   base: map.base,
@@ -3015,7 +3046,13 @@ async function checkedWorkerPass(
  discardBlockedReport(worktree);
  fenceSpawn();
  const output = workerOutputFor(ctx.substrate);
- const raw = await workerRunFor(ctx, { recordedBase: before, fetchedBaseTip: baseTip })(prompt, {
+ const raw = await workerRunFor(ctx, {
+  recordedBase: before, fetchedBaseTip: baseTip,
+  sshFence: {
+   nodeId, journal, generation: ctx.generation, lane: "implement",
+   fence: action => { journal.assertGeneration(nodeId, map.repo, ctx.generation, action); },
+  },
+ })(prompt, {
   cwd: worktree,
   timeoutMs: config.workers.wallClockMin * 60_000,
   nice: config.workers.niceness,
@@ -3052,7 +3089,12 @@ async function checkedWorkerPass(
  if (stopped !== null) throw new ParkSignal(policyBlockedOutcome({ pass, reason: stopped, log }));
  // The worker said the node cannot be done yet: park on its reason, before
  // any commit it made is tested or pushed.
- const blocked = result.code === 0 ? readBlockedReport(worktree) : null;
+ const blocked = result.code !== 0 ? null : result.blockedReport === undefined
+  ? readBlockedReport(worktree)
+  : parseBlockedReport(result.blockedReport);
+ if (blocked?.needsRelease !== undefined && (result.blockedReport !== undefined || map.workerBackend?.kind === "ssh")) {
+  return fail("Remote blocked reports cannot request a release");
+ }
  const blockerNote = blocked === null ? null : await blockerNoteBranch(worktree, map.base);
  if (blocked !== null && refusesRulingPark(spec, blocked) && blockerNote === null && await headSha(worktree) === before) {
   journal.recordEvent("refused", { nodeId, repo: map.repo, detail: `${pass} parked on a ruling with no class: refused, the build runs once more and takes a default`.slice(0, 400) });
@@ -3064,7 +3106,7 @@ async function checkedWorkerPass(
   // Mid-session cap (node #45): only the substrate's own signal says so, and
   // only a failed run can be one. A capped failure does not count.
   const capSignal: CapSignal | null =
-   ctx.substrate === undefined
+   ctx.substrate === undefined || map.workerBackend?.kind === "ssh"
     ? null
     : await confirmCap(ctx.substrate, journal, { lines, stderr: result.stderr, readers: ctx.substrateReaders });
   if (capSignal !== null) return fail(substrateCappedOutcome(capSignal), capSignal);

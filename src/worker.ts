@@ -1,4 +1,4 @@
-import { selectNodeSubstrate, pinnedNodeSubstrate } from "./node-dependency.ts";
+import { nodePreflight, selectNodeSubstrate, pinnedNodeSubstrate } from "./node-dependency.ts";
 import { OperationFailure, processOutcome, workerOutcome, failureOutcome, type OperationOutcome } from "./operation-outcome.ts";
 import { activeRecovery, activeRecoveryReason, completeRecovery, completeRecoveryChecks, nodeRecoveryScope, recordRecovery, recoveryHold, recoveryReason, refundRecoveryReservation, reserveRecovery } from "./recovery.ts";
 import { requireReachable, requireEndpoint, type EndpointProbe, type EndpointLookup } from "./endpoint.ts";
@@ -685,6 +685,21 @@ function ratifyFor(
  return `node #${node.ref.id} is ${node.node.autonomy} — it waits for the principal (design §3)`;
 }
 
+function refuseLocalFallback(): never {
+ throw new GitSafetyError("SSH worker cannot fall back to local execution");
+}
+
+async function prepareSshWorker(ctx: RunNodeContext, nodeId: string, generation: number, lane: "implement" | "research") {
+ const { config, map, journal } = ctx;
+ const { checks, substrate } = await nodePreflight({ config, map, lane, requiresModel: true, probe: ctx.endpointProbe });
+ if (substrate === undefined) throw new GitSafetyError("SSH preflight selected no substrate");
+ const repo = map.repo;
+ completeRecoveryChecks(journal, nodeRecoveryScope(repo, nodeId), checks, { nodeId, repo, generation });
+ journal.updateWorker(nodeId, repo, { substrate });
+ journal.recordEvent("worker-start", { nodeId, repo, detail: `substrate ${substrate} (SSH worker)` });
+ return substrate;
+}
+
 /** What every implement session of a node shares; runSession adds the substrate. */
 type SessionScope = Omit<ImplementContext, "workerRun" | "substrate" | "model" | "excludedSubstrates">;
 
@@ -699,6 +714,16 @@ async function runSession(
  capped: ReadonlySet<SubstrateName>,
 ): Promise<ImplementOutcome> {
  const { journal } = session;
+ if (session.map.workerBackend?.kind === "ssh") {
+  const substrate = await prepareSshWorker(ctx, nodeId, session.generation, "implement");
+  return runImplement({
+   ...session,
+   workerSource: "model",
+   workerRun: refuseLocalFallback,
+   substrate,
+   excludedSubstrates: capped,
+  });
+ }
  const envCmd = envWorkerOverride(ctx);
  const pinned = workerSource(ctx) === "model" && capped.size === 0 ? pinnedNodeSubstrate(journal, session.map.repo, nodeId, session.generation) : undefined;
  const { substrate, chosenOn } = pinned !== undefined ? { substrate: pinned, chosenOn: "pinned by owned dispatch preflight" } :
@@ -1120,6 +1145,7 @@ async function runResearch(
  // A retry after the draft was opened resumes its CI/close tail, without
  // asking a worker to recreate an existing findings branch.
  if (!finishedResearch) {
+  const ssh = map.workerBackend?.kind === "ssh";
   const prompt = assembleResearchPrompt({
    repo,
    node: {
@@ -1133,27 +1159,30 @@ async function runResearch(
    },
    map: { title: rootNode.node.title, body: rootNode.body ?? "" },
    branch,
-   worktree,
+   worktree: ssh ? "/work/repo" : worktree,
+   remoteWorker: ssh,
    botIdentity,
   });
 
   const wallClockMs =
    (ctx.wallClockMin ?? config.workers.wallClockMin) * 60_000;
-  const workerCmd = ctx.workerCommand ?? defaultWorkerCommand();
-  const localRun =
-   ctx.worker ??
-   (async (p: string, opts: RunOptions) =>
-    runCmd(workerCmd[0], [...workerCmd.slice(1), p], opts));
+  const localRun = ssh ? refuseLocalFallback : ctx.worker ?? ((p: string, opts: RunOptions) => {
+   const workerCmd = ctx.workerCommand ?? defaultWorkerCommand();
+   return runCmd(workerCmd[0], [...workerCmd.slice(1), p], opts);
+  });
   const workerRun = workerRunFor(
    { map, config, worktree, commitAuthor: ctx.commitAuthor, workerRun: localRun, workerTransport: ctx.workerTransport },
-   { recordedBase: baseSha, fetchedBaseTip: null },
+   { recordedBase: recovered ?? baseSha, fetchedBaseTip: null, sshFence: { nodeId, journal, generation, fence, lane: "research" } },
   );
 
   // The run-node start check vetted this state against the known-good one.
   const snapshot = start.state.hash;
-  const dependency = await requireReachable(map.reachable, ctx.endpointProbe);
-  const model = workerSource(ctx) === "model" ? await requireEndpoint(config, "claude", undefined, ctx.endpointProbe, ctx.endpointLookup) : undefined;
-  completeRecoveryChecks(journal, nodeRecoveryScope(repo, nodeId), [dependency, model].filter(check => check !== undefined), { nodeId, repo, generation });
+  if (ssh) await prepareSshWorker(ctx, nodeId, generation, "research");
+  else {
+   const dependency = await requireReachable(map.reachable, ctx.endpointProbe);
+   const model = workerSource(ctx) === "model" ? await requireEndpoint(config, "claude", undefined, ctx.endpointProbe, ctx.endpointLookup) : undefined;
+   completeRecoveryChecks(journal, nodeRecoveryScope(repo, nodeId), [dependency, model].filter(check => check !== undefined), { nodeId, repo, generation });
+  }
   fence("spawn the worker");
   const workerResult = await workerRun(prompt, {
    cwd: worktree,
@@ -1175,7 +1204,7 @@ async function runResearch(
    const head = await resolveBranchSha(canonical, branch);
    if (head !== null && head !== baseSha) await checkpointNode(progress, { sha: head,
     evidence: { sha: head, kind: "research-worker", result: "failed", detail: `research worker exited ${workerResult.code}` } });
-   return failResearch(detail, workerResult.code, undefined, workerOutcome(workerResult, "research-worker", workerSource(ctx)));
+   return failResearch(detail, workerResult.code, undefined, workerOutcome(workerResult, "research-worker", ssh ? "model" : workerSource(ctx)));
   }
 
   // Research SOP tail: findings must exist on the worktree.

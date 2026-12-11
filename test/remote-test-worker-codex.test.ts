@@ -42,6 +42,14 @@ describe("container Codex launch", () => {
   expect(containerCodexEnv()).not.toHaveProperty("OPENAI_API_KEY");
  });
 
+ test("evaluates a fresh budget after the command returns", async () => {
+  let clock = now;
+  const state = await prepareContainerCodexWorker({
+   config, ...options, bridgePort: 43210, now: () => clock,
+   readBudget: async () => ({ ...budget(), readAt: ++clock }),
+  });
+  expect(state.kind).toBe("ready");
+ });
  test("budget admission supplies a launch only with a fresh enforced matching project budget", async () => {
   const prepared = await prepareContainerCodexWorker({ config, ...options, bridgePort: 43210, readBudget: async () => budget() });
   expect(prepared).toEqual({

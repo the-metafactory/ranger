@@ -105,6 +105,9 @@ export async function stopNode(ctx: StopContext, request: StopRequest): Promise<
     const outcome = `stop requested by operator for generation ${row.generation}`;
     if (!journal.requestStop(request.nodeId, map.repo, request.generation, outcome, ctx.now?.() ?? new Date())) {
      const now = journal.getWorker(request.nodeId, map.repo);
+     if (now?.generation === request.generation && isActiveStatus(now.status)) {
+      return answer("refused", "worker generation busy, retry the stop if still active", { ...seen, status: now.status });
+     }
      return answer("not-active", `the worker row moved to ${now?.status ?? "removed"} before the stop was recorded`, {
       recordedGeneration: now?.generation ?? null, status: now?.status ?? null,
      });

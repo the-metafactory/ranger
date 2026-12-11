@@ -24,7 +24,7 @@ import { BLOCKED_REPORT_FILE } from "./outcomes.ts";
 export { BLOCKED_REPORT_FILE };
 
 /** Bytes of a report or note read; the rest is never read. */
-const MAX_REPORT_BYTES = 16_384;
+export const MAX_REPORT_BYTES = 16_384;
 /** Characters each part keeps in the outcome. */
 const MAX_PART_CHARS = 300;
 
@@ -99,6 +99,12 @@ export function parseBlockedReport(text: string): BlockedReport {
  if (gap?.[1].toLowerCase() !== "ruling") return parsed;
  const named = (gap[2] as string | undefined)?.toLowerCase() as RulingClass | undefined;
  return named === undefined ? { ...parsed, ruling: true } : { ...parsed, ruling: true, rulingClass: named };
+}
+
+export function validWorkerReport(value: string): boolean {
+ if (Buffer.byteLength(value) > MAX_REPORT_BYTES || value.includes("\0")) return false;
+ const { reason, resume, needsRelease } = parseBlockedReport(value);
+ return needsRelease === undefined && reason.length > 0 && resume.length > 0;
 }
 
 function parseParts(lines: string[]): BlockedReport {

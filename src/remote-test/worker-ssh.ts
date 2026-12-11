@@ -14,12 +14,17 @@ import { openWorkerDatabase, validateRecordedPass, workerBundleDigest, workerReq
 import { WorkerPassReceiptSchema } from "./worker-pass-receipt.ts";
 import { WorkerRequestSchema, WorkerSshTargetSchema, type WorkerRequest, type WorkerSshTarget } from "./worker-request.ts";
 
+export class WorkerSubmissionPending extends Error {}
+export class WorkerSubmissionRefused extends WorkerNotLaunched {}
+
 export interface WorkerSshContext {
+ acceptsBlockedReport?: true;
  repository: string;
  generation: number;
  scopeId: string;
  stateRoot: string;
  runner?: SshRunner;
+ fence?: (action: string) => void;
  signal?: AbortSignal;
 }
 
@@ -49,7 +54,7 @@ function decode(request: WorkerRequest, stdout: string): RecordedPass | "refused
  return validateRecordedPass(request, { receipt: response.receipt, bundle });
 }
 
-async function paths(context: WorkerSshContext, jobId: string) {
+async function paths(context: Pick<WorkerSshContext, "stateRoot">, jobId: string) {
  const { stateRoot } = context;
  await privateDirectory(stateRoot);
  const id = RemoteTestJobSchema.innerType().shape.jobId.parse(jobId);
@@ -63,6 +68,10 @@ async function saved(path: string): Promise<unknown> {
  const info = await lstat(path);
  if (!info.isFile() || !isOperatorPrivate(info) || info.nlink !== 1) throw Error("Unsafe saved worker evidence");
  return readPrivateJson(path);
+}
+
+export async function readWorkerSshTarget(path: string): Promise<WorkerSshTarget> {
+ return WorkerSshTargetSchema.parse(await saved(path));
 }
 
 async function reservation(root: string, request: WorkerRequest, action: "reserve" | "release"): Promise<boolean> {
@@ -79,19 +88,36 @@ async function reservation(root: string, request: WorkerRequest, action: "reserv
 async function exchange(target: WorkerSshTarget, context: WorkerSshContext, request: WorkerRequest,
  files: Awaited<ReturnType<typeof paths>>, source?: Buffer, onSpawn?: (pid: number) => void): Promise<RecordedPass> {
  const header = Buffer.from(JSON.stringify(request) + "\n");
- const timeoutMs = source ? request.deadlineMs - Date.now() : target.timeoutSeconds * 1000;
  const signal = context.signal;
- if (timeoutMs <= 0 || signal?.aborted) {
-  if (source) await reservation(context.stateRoot, request, "release");
-  throw new WorkerNotLaunched("Worker exchange aborted or expired before SSH");
- }
- const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, signal);
- const reply = await (context.runner ?? sshRunner)({ ...invocation, responseBytes, onSpawn });
+ const register = (pid: number) => {
+  try {
+   onSpawn?.(pid);
+  } catch (error) {
+   throw new WorkerNotLaunched("Worker registration failed before submission", { cause: error });
+  }
+ };
+ const send = async () => {
+  if (source) {
+   try {
+    context.fence?.("submit the remote worker pass");
+   } catch (error) {
+    throw new WorkerNotLaunched("Worker generation check failed before SSH", { cause: error });
+   }
+  }
+  const timeoutMs = source ? request.deadlineMs - Date.now() : target.timeoutSeconds * 1000;
+  if (timeoutMs <= 0 || signal?.aborted) throw new WorkerNotLaunched("Worker exchange aborted or expired before SSH");
+  const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, signal);
+  return (context.runner ?? sshRunner)({ ...invocation, responseBytes, onSpawn: onSpawn && register });
+ };
+ const reply = await send().catch(async (error: unknown) => {
+  if (source && error instanceof WorkerNotLaunched) await reservation(context.stateRoot, request, "release");
+  throw error;
+ });
  if (reply.code !== 0 || signal?.aborted || (source && Date.now() >= request.deadlineMs)) throw Error("Worker SSH exchange interrupted");
  const pass = decode(request, reply.stdout);
  if (pass === "refused") {
   await reservation(context.stateRoot, request, "release");
-  throw new WorkerNotLaunched("Worker executor refused this request before launch");
+  throw new WorkerSubmissionRefused("Worker executor refused this request before launch");
  }
  try {
   await saveJob(files.receipt, pass.receipt);
@@ -103,10 +129,15 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
  return pass;
 }
 
-export async function lookupSshWorkerPass(input: WorkerSshTarget, context: WorkerSshContext, jobId: string): Promise<RecordedPass> {
+type WorkerLookup = WorkerSshContext | { fromSavedRequest: true; stateRoot: string; signal?: AbortSignal };
+
+export async function lookupSshWorkerPass(input: WorkerSshTarget, lookup: WorkerLookup, jobId: string): Promise<RecordedPass> {
  const target = WorkerSshTargetSchema.parse(input);
- const files = await paths(context, jobId);
+ const files = await paths(lookup, jobId);
  const request = WorkerRequestSchema.parse(await saved(files.request));
+ const context = "fromSavedRequest" in lookup
+  ? { stateRoot: lookup.stateRoot, signal: lookup.signal, repository: target.repository, scopeId: request.scopeId, generation: request.generation }
+  : lookup;
  if (request.jobId !== jobId || request.scopeId !== context.scopeId || request.generation !== context.generation ||
   request.repository !== context.repository || request.repository !== target.repository || request.executorId !== target.executorId) {
   throw Error("Worker lookup identity mismatch");
@@ -117,33 +148,39 @@ export async function lookupSshWorkerPass(input: WorkerSshTarget, context: Worke
 export function createSshWorkerTransport(input: WorkerSshTarget, context: WorkerSshContext): ContainerWorkerTransport {
  const target = WorkerSshTargetSchema.parse(input);
  if (target.repository !== context.repository) throw Error("Worker repository is not authorized");
+ const targetTimeoutMs = target.timeoutSeconds * 1000;
  return {
-  async run({ sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, prompt, opts }) {
+  timeoutMs: targetTimeoutMs,
+  async run({ sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, prompt, opts, deadlineMs: passDeadline }) {
    if (context.signal?.aborted) throw Error("Worker submission aborted");
-   const timeoutMs = Math.min(opts.timeoutMs ?? Infinity, target.timeoutSeconds * 1000);
+   const timeoutMs = Math.min(opts.timeoutMs ?? Infinity, targetTimeoutMs);
    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw Error("Invalid worker timeout");
+   const now = Date.now();
+   const deadlineMs = Math.min(passDeadline ?? Infinity, now + timeoutMs);
+   if (deadlineMs <= now) throw new WorkerNotLaunched("Worker deadline expired before SSH");
    const source = await readBundleSnapshot(sourceBundle);
    const request = WorkerRequestSchema.parse({
+    ...(context.acceptsBlockedReport === true ? { acceptsBlockedReport: true } : {}),
     version: 1, jobId: randomUUID(), scopeId: context.scopeId, generation: context.generation,
     executorId: target.executorId, repository: target.repository, base, recordedBase, fetchedBaseTip, author,
-    prompt, sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs: Date.now() + timeoutMs,
+    prompt, sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs,
    });
    const files = await paths(context, request.jobId);
    await saveJob(files.request, request);
    if (!await reservation(context.stateRoot, request, "reserve")) {
     await unlink(files.request);
-    throw Error("Worker scope already has an unresolved submission");
+    throw new WorkerSubmissionPending("Worker scope already has an unresolved submission");
    }
    let pass: RecordedPass;
    try {
     pass = await exchange(target, context, request, files, source, opts.onSpawn);
    } catch (error) {
     if (error instanceof WorkerNotLaunched) throw error;
-    throw Error(`No verified worker result. Look up saved job ${request.jobId} before resubmission`, { cause: error });
+    throw new WorkerSubmissionPending(`No verified worker result. Look up saved job ${request.jobId} before resubmission`, { cause: error });
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });
    const { code, workerHead, measurements, egress } = pass.receipt;
-   return { code, workerHead: workerHead ?? undefined, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   return { code, deadlineMs, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

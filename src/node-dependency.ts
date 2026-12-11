@@ -5,7 +5,7 @@ import type { RangerConfig, RangerMapConfig } from "./config.ts";
 import type { Journal, SubstrateReading, WorkerRow } from "./journal.ts";
 import { requireEndpoint, requireReachable, type EndpointLookup, type EndpointProbe, type DependencyCheck } from "./endpoint.ts";
 import { buildQuotaSubstrates, freshReadings, selectSubstrate, type SubstrateName, type SubstrateReaders } from "./substrate.ts";
-import { BUILD_SHARE_WINDOW_MS, selectForBuild } from "./substrate-policy.ts";
+import { BUILD_SHARE_WINDOW_MS, buildSubstrates, selectForBuild } from "./substrate-policy.ts";
 
 export interface NodePreflightResult { substrate?: SubstrateName; checks: DependencyCheck[] }
 export interface DispatchDeps { nodeSelector?: NodeSelector; endpointProbe?: EndpointProbe; endpointLookup?: EndpointLookup }
@@ -33,7 +33,15 @@ export async function nodePreflight(args: {
  const checks: DependencyCheck[] = [];
  const dependency = await requireReachable(args.map.reachable, args.probe);
  if (dependency !== undefined) checks.push(dependency);
- if (!args.requiresModel || args.selector === undefined || process.env.RANGER_WORKER_CMD) return { checks };
+ if (!args.requiresModel) return { checks };
+ if (args.map.workerBackend?.kind === "ssh") {
+  if (args.lane === "implement" && (!args.config || !buildSubstrates(args.config.substrates).includes("codex"))) {
+   throw new OperationFailure({ kind: "human", operation: "node-selection", evidence: "SSH worker requires Codex in substrates.builds",
+    action: "check the map worker backend and the allowed build substrates" });
+  }
+  return { substrate: "codex", checks };
+ }
+ if (args.selector === undefined || process.env.RANGER_WORKER_CMD) return { checks };
  if (args.config === undefined) throw new OperationFailure({ kind: "unknown", operation: "node-selection", evidence: "model dispatch has no configuration", action: "supply the model dispatch configuration" });
  const selected = await args.selector(args.map, args.lane);
  if (selected === null) return { checks };

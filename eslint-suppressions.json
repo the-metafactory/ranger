@@ -20,7 +20,7 @@
       "count": 1
     },
     "ranger/no-comments": {
-      "count": 6
+      "count": 5
     },
     "ranger/no-silent-catch": {
       "count": 1
@@ -425,9 +425,6 @@
     }
   },
   "src/journal.ts": {
-    "@typescript-eslint/no-confusing-void-expression": {
-      "count": 1
-    },
     "@typescript-eslint/no-non-null-assertion": {
       "count": 3
     },
@@ -535,7 +532,7 @@
       "count": 1
     },
     "ranger/no-comments": {
-      "count": 22
+      "count": 20
     }
   },
   "src/ratify.ts": {

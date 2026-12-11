@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +59,7 @@ test("submits the saved exact request and binary source once over fixed SSH, the
   expect(invocation.args).toContain("ForwardAgent=no");
   expect(invocation.args.slice(-2)).toEqual([target.target, "'/opt/ranger' 'remote-test' 'worker-stdio' '--config' '/private/path with spaces'"]);
   expect(body).toEqual(source);
+  expect(request.acceptsBlockedReport).toBe(true);
   expect(request.sourceDigest).toBe(workerBundleDigest(body));
   expect(request.sourceBytes).toBe(body.length);
   expect(JSON.stringify(request)).not.toContain("local-credential");
@@ -67,13 +68,60 @@ test("submits the saved exact request and binary source once over fixed SSH, the
   expect((await stat(path)).mode & 0o777).toBe(0o600);
   return { code: 0, stdout: JSON.stringify(response(request)) + "\n" };
  };
- const result = await createSshWorkerTransport(target, { ...context, runner, signal }).run(input);
+ const result = await createSshWorkerTransport(target, { ...context, runner, signal, acceptsBlockedReport: true }).run(input);
  expect(result).toMatchObject({ code: 0, stdout: "", workerHead: "d".repeat(40) });
  expect(await readFile(input.returnBundle)).toEqual(returned);
  const saved = join(context.stateRoot, seen.jobId + ".receipt.json");
  expect(JSON.parse(await readFile(saved, "utf8"))).toEqual(response(seen).receipt);
  expect((await stat(saved)).mode & 0o777).toBe(0o600);
 });
+
+test("transport callers keep the legacy request header unless they opt into blocked reports", async () => {
+ const { context, input } = await fixture();
+ let seen!: WorkerRequest;
+ const runner: SshRunner = async invocation => {
+  const { request } = await decode(invocation.input);
+  seen = request;
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ await createSshWorkerTransport(target, { ...context, runner }).run(input);
+ expect(seen).not.toHaveProperty("acceptsBlockedReport");
+});
+
+test("SSH and adoption use the same deadline capped by the pass and the configured target", async () => {
+ for (const available of [25_000, 90_000]) {
+  const { context, input } = await fixture();
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const expected = now + Math.min(available, 60_000);
+  let seen!: WorkerRequest;
+  let remaining = 0;
+  const runner: SshRunner = async invocation => {
+   const { request } = await decode(invocation.input);
+   seen = request;
+   remaining = invocation.timeoutMs;
+   return { code: 0, stdout: JSON.stringify(response(request)) };
+  };
+  try {
+   const transport = createSshWorkerTransport({ ...target, timeoutSeconds: 60 }, { ...context, runner });
+   const result = await transport.run({ ...input, deadlineMs: now + available });
+   expect(seen.deadlineMs).toBe(expected);
+   expect(remaining).toBe(expected - now);
+   expect(result.deadlineMs).toBe(expected);
+  } finally { clock.mockRestore(); }
+ }
+});
+
+test("a deadline exhausted by bundle preparation never sends or reserves the request", async () => {
+ const { context, input } = await fixture();
+ let sends = 0;
+ const runner: SshRunner = async () => { sends++; return { code: 1, stdout: "" }; };
+ const transport = createSshWorkerTransport(target, { ...context, runner });
+ await expect(transport.run({ ...input, deadlineMs: Date.now() })).rejects.toThrow("expired before SSH");
+ expect(sends).toBe(0);
+ expect(await readdir(context.stateRoot)).toEqual(["source.bundle"]);
+});
+
 test("lost reply fences later generations until a header-only lookup recovers the original receipt", async () => {
  const { context, input } = await fixture();
  const calls: WorkerRequest[] = [];
@@ -214,6 +262,29 @@ test("recovery releases a saved receipt's scope exactly once even when another l
  expect(sends).toBe(2);
 });
 
+for (const step of ["saving a request", "checking generation"]) {
+ test(`expiry while ${step} releases its reservation before SSH`, async () => {
+  const { context, input } = await fixture();
+  let sends = 0;
+  const runner: SshRunner = async invocation => {
+   sends++;
+   const { request } = await decode(invocation.input);
+   return { code: 0, stdout: JSON.stringify(response(request)) };
+  };
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const expire = () => { clock.mockReturnValue(now + input.opts.timeoutMs); };
+  const fence = step === "checking generation" ? expire : undefined;
+  if (!fence) clock.mockReturnValueOnce(now).mockReturnValue(now + input.opts.timeoutMs);
+  try {
+   await expect(createSshWorkerTransport(target, { ...context, runner, fence }).run(input)).rejects.toThrow("expired before SSH");
+  } finally { clock.mockRestore(); }
+  expect(sends).toBe(0);
+  expect((await createSshWorkerTransport(target, { ...context, runner }).run(input)).code).toBe(0);
+  expect(sends).toBe(1);
+ });
+}
+
 test("a definitive abort after reservation but before SSH does not strand the scope", async () => {
  const { context, input } = await fixture();
  const control = new AbortController();
@@ -288,4 +359,33 @@ test("a conflicting local receipt retains the reservation after lookup", async (
  await expect(lookupSshWorkerPass(target, ctx, job.jobId)).rejects.toThrow("Conflicting saved worker receipt");
  await expect(transport.run(input)).rejects.toThrow("unresolved submission");
  expect(sends).toBe(1);
+});
+test("supersession after reservation prevents SSH launch and releases this submission", async () => {
+ const { context, input } = await fixture();
+ let launches = 0;
+ const runner: SshRunner = async invocation => {
+  launches++;
+  const { request } = await decode(invocation.input);
+  return { code: 0, stdout: JSON.stringify(response(request)), stderr: "" };
+ };
+ const fence = () => { throw Error("generation superseded"); };
+ await expect(createSshWorkerTransport(target, { ...context, runner, fence }).run(input)).rejects.toThrow("before SSH");
+ expect(launches).toBe(0);
+ expect((await createSshWorkerTransport(target, { ...context, runner }).run(input)).code).toBe(0);
+ expect(launches).toBe(1);
+});
+test("a rejected SSH process registration before stdin leaves no pending submission", async () => {
+ const { context, input } = await fixture();
+ let sends = 0;
+ const runner: SshRunner = async invocation => {
+  invocation.onSpawn?.(123);
+  const { request } = await decode(invocation.input);
+  sends++;
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ const transport = createSshWorkerTransport(target, { ...context, runner });
+ const onSpawn = () => { throw Error("journal superseded"); };
+ await expect(transport.run({ ...input, opts: { ...input.opts, onSpawn } })).rejects.toThrow("before submission");
+ expect(sends).toBe(0);
+ expect((await transport.run(input)).code).toBe(0);
 });
