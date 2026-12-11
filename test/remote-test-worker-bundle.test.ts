@@ -266,7 +266,10 @@ describe("container worker run", () => {
    if (!original?.receipt || !original.bundle) throw Error("Expected a changed worker result");
    await expect(f.run()).rejects.toThrow("unresolved submission");
    expect(await replay()).toEqual(original);
-   const recovered = await lookupSshWorkerPass(target, f.context, original.receipt.jobId);
+   const pending = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
+   expect(pending).toHaveLength(1);
+   const jobId = pending[0].slice(0, -".request.json".length);
+   const recovered = await lookupSshWorkerPass(target, f.context, jobId);
    expect(recovered.receipt).toEqual(original.receipt);
    expect(recovered.bundle?.toString("base64")).toEqual(original.bundle);
    expect(f.launches()).toBe(1);
