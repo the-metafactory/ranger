@@ -435,6 +435,28 @@ describe("container worker run", () => {
   });
  });
 
+ test("a timed out merge with a partial checkout requires reconciliation", async () => {
+  const s = scene();
+  const original = gitOps.safeGit;
+  const clock = spyOn(Date, "now");
+  const calls = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+   if (!args.includes("--ff-only")) return original(args, options);
+   writeFileSync(join(s.worktree, "b"), "partially updated");
+   clock.mockReturnValue(Date.now() + 60_000);
+   return { code: -1, stdout: "", stderr: "", timedOut: true };
+  });
+  try {
+   const result = await containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    transport: transport(c => { commit(c, "work"); }),
+    guard: { fence: () => {}, adopt: apply => apply() },
+   })("do it", { timeoutMs: 20_000 });
+   expect(result.code).toBe(1);
+   expect(result.stderr).toContain("reconcile the worker HEAD");
+   expect(git(s.worktree, ["rev-parse", "HEAD"])).toBe(s.recorded);
+  } finally { calls.mockRestore(); clock.mockRestore(); }
+ });
+
  test("Git preparation and verification use the remaining pass budget", async () => {
   const s = scene();
   const commands = spyOn(gitOps, "safeGit");
@@ -448,7 +470,12 @@ describe("container worker run", () => {
    const calls = commands.mock.calls.filter(([args]) => !args.includes("update-ref"));
    expect(calls.some(([args]) => args.includes("create"))).toBeTrue();
    expect(calls.some(([args]) => args.includes("fetch"))).toBeTrue();
-   for (const [, options] of calls) expect(options.timeoutMs).toBeLessThanOrEqual(20_000);
+   const merge = calls.findIndex(([args]) => args.includes("--ff-only"));
+   expect(merge).toBeGreaterThan(0);
+   for (const [, options] of calls.slice(0, merge + 1)) expect(options.timeoutMs).toBeLessThanOrEqual(20_000);
+   const readback = calls.slice(merge + 1);
+   expect(readback.some(([args]) => args.includes("status"))).toBeTrue();
+   for (const [, options] of readback) expect(options.timeoutMs).toBeLessThanOrEqual(30_000);
   } finally { commands.mockRestore(); }
  });
 

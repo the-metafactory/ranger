@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { safeGit } from "../git-ops.ts";
+import { workerGit as git, WorkerDeadline } from "./worker-git.ts";
 import type { EgressAccounting } from "./worker-contract.ts";
 import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
 import type { RunOptions, RunResult } from "../exec.ts";
@@ -11,7 +11,6 @@ import type { RunOptions, RunResult } from "../exec.ts";
 const SHA = /^[0-9a-f]{40}$/;
 const HEADER_LIMIT_BYTES = 1024 * 1024;
 const FIELD = "\u001f";
-const GIT_TIMEOUT_MS = 120_000;
 const CACHED_SOURCE_BUNDLES = 4;
 
 export interface CommitIdentity { name: string; email: string }
@@ -49,16 +48,6 @@ export interface ContainerWorkerPass {
  author: CommitIdentity;
  transport: ContainerWorkerTransport;
  cacheDir?: string;
-}
-
-class WorkerDeadline extends Error {}
-
-async function git(worktree: string, args: string[], deadline = Infinity, guardFd?: number): Promise<RunResult> {
- const timeoutMs = Math.min(GIT_TIMEOUT_MS, deadline - Date.now());
- if (timeoutMs <= 0) throw new WorkerDeadline("worker deadline expired");
- const result = await safeGit(["--no-replace-objects", ...args], { cwd: worktree, timeoutMs, guardFd, processGroup: Number.isFinite(deadline) });
- if (result.timedOut && deadline <= Date.now()) throw new WorkerDeadline("worker deadline expired during Git");
- return result;
 }
 
 async function revParse(worktree: string, rev: string, deadline?: number): Promise<string | null> {
