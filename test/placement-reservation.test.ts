@@ -6,6 +6,11 @@ import { openWorkerDatabase } from "../src/remote-test/worker-ledger.ts";
 import { acquireCapacity } from "../src/remote-test/capacity.ts";
 import { place, type Report } from "./placement-reservation.ts";
 
+type Outcome = Awaited<ReturnType<typeof place>>;
+function assertReserved(result: Outcome | undefined): asserts result is Extract<Outcome, { kind: "reserved" }> {
+ if (result?.kind !== "reserved") throw Error(`Expected reservation, received ${JSON.stringify(result)}`);
+}
+
 let root: string, a: Report, b: Report;
 beforeEach(async () => {
  root = await realpath(await mkdtemp(join(tmpdir(), "placement-")));
@@ -20,7 +25,7 @@ test("a named and an automatic request race for a single slot and the loser sees
   place(root, [a], { attempt: "automatic", target: "auto" }),
  ]);
  const winner = outcomes.find(result => result.kind === "reserved");
- if (!winner) throw Error("missing winner");
+ assertReserved(winner);
  expect(winner.id).toBe("a");
  expect(outcomes.find(result => result.kind === "refused")).toEqual({ kind: "refused", reasons: ["a: busy"] });
  await winner.release();
@@ -37,7 +42,7 @@ test("two automatic callers with the same preferred candidate split across two s
 test("expired observation and expired request cannot launch or displace an active owner", async () => {
  const request = { attempt: "one", target: "a" };
  const winner = await place(root, [a], request, { now: () => 9, expires: 10 });
- if (winner.kind !== "reserved") throw Error("missing winner");
+ assertReserved(winner);
  expect(await place(root, [a, b], { ...request, attempt: "late" }, { now: () => 10, expires: 10 })).toEqual({ kind: "refused", reasons: ["expired"] });
  expect(await place(root, [a, b], { ...request, attempt: "other" }, { now: () => 11 })).toEqual({ kind: "refused", reasons: ["a: busy"] });
  await winner.release();
@@ -62,7 +67,7 @@ test("one durable binding makes cross-machine duplicates lookup-only even after 
  const request = { attempt: "same-generation", target: "auto" };
  const results = await Promise.all([a, b].map(report => place(root, [report], request)));
  const winner = results.find(result => result.kind === "reserved");
- if (!winner) throw Error("missing winner");
+ assertReserved(winner);
  const replay = { kind: "lookup", id: winner.id } as const;
  expect(results.find(r => r.kind === "lookup")).toEqual(replay);
  await winner.release();
@@ -92,11 +97,11 @@ test("a deadline crossed during reservation releases the unused slot without bin
 
 test("automatic selection breaks ties by ID and can prefer a different machine", async () => {
  const preferred = await place(root, [a, b], { attempt: "preferred", target: "auto", prefer: "b" });
- if (preferred.kind !== "reserved") throw Error("missing winner");
+ assertReserved(preferred);
  expect(preferred.id).toBe("b");
  await preferred.release();
  const stable = await place(root, [b, a], { attempt: "stable", target: "auto" });
- if (stable.kind !== "reserved") throw Error("missing winner");
+ assertReserved(stable);
  expect(stable.id).toBe("a");
  await stable.release();
 });
@@ -109,7 +114,7 @@ test("same-slot duplicates see busy before binding and lookup once the winner bi
    expect(await place(root, [a], request)).toEqual({ kind: "refused", reasons: ["a: busy"] });
    return pending;
   } });
-  if (winner.kind !== "reserved") throw Error("missing winner");
+  assertReserved(winner);
   const slot = await acquireCapacity(directory);
   expect(slot).toBeNull();
   await winner.release();
@@ -125,7 +130,7 @@ test("expiry during a competing reservation returns the existing assignment", as
   now: () => tick, expires: 10,
   acquire: async directory => {
    const winner = await place(root, [b], request, { now: () => tick, expires: 10 });
-   if (winner.kind !== "reserved") throw Error("missing winner");
+   assertReserved(winner);
    await winner.release();
    tick = 10;
    return acquireCapacity(directory);
