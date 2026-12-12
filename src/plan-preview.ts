@@ -1,3 +1,4 @@
+import { parseDocument } from "yaml";
 import { z } from "zod";
 import { readRequest } from "./request-stdin.ts";
 
@@ -79,10 +80,17 @@ function wholeNumbers(_key: string, value: unknown, context?: { source?: string 
  return value;
 }
 
+function parsePlan(text: string): unknown {
+ const input: unknown = JSON.parse(text, wholeNumbers);
+ const document = parseDocument(text, { schema: "json", uniqueKeys: true, prettyErrors: false });
+ if (document.errors.length) throw new Error("Expected unique JSON object keys");
+ return input;
+}
+
 export async function runPlanPreview(): Promise<void> {
  let result;
  try {
-  result = previewPlan(await readRequest(wholeNumbers));
+  result = previewPlan(await readRequest(parsePlan));
  } catch {
   process.stdout.write('{"version":1,"kind":"unavailable","reason":"invalid-request"}\n');
   process.exitCode = 2;
