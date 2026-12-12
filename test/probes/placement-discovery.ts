@@ -47,11 +47,11 @@ const other = await signedAt(signB, now);
 assert.equal((await verifyBidResponse(current, createInMemoryRegistry())).valid, false);
 assert.equal((await verifyBidResponse({ ...current, load: 1 }, registry)).valid, false);
 
-async function discover(first: Bid) {
+async function discover(first: Bid, second: Bid) {
  const result = await collectBids({ taskId, registry, deadlineMs: 100, selectionStrategy: strategy,
   source: async (accept: (bid: Bid) => Promise<void>) => {
    await accept(first);
-   await accept(other);
+   await accept(second);
    return { unsubscribe: () => Promise.resolve() };
   } });
  assert.equal(result.drops.length, 0);
@@ -60,8 +60,8 @@ async function discover(first: Bid) {
  return result.bids as Bid[];
 }
 
-const candidates = await discover(current);
-const stale = await discover(old);
+const candidates = await discover(current, other);
+const stale = await discover(old, other);
 const recent = (at: number) => at <= now && now - at <= 120_000;
 function winner(bids: Bid[], change: Partial<typeof fresh>, allowed = [a, b]) {
  const rows = new Map([[a, { ...fresh, ...change }], [b, fresh]]);
@@ -75,6 +75,7 @@ function winner(bids: Bid[], change: Partial<typeof fresh>, allowed = [a, b]) {
 }
 
 assert.equal(winner(candidates, {}), a);
+assert.equal(winner(await discover(other, current), {}), a);
 assert.equal(winner(candidates, {}, [b]), b);
 assert.equal(winner(candidates, {}, []), undefined);
 assert.equal(winner(stale, {}), b);
