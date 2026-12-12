@@ -30,11 +30,14 @@ const request = z.object({
 }).strict();
 
 type LimitState = "within" | "soft" | "hard" | "unknown";
+function isHumanDimension(dimension: Dimension): boolean {
+ return dimension === "humanMinutes" || dimension === "attentionMinutes";
+}
+
 function assess(dimension: Dimension, values: z.infer<typeof budget>) {
  const { used, estimated, soft, hard } = values;
  const projected = used === null || estimated === null ? null : used + estimated;
- const human = dimension === "humanMinutes" || dimension === "attentionMinutes";
- const noDemand = human && estimated === 0;
+ const noDemand = isHumanDimension(dimension) && estimated === 0;
  let state: LimitState;
  if ((projected ?? used ?? estimated ?? 0) >= hard) state = "hard";
  else if (projected === null) state = "unknown";
@@ -54,7 +57,7 @@ export function previewPlan(input: unknown) {
  const { budgets, actualBps, targetBps, protectedTime, urgent, ...identity } = request.parse(input);
  const driftBps = actualBps === null || targetBps === null ? null : actualBps - targetBps;
  const assessments = (Object.keys(dimensions) as Dimension[]).map(key => assess(key, budgets[key]));
- const protectedDemand = protectedTime && (budgets.humanMinutes.estimated !== 0 || budgets.attentionMinutes.estimated !== 0);
+ const protectedDemand = protectedTime && assessments.some(a => isHumanDimension(a.dimension) && !a.noDemand);
  const states: LimitState[] = [];
  const reasons: string[] = [];
  for (const { dimension, state, noDemand } of assessments) {

@@ -50,9 +50,21 @@ test("unknown readings require review and known hard pressure wins over missing 
  expect(previewPlan({ ...request, actualBps: null }).recommendation).toBe("review");
  expect(previewPlan({ ...next, actualBps: 2000 }).recommendation).toBe("review");
  expect(previewPlan(next)).toMatchObject({ recommendation: "review", driftBps: null, reasons: ["attentionMinutes:unknown", "unknown-share"] });
- expect(previewPlan({ ...next, protectedTime: true }).recommendation).toBe("defer");
  expect(previewPlan({ ...next, budgets: { ...next.budgets, costMinor: { ...budget, used: null, estimated: 120 } } }).recommendation).toBe("defer");
 });
+
+for (const dimension of ["humanMinutes", "attentionMinutes"]) {
+ test(`unknown ${dimension} alone requires deferral during protected time`, () => {
+  const zero = { ...budget, estimated: 0 };
+  const autonomous = { ...budgets, humanMinutes: zero, attentionMinutes: zero };
+  const unknown = { ...autonomous, [dimension]: { ...zero, estimated: null } };
+  expect(previewPlan({ ...request, protectedTime: true, budgets: autonomous }).recommendation).toBe("raise-priority");
+  expect(previewPlan({ ...request, budgets: unknown }).recommendation).toBe("review");
+  expect(previewPlan({ ...request, protectedTime: true, budgets: unknown })).toMatchObject({
+   recommendation: "defer", reasons: [`${dimension}:unknown`, "protected-time", "below-target"],
+  });
+ });
+}
 
 test("reject unrecognized fields, missing dimensions, invalid IDs, ranges and noninteger readings", () => {
  for (const change of [
