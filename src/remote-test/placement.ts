@@ -53,6 +53,7 @@ export type PlacementRecord = z.infer<typeof selection> & Partial<z.infer<typeof
 
 function initialize(db: Database) {
  db.run(`CREATE TABLE IF NOT EXISTS pending (scope TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS legacy_submissions (job TEXT PRIMARY KEY, scope TEXT NOT NULL, digest TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS placements (
    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
    decision TEXT NOT NULL,
@@ -97,6 +98,7 @@ export async function reservePlacement(root: string, input: WorkerRequest, place
    (item.observedAt !== undefined && item.observedAt > now) || (item.validUntil !== undefined && item.validUntil <= now)
   ))) return false;
   if (db.query("SELECT 1 FROM placements WHERE request=? OR job=?").get(requestId, jobId)) return false;
+  if (db.query("SELECT 1 FROM legacy_submissions WHERE job=? UNION ALL SELECT 1 FROM pending WHERE job=? LIMIT 1").get(jobId, jobId)) return false;
   const latest = db.query<{ decision: string }, [string]>(
    "SELECT decision FROM placements WHERE scope=? AND job IS NOT NULL ORDER BY generation DESC LIMIT 1",
   ).get(scopeId);
@@ -120,6 +122,7 @@ export async function releasePlacement(root: string, input: WorkerRequest, resul
  return write(root, db => {
   if (!db.query("DELETE FROM pending WHERE scope=? AND job=? AND digest=?").run(request.scopeId, request.jobId, digest).changes) return false;
   const saved = db.query<{ decision: string }, [string]>("SELECT decision FROM placements WHERE job=?").get(request.jobId);
+  if (!saved) db.query("INSERT INTO legacy_submissions(job,scope,digest) VALUES (?,?,?)").run(request.jobId, request.scopeId, digest);
   if (saved && (assignment.parse(JSON.parse(saved.decision)).requestDigest !== digest ||
     !db.query("UPDATE placements SET status=? WHERE job=? AND status='pending'").run(terminal, request.jobId).changes)) {
    throw Error("Conflicting placement release");
@@ -128,7 +131,7 @@ export async function releasePlacement(root: string, input: WorkerRequest, resul
  });
 }
 
-async function read(root: string, filter: string, ...params: string[]): Promise<PlacementRecord[]> {
+async function readLedger<T>(root: string, missing: T, lookup: (db: Database) => T): Promise<T> {
  let path: string;
  try {
   await privateDirectory(root);
@@ -136,34 +139,74 @@ async function read(root: string, filter: string, ...params: string[]): Promise<
   const info = await lstat(path);
   if (!info.isFile() || !isOperatorPrivate(info) || info.nlink !== 1) throw Error("Unsafe placement ledger");
  } catch (error) {
-  if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+  if (error instanceof Error && "code" in error && error.code === "ENOENT") return missing;
   throw error;
  }
  const db = new Database(path, { readonly: true, strict: true });
  try {
   db.run("PRAGMA busy_timeout=5000");
-  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='placements'").get()) return [];
-  const records = db.query<{ sequence: number; decision: string; status: string }, string[]>(
-   `SELECT sequence,decision,status FROM placements WHERE ${filter} ORDER BY sequence DESC LIMIT 100`,
-  ).all(...params);
-  return records.reverse().map(row => {
-   const entry = decision.parse(JSON.parse(row.decision));
-   if (!("jobId" in entry) && row.status !== "refused") throw Error("Invalid placement status");
-   return { ...entry, sequence: row.sequence, status: status.parse(row.status) };
-  });
+  return db.transaction(() => lookup(db))();
  } finally { db.close(); }
+}
+
+function hasTable(db: Database, name: string) {
+ return db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== null;
+}
+
+function history(db: Database, filter: string, ...params: (string | number)[]): PlacementRecord[] {
+ if (!hasTable(db, "placements")) return [];
+ const records = db.query<{ sequence: number; decision: string; status: string }, (string | number)[]>(
+  `SELECT sequence,decision,status FROM placements WHERE ${filter} ORDER BY sequence DESC LIMIT 100`,
+ ).all(...params);
+ return records.reverse().map(row => {
+  const entry = decision.parse(JSON.parse(row.decision));
+  if (!("jobId" in entry) && row.status !== "refused") throw Error("Invalid placement status");
+  return { ...entry, sequence: row.sequence, status: status.parse(row.status) };
+ });
+}
+
+function read(root: string, filter: string, ...params: (string | number)[]) {
+ return readLedger(root, [], db => history(db, filter, ...params));
+}
+
+export async function matchesPlacementLookup(root: string, input: WorkerRequest) {
+ const request = WorkerRequestSchema.parse(input);
+ const { jobId, scopeId, generation, repository, executorId } = request;
+ const digest = workerRequestDigest(request);
+ return readLedger(root, false, db => {
+  const placement = history(db, "job=?", jobId).at(0);
+  if (placement) {
+   return placement.jobId === jobId && placement.scopeId === scopeId && placement.generation === generation &&
+    placement.repository === repository && placement.executorId === executorId && placement.requestDigest === digest;
+  }
+  for (const table of ["pending", "legacy_submissions"]) {
+   if (!hasTable(db, table)) continue;
+   const rows = db.query<{ scope: string; digest: string }, [string]>(
+    `SELECT scope,digest FROM ${table} WHERE job=? LIMIT 2`,
+   ).all(jobId);
+   if (rows.length) return rows.length === 1 && rows[0].scope === scopeId && rows[0].digest === digest;
+  }
+  return false;
+ });
 }
 
 export async function lookupPlacement(root: string, requestId: string): Promise<PlacementRecord | null> {
  return (await read(root, "request=?", token.parse(requestId))).at(0) ?? null;
 }
 
-export function listPlacements(root: string, attemptId: string) {
- return read(root, "attempt=?", token.parse(attemptId));
+const cursor = stamp.positive();
+
+export function listPlacements(root: string, attemptId: string, beforeSequence?: number) {
+ const id = token.parse(attemptId);
+ return beforeSequence === undefined ? read(root, "attempt=?", id)
+  : read(root, "attempt=? AND sequence<?", id, cursor.parse(beforeSequence));
 }
 
-export function listScopePlacements(root: string, repository: string, scopeId: string) {
- return read(root, "repository=? AND scope=?", RepositoryIdSchema.parse(repository), Sha256Schema.parse(scopeId));
+export function listScopePlacements(root: string, repository: string, scopeId: string, beforeSequence?: number) {
+ const repo = RepositoryIdSchema.parse(repository);
+ const scope = Sha256Schema.parse(scopeId);
+ return beforeSequence === undefined ? read(root, "repository=? AND scope=?", repo, scope)
+  : read(root, "repository=? AND scope=? AND sequence<?", repo, scope, cursor.parse(beforeSequence));
 }
 
 export async function lookupJobPlacement(root: string, jobId: string): Promise<PlacementRecord | null> {

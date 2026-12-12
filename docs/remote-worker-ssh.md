@@ -90,6 +90,8 @@ ranger remote-test worker-status --config /private/ranger/target.json \
 
 The placement record survives release. A pending record means delivery may be uncertain. A saved receipt says nothing about Git adoption, independent verification or slot cleanup. A refusal recorded before an attempt exists has its own request identity. The ledger can store an explicit capacity sample time and validity deadline separately. The configured SSH path supplies neither.
 
+Lookup requires a matching placement or a matching legacy reservation digest. Ranger retains that digest when it releases an older pending reservation, so a later lookup can recover the same result. A standalone request file without this evidence cannot authorize a connection. For a historical request released before this upgrade, preserve the local files for reconciliation.
+
 Lookup sends only the saved header. A successful reply can include the entire return bundle, up to 64 MiB before base64 encoding. Ranger verifies the digest before releasing the reservation and discards the bundle after lookup. It never starts a worker or applies commits. A verified reply saves `<uuid>.receipt.json` privately and clears the matching reservation. The printed summary omits the executor ID, upstream host, logs and bundle.
 
 - Exit 0 means the worker reported success. Verify adoption separately. Exit 1 with a receipt means the pass failed.

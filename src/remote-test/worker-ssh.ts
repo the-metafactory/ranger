@@ -6,7 +6,7 @@ import { z } from "zod";
 import { privateDirectory } from "./artifacts.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
-import { lookupJobPlacement, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
+import { matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
 import { readPrivateJson, saveJob } from "./private-io.ts";
 import { readBundleSnapshot, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
@@ -133,12 +133,7 @@ export async function lookupSshWorkerPass(input: WorkerSshTarget, lookup: Worker
   request.repository !== context.repository || request.repository !== target.repository || request.executorId !== target.executorId) {
   throw Error("Worker lookup identity mismatch");
  }
- const placement = await lookupJobPlacement(context.stateRoot, jobId);
- if (placement && (placement.jobId !== jobId || placement.scopeId !== request.scopeId ||
-  placement.generation !== request.generation || placement.repository !== request.repository ||
-  placement.executorId !== request.executorId || placement.requestDigest !== workerRequestDigest(request))) {
-  throw Error("Worker lookup identity mismatch");
- }
+ if (!await matchesPlacementLookup(context.stateRoot, request)) throw Error("Worker lookup identity mismatch");
  return exchange(target, context, request, files);
 }
 

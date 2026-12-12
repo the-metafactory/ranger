@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
+import { listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
 import { openWorkerDatabase, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
 
@@ -110,16 +110,27 @@ test("exact targets, bounded reasons, valid clocks and private reads", async () 
 test("an older unresolved scope blocks submission and can still be released without backfilling a decision", async () => {
  const root = await setup();
  const job = request();
+ expect(await matchesPlacementLookup(root, job)).toBe(false);
+ expect(await readdir(root)).toEqual([]);
+ const verify = async () => {
+  expect(await matchesPlacementLookup(root, job)).toBe(true);
+  expect(await matchesPlacementLookup(root, { ...job, executorId: "other" })).toBe(false);
+  expect(await matchesPlacementLookup(root, { ...job, scopeId: "sha256:" + "d".repeat(64) })).toBe(false);
+  expect(await matchesPlacementLookup(root, { ...job, jobId: randomUUID() })).toBe(false);
+ };
  const db = await openWorkerDatabase(root, database);
  try {
   db.run("CREATE TABLE pending (scope TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL) STRICT");
   db.query("INSERT INTO pending VALUES (?,?,?)").run(job.scopeId, job.jobId, workerRequestDigest(job));
  } finally { db.close(); }
+ await verify();
  expect(await lookupPlacement(root, job.jobId)).toBeNull();
  expect(await reservePlacement(root, request(), identity)).toBe(false);
  expect(await releasePlacement(root, job, "receipt")).toBe(true);
  expect(await lookupPlacement(root, job.jobId)).toBeNull();
+ expect(await reservePlacement(root, job, identity)).toBe(false);
  expect(await reservePlacement(root, request(), identity)).toBe(true);
+ await verify();
 });
 
 test("an expired or future selected sample cannot admit work or consume a pending slot", async () => {
@@ -144,4 +155,23 @@ test("a failed placement insert rolls back its pending claim", async () => {
   await expect(reservePlacement(root, request())).rejects.toThrow("write denied");
   expect(db.query("SELECT job FROM pending").all()).toEqual([]);
  } finally { db.close(); }
+});
+
+test("older pages remain reachable through both exclusive sequence cursors", async () => {
+ const root = await setup();
+ for (let i = 0; i < 101; i++) {
+  const job = request();
+  await reservePlacement(root, job, identity);
+  await releasePlacement(root, job, "receipt");
+ }
+ for (const page of [
+  (before?: number) => listPlacements(root, identity.attemptId, before),
+  (before?: number) => listScopePlacements(root, scope.repository, scope.scopeId, before),
+ ]) {
+  const latest = await page();
+  expect(latest).toHaveLength(100);
+  const older = await page(latest[0].sequence);
+  expect(older.map(record => record.sequence)).toEqual([1]);
+  expect(await page(older[0].sequence)).toEqual([]);
+ }
 });
