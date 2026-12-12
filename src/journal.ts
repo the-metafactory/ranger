@@ -1,3 +1,5 @@
+import { PlacementIntentSchema, type PlacementIntent } from "./remote-test/placement-intent.ts";
+import type { RangerMapConfig } from "./config.ts";
 import { beginAttempt, completeSession, handoverSession, liveWorkFactsFor, type LiveWorkFacts } from "./live-work-journal.ts";
 import { conflictResume, promotedConflictReason, type ResumeReason } from "./resume-priority.ts";
 import { dlopen, read } from "bun:ffi";
@@ -26,6 +28,7 @@ import {
  type SessionOutcome,
  type SubstrateName,
  vetoes,
+ workerPlacement,
  workers,
  workerStopTargets,
 } from "./store/schema.ts";
@@ -448,7 +451,17 @@ export class Journal {
    .onConflictDoNothing().returning({ nodeId: workers.nodeId }).all().length > 0;
  }
 
- reserveWorker(row: WorkerRow, patch: WorkerPatch = {}, at = new Date()): number | null {
+ workerPlacement(map: RangerMapConfig, nodeId: string): PlacementIntent | undefined {
+  const row = this.db.select().from(workerPlacement).where(and(eq(workerPlacement.repo, map.repo), eq(workerPlacement.nodeId, nodeId))).get();
+  if (!row) return;
+  const backend = map.workerBackend;
+  if (row.root !== map.root || !backend?.pool || backend.kind !== "ssh" || backend.configFile !== row.configFile || backend.stateRoot !== row.stateRoot) {
+   throw new Error("Recorded placement requires the original SSH backend");
+  }
+  if (row.intent !== "null") return PlacementIntentSchema.parse(JSON.parse(row.intent));
+ }
+
+ reserveWorker(row: WorkerRow, patch: WorkerPatch = {}, at = new Date(), fresh?: { map: RangerMapConfig; placement?: PlacementIntent }): number | null {
   using lock = this.lockGeneration(row.nodeId, row.repo);
   if (!lock) return null;
   const startedAt = at.toISOString();
@@ -462,6 +475,16 @@ export class Journal {
     .returning({ generation: workers.generation }).all();
    const generation = reserved.at(0)?.generation;
    if (generation === undefined) return null;
+   if (fresh) {
+    const { repo, nodeId, root } = row;
+    this.db.delete(workerPlacement).where(and(eq(workerPlacement.repo, repo), eq(workerPlacement.nodeId, nodeId))).run();
+    const backend = fresh.map.workerBackend;
+    if (fresh.placement || backend?.pool) {
+     if (!backend?.pool || backend.kind !== "ssh" || fresh.map.repo !== repo || fresh.map.root !== root) throw new Error("Invalid placement backend");
+     const intent = JSON.stringify(PlacementIntentSchema.nullable().parse(fresh.placement ?? null));
+     this.db.insert(workerPlacement).values({ repo, nodeId, root, configFile: backend.configFile, stateRoot: backend.stateRoot, intent }).run();
+    }
+   }
    beginAttempt(this.db, { repo: row.repo, nodeId: row.nodeId, generation }, startedAt);
    return generation;
   });

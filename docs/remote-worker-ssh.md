@@ -88,7 +88,7 @@ ranger remote-test worker-status --config /private/ranger/target.json \
   --state-root /private/ranger/submissions --job f0e583bb-8123-43fb-b743-4d7c785d20df
 ```
 
-The placement record survives release. A pending record means delivery may be uncertain. A saved receipt says nothing about Git adoption, independent verification or slot cleanup. A refusal recorded before an attempt exists has its own request identity. The ledger can store an explicit capacity sample time and validity deadline separately. The configured SSH path supplies neither.
+The placement record survives release. A pending record means delivery may be uncertain. A saved receipt says nothing about Git adoption, independent verification or slot cleanup. A refusal recorded before an attempt exists has its own request identity. The ledger can store an explicit capacity sample time and validity deadline separately. The single-target SSH path supplies neither. The [opt-in pool](placement-reservations.md#opt-in-ssh-admission) records fresh operator samples and requires a shared executor slot.
 
 Lookup requires a matching placement or a matching legacy reservation digest. Ranger retains that digest when it releases an older pending reservation, so a later lookup can recover the same result. A standalone request file without this evidence cannot authorize a connection. For a historical request released before this upgrade, preserve the local files for reconciliation.
 

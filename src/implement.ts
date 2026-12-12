@@ -254,7 +254,7 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
  recordedBase: string; fetchedBaseTip: string | null;
  runner?: SshRunner;
  sshFence?: {
-  nodeId: string; generation: number; journal: Pick<Journal, "withGeneration" | "liveWorkFactsFor">;
+  nodeId: string; generation: number; journal: Pick<Journal, "withGeneration" | "liveWorkFactsFor" | "workerPlacement">;
   fence: (action: string) => void; lane: "research" | "implement";
  };
 }): WorkerRun {
@@ -272,6 +272,8 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
     const owner = { repo: ctx.map.repo, nodeId, generation };
     const facts = journal.liveWorkFactsFor([owner])?.get(owner);
     const transport = ctx.workerTransport ?? await configuredWorkerTransport(selection.configFile, {
+     pool: selection.pool === true,
+     placement: journal.workerPlacement(ctx.map, nodeId),
      liveWork: facts && { attemptId: facts.attemptId, sessionId: facts.sessionId },
      repository, generation, scopeId, runner: pass.runner, fence, acceptsBlockedReport: lane === "implement" ? true : undefined, stateRoot: selection.stateRoot,
     });

@@ -5,8 +5,9 @@ import { z } from "zod";
 import { privateDirectory } from "./artifacts.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { NameSchema, RemoteTestJobSchema, RepositoryIdSchema, Sha256Schema } from "./contract.ts";
-import { openWorkerDatabase, workerRequestDigest } from "./worker-ledger.ts";
-import { WorkerRequestSchema, type WorkerRequest } from "./worker-request.ts";
+import { PlacementHandleSchema, PlacementIntentSchema } from "./placement-intent.ts";
+import { openWorkerDatabase, validWorkerCleanup, workerBundleDigest, workerRequestDigest } from "./worker-ledger.ts";
+import { PLACEMENT_MAX_AGE_MS, WorkerRefusalSchema, WorkerRequestSchema, type WorkerRequest, type WorkerRefusal } from "./worker-request.ts";
 
 const ledger = "worker-submissions.sqlite";
 const token = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
@@ -18,6 +19,7 @@ const target = z.object({
  observedAt: stamp.optional(), validUntil: stamp.optional(),
 }).strict();
 const refused = target.extend({
+ executorId: NameSchema.optional(),
  decision: z.literal("refused"), reason: z.enum(["excluded", "manual", "stale", "busy", "unavailable", "policy", "expired", "capacity"]),
 });
 const candidate = z.discriminatedUnion("decision", [refused, target.extend({ decision: z.literal("selected") })]);
@@ -31,6 +33,7 @@ const selection = z.object({
 }).strict();
 const refusal = selection.extend({ generation: job.generation.optional(), targets: z.array(refused).min(1).max(128).readonly() });
 const assignment = selection.extend({
+ refusalReason: WorkerRefusalSchema.optional(),
  generation: job.generation, executorId: NameSchema, jobId: job.jobId, requestDigest: Sha256Schema,
  attemptId: token.optional(), sessionId: token.optional(),
 });
@@ -65,6 +68,9 @@ function initialize(db: Database) {
    attempt TEXT AS (json_extract(decision,'$.attemptId')),
    repository TEXT AS (json_extract(decision,'$.repository')) NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS placement_admissions (
+   request TEXT PRIMARY KEY, host TEXT, endpoint TEXT, fingerprint TEXT NOT NULL, intent TEXT NOT NULL
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS placement_progress (
    job TEXT PRIMARY KEY, digest TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('disconnected','receipt','adopted','verified')),
    receipt TEXT, revision TEXT
@@ -76,7 +82,7 @@ function initialize(db: Database) {
   CREATE INDEX IF NOT EXISTS placement_scope ON placements(repository,scope);`);
 }
 
-async function write(root: string, update: (db: Database) => boolean) {
+async function write<T>(root: string, update: (db: Database) => T) {
  const db = await openWorkerDatabase(root, ledger);
  try {
   return db.transaction(() => {
@@ -94,37 +100,59 @@ export async function recordPlacementRefusal(root: string, input: z.infer<typeof
 
 export async function reservePlacement(root: string, input: WorkerRequest, placement: PlacementIntent = {}) {
  const request = WorkerRequestSchema.parse(input);
+ if (request.requiresSharedSlot) return false;
+ return write(root, db => {
+  const outstanding = db.query(`SELECT 1 FROM pending
+   CROSS JOIN placements AS p ON p.job=pending.job
+   CROSS JOIN placement_admissions AS a ON a.request=p.request LIMIT 1`).get();
+  if (outstanding) return false;
+  const pool = db.query(`SELECT 1 FROM placements AS p JOIN placement_admissions AS a ON a.request=p.request
+   WHERE p.scope=? AND p.generation=? AND p.job IS NOT NULL LIMIT 1`).get(request.scopeId, request.generation);
+  return !pool && reserve(db, request, placement) === true;
+ });
+}
+
+function reserve(db: Database, request: WorkerRequest, placement: PlacementIntent) {
  const { scopeId, repository, generation, jobId, executorId } = request;
  const { requestId = jobId, attemptId, sessionId, mode = "default", targets = [{ executorId, decision: "selected" }] } = intent.parse(placement);
  const requestDigest = workerRequestDigest(request);
  const entry = decision.parse({ requestId, repository, scopeId, generation, mode, targets, jobId, executorId, requestDigest, attemptId, sessionId });
- return write(root, db => {
-  const now = Date.now();
-  if (entry.targets.some(item => item.decision === "selected" && (
-   (item.observedAt !== undefined && item.observedAt > now) || (item.validUntil !== undefined && item.validUntil <= now)
-  ))) return false;
-  if (db.query("SELECT 1 FROM placements WHERE request=? OR job=?").get(requestId, jobId)) return false;
-  if (db.query("SELECT 1 FROM legacy_submissions WHERE job=? UNION ALL SELECT 1 FROM pending WHERE job=? LIMIT 1").get(jobId, jobId)) return false;
-  const latest = db.query<{ decision: string }, [string]>(
-   "SELECT decision FROM placements WHERE scope=? AND job IS NOT NULL ORDER BY generation DESC LIMIT 1",
-  ).get(scopeId);
-  if (latest) {
-   const previous = assignment.parse(JSON.parse(latest.decision));
-   if (previous.generation > generation || previous.repository !== repository) return false;
-   if (previous.generation === generation && (previous.executorId !== executorId || previous.attemptId !== attemptId || previous.mode !== mode)) return false;
-  }
-  if (attemptId && db.query("SELECT 1 FROM placements WHERE attempt=? AND (scope!=? OR generation!=?) LIMIT 1").get(attemptId, scopeId, generation)) return false;
-  if (!db.query("INSERT INTO pending(scope,job,digest) VALUES (?,?,?) ON CONFLICT(scope) DO NOTHING")
-   .run(scopeId, jobId, requestDigest).changes) return false;
-  db.query("INSERT INTO placements(decision,status) VALUES (?,'pending')").run(JSON.stringify(entry));
-  return true;
- });
+ if (db.query("SELECT 1 FROM placements WHERE request=? OR job=?").get(requestId, jobId)) return false;
+ if (db.query("SELECT 1 FROM legacy_submissions WHERE job=? UNION ALL SELECT 1 FROM pending WHERE job=? LIMIT 1").get(jobId, jobId)) return false;
+ const latest = db.query<{ decision: string }, [string]>(
+  "SELECT decision FROM placements WHERE scope=? AND job IS NOT NULL ORDER BY generation DESC LIMIT 1",
+ ).get(scopeId);
+ if (latest) {
+  const previous = assignment.parse(JSON.parse(latest.decision));
+  if (previous.generation > generation || previous.repository !== repository) return false;
+  if (previous.generation === generation && (previous.executorId !== executorId || previous.attemptId !== attemptId || previous.mode !== mode)) return false;
+ }
+ if (attemptId && db.query("SELECT 1 FROM placements WHERE attempt=? AND (scope!=? OR generation!=?) LIMIT 1").get(attemptId, scopeId, generation)) return false;
+ const now = Date.now();
+ if (request.requiresSharedSlot && now >= request.deadlineMs) return "expired" as const;
+ if (entry.targets.some(item => item.decision === "selected" && (
+  (item.observedAt !== undefined && item.observedAt > now) || (item.validUntil !== undefined && item.validUntil <= now)
+ ))) return "stale" as const;
+ if (!db.query("INSERT INTO pending(scope,job,digest) VALUES (?,?,?) ON CONFLICT(scope) DO NOTHING")
+  .run(scopeId, jobId, requestDigest).changes) return false;
+ db.query("INSERT INTO placements(decision,status) VALUES (?,'pending')").run(JSON.stringify(entry));
+ return true;
 }
 
-export async function releasePlacement(root: string, input: WorkerRequest, result: z.infer<typeof outcome>, proof?: { receipt: string; revision: string | null }) {
+interface ReceiptProof {
+ receipt: string;
+ revision: string | null;
+ cleanupConfirmed?: true;
+ cleanupAt?: number;
+}
+
+export async function releasePlacement(root: string, input: WorkerRequest, result: z.infer<typeof outcome>, evidence?: ReceiptProof | WorkerRefusal) {
  const request = WorkerRequestSchema.parse(input);
  const digest = workerRequestDigest(request);
  const terminal = outcome.parse(result);
+ const proof = typeof evidence === "string" ? undefined : evidence;
+ const reason = terminal === "refused" ? WorkerRefusalSchema.optional().parse(evidence) : undefined;
+ if (terminal === "receipt" && !validWorkerCleanup(request, proof ?? {})) return false;
  return write(root, db => {
   if (!db.query("DELETE FROM pending WHERE scope=? AND job=? AND digest=?").run(request.scopeId, request.jobId, digest).changes) return false;
   const saved = db.query<{ decision: string }, [string]>("SELECT decision FROM placements WHERE job=?").get(request.jobId);
@@ -132,6 +160,9 @@ export async function releasePlacement(root: string, input: WorkerRequest, resul
   if (saved && (assignment.parse(JSON.parse(saved.decision)).requestDigest !== digest ||
     !db.query("UPDATE placements SET status=? WHERE job=? AND status='pending'").run(terminal, request.jobId).changes)) {
    throw Error("Conflicting placement release");
+  }
+  if (saved && reason) {
+   db.query("UPDATE placements SET decision=json_set(decision,'$.refusalReason',?) WHERE job=?").run(reason, request.jobId);
   }
   if (saved && terminal === "receipt" && proof) {
    db.query("INSERT OR REPLACE INTO placement_progress(job,digest,stage,receipt,revision) VALUES (?,?,'receipt',?,?)")
@@ -183,12 +214,14 @@ function read(root: string, filter: string, ...params: (string | number)[]) {
  return readLedger(root, [], db => history(db, filter, ...params));
 }
 
-export async function matchesPlacementLookup(root: string, input: WorkerRequest) {
+export async function matchesPlacementLookup(root: string, input: WorkerRequest, hostId?: string, endpointDigest?: string) {
  const request = WorkerRequestSchema.parse(input);
  const { jobId, scopeId, generation, repository, executorId } = request;
  const digest = workerRequestDigest(request);
  return readLedger(root, false, db => {
   const placement = history(db, "job=?", jobId).at(0);
+  if (request.requiresSharedSlot && (!hostId || !endpointDigest || !placement || !hasTable(db, "placement_admissions") ||
+   !db.query("SELECT 1 FROM placement_admissions WHERE request=? AND host=? AND endpoint=?").get(placement.requestId, hostId, endpointDigest))) return false;
   if (placement) {
    return placement.jobId === jobId && placement.scopeId === scopeId && placement.generation === generation &&
     placement.repository === repository && placement.executorId === executorId && placement.requestDigest === digest;
@@ -295,5 +328,134 @@ export function advancePlacement(root: string, owner: PlacementOwner, revision: 
   return db.query("UPDATE placement_progress SET stage=? WHERE job=? AND digest=? AND revision=? AND stage=?")
    .run(event === "verified" ? "verified" : "adopted", row.jobId, row.requestDigest, revision,
     event === "verified" ? "adopted" : "receipt").changes === 1;
+ });
+}
+
+export const PlacementSampleSchema = z.object({
+ observedAt: stamp, validUntil: stamp, healthy: z.boolean(), isolated: z.boolean(),
+ freeMemoryBytes: stamp, freeCores: z.number().finite().nonnegative(), available: z.boolean(),
+ cleanupConfirmed: z.boolean(), testsIdle: z.boolean(),
+}).strict();
+
+export const PlacementCandidateSchema = z.object({
+ deadlineMs: stamp.optional(),
+ executorId: NameSchema, hostId: NameSchema, endpointDigest: Sha256Schema, handle: PlacementHandleSchema, alias: target.shape.alias.unwrap(),
+ repository: RepositoryIdSchema, manualOnly: z.boolean(), excluded: z.boolean(), sample: PlacementSampleSchema.optional(),
+}).strict();
+export type PlacementCandidate = z.infer<typeof PlacementCandidateSchema>;
+
+interface AdmissionOptions {
+ saveRequest?: (request: WorkerRequest) => undefined;
+ attemptId: string;
+ sessionId: string;
+ target?: string;
+ defaultTarget?: string;
+ prefer?: readonly string[];
+ exclude?: readonly string[];
+ candidates: readonly PlacementCandidate[];
+}
+
+type Admission =
+ | { kind: "reserved"; request: WorkerRequest; validUntil: number }
+ | { kind: "refused"; reasons: z.infer<typeof refused>["reason"][] }
+ | { kind: "conflict" }
+ | { kind: "replay"; record: PlacementRecord };
+
+const MEMORY_WITH_RESERVE = (1.5 + 1) * 1024 ** 3;
+function ineligible(
+ item: PlacementCandidate, request: Pick<WorkerRequest, "repository" | "deadlineMs">, mode: PlacementRecord["mode"],
+ excluded: readonly string[], now: number,
+): z.infer<typeof refused>["reason"] | undefined {
+ if (item.excluded || excluded.includes(item.handle)) return "excluded";
+ if (item.repository !== request.repository) return "policy";
+ if (item.manualOnly && mode !== "named") return "manual";
+ if (request.deadlineMs <= now) return "expired";
+ const { sample } = item;
+ if (!sample) return "unavailable";
+ if (sample.observedAt > now || now >= sample.validUntil || now - sample.observedAt >= PLACEMENT_MAX_AGE_MS) return "stale";
+ if (!sample.isolated) return "policy";
+ if (!sample.healthy || !sample.cleanupConfirmed) return "unavailable";
+ if (!sample.testsIdle || !sample.available) return "busy";
+ if (sample.freeCores < 2 || sample.freeMemoryBytes < MEMORY_WITH_RESERVE) return "capacity";
+ return undefined;
+}
+
+function rankCandidates(options: AdmissionOptions) {
+ const { prefer, exclude } = options;
+ const requested = PlacementIntentSchema.parse({ target: options.target ?? PlacementHandleSchema.parse(options.defaultTarget), prefer, exclude });
+ const mode: PlacementRecord["mode"] = options.target === undefined ? "default" : requested.target === "auto" ? "auto" : "named";
+ const candidates = z.array(PlacementCandidateSchema).min(1).max(2).parse(options.candidates);
+ for (const key of ["handle", "executorId", "hostId"] as const) {
+  if (new Set(candidates.map(item => item[key])).size !== candidates.length) throw Error("Duplicate placement candidate");
+ }
+ const priority = ({ handle }: PlacementCandidate) => {
+  const rank = requested.prefer?.indexOf(handle) ?? -1;
+  return rank < 0 ? Infinity : rank;
+ };
+ const ranked = candidates.filter(item => mode === "auto" || requested.target === item.handle)
+  .sort((a, b) => priority(a) - priority(b) || (a.executorId < b.executorId ? -1 : 1));
+ return { mode, requested, candidates, ranked };
+}
+
+export async function admitPlacement(root: string, input: Omit<WorkerRequest, "executorId">, options: AdmissionOptions): Promise<Admission> {
+ const attemptId = token.parse(options.attemptId);
+ const sessionId = token.parse(options.sessionId);
+ const { mode, requested, candidates, ranked } = rankCandidates(options);
+ const template = WorkerRequestSchema.parse({ ...input, executorId: candidates[0].executorId });
+ const { jobId: requestId, generation, repository, scopeId } = template;
+ const intentHash = workerBundleDigest(Buffer.from(JSON.stringify([mode, requested])));
+ const fingerprint = workerBundleDigest(Buffer.from(JSON.stringify([
+  { ...template, executorId: undefined }, attemptId, sessionId, intentHash,
+ ])));
+ return write<Admission>(root, db => {
+  const saved = history(db, "request=?", requestId).at(0);
+  if (saved) {
+   const same = db.query("SELECT 1 FROM placement_admissions WHERE request=? AND fingerprint=?").get(requestId, fingerprint);
+   return same ? { kind: "replay", record: saved } : { kind: "conflict" };
+  }
+  const prior = latest(db, scopeId);
+  if (prior && (prior.repository !== repository || prior.status === "pending" || (prior.generation ?? 0) > generation)) return { kind: "conflict" };
+  if (prior?.generation === generation) {
+   const bound = ranked.find(item => item.executorId === prior.executorId);
+   if (prior.attemptId !== attemptId || !bound ||
+    !db.query("SELECT 1 FROM placement_admissions WHERE request=? AND intent=? AND host=? AND endpoint=?")
+     .get(prior.requestId, intentHash, bound.hostId, bound.endpointDigest)) return { kind: "conflict" };
+  }
+  const remember = (item: PlacementCandidate | null) => db.query("INSERT INTO placement_admissions(request,host,endpoint,fingerprint,intent) VALUES (?,?,?,?,?)")
+   .run(requestId, item?.hostId ?? null, item?.endpointDigest ?? null, fingerprint, intentHash);
+  const occupied = db.query<{ host: string | null; executor: string | null }, []>(`
+   SELECT a.host, json_extract(p.decision,'$.executorId') AS executor FROM pending AS outstanding
+   LEFT JOIN placements AS p ON p.job=outstanding.job AND p.scope=outstanding.scope
+   LEFT JOIN placement_admissions AS a ON a.request=p.request LIMIT 2`).all();
+  const rejected: z.infer<typeof refused>[] = [];
+  if (!ranked.length) rejected.push({ decision: "refused", reason: "policy" });
+  for (const item of ranked) {
+   const { executorId, alias, hostId, sample } = item;
+   if (prior?.generation === generation && prior.executorId !== executorId) continue;
+   const deadlineMs = Math.min(template.deadlineMs, item.deadlineMs ?? Infinity);
+   const reason = ineligible(item, { repository, deadlineMs }, mode, requested.exclude ?? [], Date.now());
+   const busy = occupied.length >= 2 || occupied.some(other => !other.host || other.host === hostId || other.executor === executorId);
+   if (!sample || reason || busy) {
+    rejected.push({ executorId, alias, decision: "refused", reason: reason ?? "busy" });
+    continue;
+   }
+   const { observedAt } = sample;
+   const validUntil = Math.min(sample.validUntil, observedAt + PLACEMENT_MAX_AGE_MS);
+   const request = WorkerRequestSchema.parse({ ...template, executorId, deadlineMs, requiresSharedSlot: true, capacityObservedAt: observedAt, capacityValidUntil: validUntil });
+   const selected = { executorId, alias, observedAt, validUntil, decision: "selected" } as const;
+   const result = reserve(db, request, { attemptId, sessionId, mode, targets: [...rejected, selected] });
+   if (!result) return { kind: "conflict" };
+   if (result !== true) {
+    rejected.push({ executorId, alias, decision: "refused", reason: result });
+    continue;
+   }
+   options.saveRequest?.(request);
+   remember(item);
+   return { kind: "reserved", request, validUntil };
+  }
+  const entry = refusal.parse({ requestId, generation, repository, scopeId, mode, targets: rejected });
+  db.query("INSERT INTO placements(decision,status) VALUES (?,'refused')").run(JSON.stringify(entry));
+  remember(null);
+  return { kind: "refused", reasons: entry.targets.map(item => item.reason) };
  });
 }

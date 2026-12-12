@@ -1,3 +1,4 @@
+import { matchesPlacementBrief } from "./remote-test/placement-intent.ts";
 import { hasMergeConflict } from "./forge.ts";
 import { conflictResume, promotedConflictReason } from "./resume-priority.ts";
 import { resolveNodeSelector, workerPreflight, type DispatchDeps } from "./node-dependency.ts";
@@ -113,6 +114,7 @@ export type ClaimFn = (
 ) => Promise<ClaimResult>;
 
 export interface ClaimNodeArgs extends DispatchDeps {
+ placement?: import("./remote-test/placement-intent.ts").PlacementIntent;
  config?: RangerConfig;
  journal: Journal;
  map: RangerMapConfig;
@@ -153,6 +155,9 @@ export async function claimNode(args: ClaimNodeArgs): Promise<ClaimNodeOutcome> 
  const now = () => args.now?.() ?? new Date();
  const owned = args.owned ?? (() => {});
  owned();
+ if (!matchesPlacementBrief(node.body, args.placement)) {
+  return { claimed: false, messageId: null, error: "This brief requires its confirmed placement" };
+ }
  const previous = journal.getWorker(node.id, map.repo);
  const startHold = journal.listWorkers(map.repo, map.root).find(row => row.status === "parked" && row.outcome?.includes(FRESH_START_FAILURE));
  if (startHold !== undefined) return { claimed: false, messageId: null,
@@ -275,7 +280,7 @@ function recordFreshClaim(args: ClaimNodeArgs, messageId: string | null, at: Dat
   finishedAt: null,
   substrate: null,
   proposalCommentId: null,
- }, at);
+ }, at, { map, placement: args.placement });
  const reserved = generation === null ? null : journal.getWorker(node.id, map.repo);
  return reserved === null || generation === null ? null : { row: reserved, generation };
 }
@@ -603,7 +608,7 @@ export async function walk(ctx: WalkContext): Promise<WalkResult> {
      });
      if (!briefs.ok) errors.push(`build briefs unverified — build nodes held this tick: ${briefs.error}`);
      const vsaRefused = new Set<string>();
-     const planOf = (nodes: typeof classified) => planTick(freshCandidates(nodes, map, journal.listWorkers(map.repo)).filter((n) => !vsaRefused.has(n.id)), {
+     const planOf = (nodes: typeof classified) => planTick(freshCandidates(nodes, map, journal.listWorkers(map.repo)).filter((n) => !vsaRefused.has(n.id) && matchesPlacementBrief(n.body)), {
       laneBusy: lanesTakenThisTick.has(implementLane(map)) || implementLaneBusy(journal, implementLane(map)),
       vetoed: (id) => journal.hasVeto(id, map.repo),
       implementDrained: drain?.scope === "lane",

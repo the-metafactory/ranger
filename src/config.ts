@@ -88,6 +88,7 @@ const MapSchema = z.object({
  }).strict().refine(s => s.kind !== "shadow" || s.reportRoot !== undefined, { message: "Shadow requires a private reportRoot" }).optional(),
  workerBackend: z.object({
   kind: z.enum(["container", "ssh"]),
+  pool: z.literal(true).optional(),
   configFile: z.string().min(1).refine(isAbsolute),
   stateRoot: z.string().min(1).refine(isAbsolute),
  }).strict().optional(),
@@ -564,6 +565,10 @@ const RangerConfigSchema = z.object({
   "job names must be unique",
  ),
 }).superRefine((config, ctx) => {
+ const pools = config.maps.flatMap(map => map.workerBackend?.pool ? [map.workerBackend] : []);
+ if (pools.some(pool => pool.kind !== "ssh" || pool.stateRoot !== pools[0].stateRoot)) {
+  ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["maps"], message: "worker pools require SSH and a shared stateRoot" });
+ }
  const lensMs = config.workers.sageLensTimeoutSec * 1000;
  if (lensMs >= SAGE_REVIEW_WAIT_MS) {
   ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workers", "sageLensTimeoutSec"], message: `a per-lens limit of ${config.workers.sageLensTimeoutSec} s does not fit inside ranger's own wait on one sage review (${SAGE_REVIEW_WAIT_MS / 1000} s)` });
