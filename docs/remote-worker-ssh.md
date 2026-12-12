@@ -93,3 +93,5 @@ Lookup sends only the saved header. A successful reply can include the entire re
 - Treat other failures without a receipt as unresolved. A timeout or disconnected client cannot establish cancellation. Retry status for that UUID only. Preserve `worker-submissions.sqlite` and the executor’s `worker-passes.sqlite`. An active or uncertain pass can retain the slot across restarts. Have the operator reconcile container, proxy, scratch cleanup and worktree state before resuming. Never delete reservations or launch a replacement to bypass uncertainty.
 
 For rollback, pause new work, reconcile outstanding passes, restore the previous map block or remove it to restore local execution, then reload Ranger’s configuration. Retain the private evidence for review.
+
+When workers and tests share a machine, follow [shared capacity setup and recovery](remote-test-executor.md#one-slot-for-tests-and-workers) before enabling either executor.

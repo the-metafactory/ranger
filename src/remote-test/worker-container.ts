@@ -8,6 +8,7 @@ import { BLOCKED_REPORT_FILE, MAX_REPORT_BYTES, validWorkerReport } from "../blo
 import { runCmd } from "../exec.ts";
 import { hookStopReason } from "../substrate.ts";
 import { privateOperatorPath } from "./baseline.ts";
+import { acquireCapacity, capacityDirectorySchema } from "./capacity.ts";
 import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
 import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
 import { readPrivateJson } from "./private-io.ts";
@@ -35,6 +36,7 @@ export const ContainerWorkerConfigSchema = z.object({
  projectId: OpenAIProjectIdSchema,
  credentialFile: privatePath,
  socketDirectory: privatePath,
+ capacityDirectory: capacityDirectorySchema.optional(),
  budgetCommand: z.array(z.string().min(1).max(4096)).min(1).optional(),
  budgetMaxAgeSeconds: z.number().int().min(1).max(3600).default(300),
  timeoutSeconds: WorkerTimeoutSchema,
@@ -312,7 +314,12 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    await writeFile(join(workDir, "bridge.ts"), bridgeProgram({ socketPath: CONTAINER_EGRESS_SOCKET, port: WORKER_BRIDGE_PORT }), { mode: 0o600 });
    const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
    await mkdir(config.socketDirectory, { recursive: true, mode: 0o700 });
-   const credential = await readPrivateCredential(config.credentialFile);
+   const capacity = await acquireCapacity(config.capacityDirectory);
+   if (!capacity) return { notLaunched: true, code: 1, stdout: "", stderr: "container worker refused: shared capacity busy" };
+   const credential = await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
+    await capacity.release();
+    throw error;
+   });
    const egress = await (options.startEgress ?? startWorkerEgress)({ agent: "codex", socketPath, credential, projectId: config.projectId });
    const launcher = options.launcher ?? podmanLauncher;
    const uid = options.uid ?? WORKER_USER.uid;
@@ -325,6 +332,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     return result.stdout;
    };
    let container: string | null = null;
+   let creating = false;
    let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
    const cleanupFailures: string[] = [];
    const cleanup = async (step: string, operation: () => Promise<unknown>) => {
@@ -348,14 +356,17 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     });
     const cidfile = join(workDir, "container-id");
     const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
-    container = (await runEngine([
+    creating = true;
+    const identity = (await runEngine([
      "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
      ...isolatedContainerFlags(budget, seconds, uid, gid, "worker"),
      "--mount", `type=bind,source=${workDir},destination=/work,rw`,
      "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
      "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,
     ], ENGINE_TIMEOUT_MS)).trim();
-    if (!/^[a-f0-9]{64}$/.test(container)) throw Error("Invalid container identity");
+    if (!/^[a-f0-9]{64}$/.test(identity)) throw Error("Invalid container identity");
+    container = identity;
+    creating = false;
     const created = JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { Mounts?: { Type?: unknown; Source?: unknown; Destination?: unknown }[] }[];
     const mounts = created[0]?.Mounts ?? [];
     const binds = mounts.filter(mount => mount.Type === "bind");
@@ -384,10 +395,12 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    } catch (error) {
     outcome = { ...outcome, code: 1, stderr: `container worker failed: ${message(error)}` };
    } finally {
+    if (creating && config.capacityDirectory !== undefined) cleanupFailures.push("unconfirmed container creation");
     const id = container;
     if (id !== null) await cleanup("container removal", () => runEngine(["rm", "--force", "--volumes", id], ENGINE_TIMEOUT_MS));
     await cleanup("proxy shutdown", () => egress.close());
     await cleanup("socket removal", () => rm(socketPath, { force: true }));
+    if (!cleanupFailures.length) await cleanup("capacity release", () => capacity.release());
    }
    if (cleanupFailures.length > 0) outcome = { ...outcome, cleanupFailed: true, blockedReport: undefined, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
    return { ...outcome, egress: egress.accounting() };
