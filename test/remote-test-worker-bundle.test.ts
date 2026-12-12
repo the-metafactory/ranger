@@ -400,6 +400,12 @@ describe("container worker run", () => {
    expectCleanAt(f.s, f.s.recorded);
   });
 
+  function savedRequest(root: string) {
+   const files = readdirSync(root).filter(name => name.endsWith(".request.json"));
+   expect(files).toHaveLength(1);
+   return WorkerRequestSchema.parse(JSON.parse(readFileSync(join(root, files[0]), "utf8")));
+  }
+
   function disconnected() {
    const admitted = Promise.withResolvers<boolean>();
    const resume = Promise.withResolvers<boolean>();
@@ -419,9 +425,7 @@ describe("container worker run", () => {
    };
    const disconnect = async () => {
     await expect(f.run({ runner: drop })).rejects.toThrow("No verified worker result");
-    const files = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
-    expect(files).toHaveLength(1);
-    const request = WorkerRequestSchema.parse(JSON.parse(readFileSync(join(f.context.stateRoot, files[0]), "utf8")));
+    const request = savedRequest(f.context.stateRoot);
     expect(request.sourceDigest).toBe(workerBundleDigest(Buffer.concat(wire.slice(1))));
     return request;
    };
@@ -464,10 +468,8 @@ describe("container worker run", () => {
    const f = peer(() => {});
    const drop: SshRunner = async () => ({ code: 255, stdout: "" });
    await expect(f.run({ runner: drop })).rejects.toThrow("No verified worker result");
-   const files = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
-   expect(files).toHaveLength(1);
-   const job = files[0].slice(0, -".request.json".length);
-   await expect(lookupSshWorkerPass(target, f.context, job)).rejects.toThrow("unavailable");
+   const { jobId } = savedRequest(f.context.stateRoot);
+   await expect(lookupSshWorkerPass(target, f.context, jobId)).rejects.toThrow("unavailable");
    await expect(f.run({ generation: 2 })).rejects.toThrow("unresolved submission");
    expect(f.launches()).toBe(0);
    expectCleanAt(f.s, f.s.recorded);
@@ -554,9 +556,7 @@ describe("container worker run", () => {
    if (!original?.receipt || !original.bundle) throw Error("Expected a changed worker result");
    await expect(f.run()).rejects.toThrow("unresolved submission");
    expect(await replay()).toEqual(original);
-   const pending = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
-   expect(pending).toHaveLength(1);
-   const jobId = pending[0].slice(0, -".request.json".length);
+   const { jobId } = savedRequest(f.context.stateRoot);
    const recovered = await lookupSshWorkerPass(target, f.context, jobId);
    expect(recovered.receipt).toEqual(original.receipt);
    expect(recovered.bundle?.toString("base64")).toEqual(original.bundle);
