@@ -3,6 +3,8 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import * as schema from "../src/store/schema.ts";
 import { FencedError, Journal } from "../src/journal.ts";
 
 const node = { repo: "example/project", nodeId: "7" };
@@ -14,7 +16,9 @@ const reserve = (journal: Journal, minute: number) => {
  if (generation === null) throw Error("Reservation failed");
  return { ...node, generation };
 };
-const facts = (journal: Journal) => journal.liveWorkFacts(row(journal));
+function facts(journal: Journal, worker = row(journal)) {
+ return journal.liveWorkFactsFor([worker])?.get(worker);
+}
 
 test("a persisted reservation survives read-only reconnects and PID adoption, not journal reset", () => {
  const dir = mkdtempSync(join(tmpdir(), "ranger-identity-"));
@@ -31,7 +35,7 @@ test("a persisted reservation survives read-only reconnects and PID adoption, no
   journal.adoptReservation(node.nodeId, node.repo, generation, 777);
   journal.close();
   const reader = Journal.openReadOnly(path)!;
-  expect(reader.hasLiveWork()).toBe(true);
+  expect(reader.liveWorkFactsFor([])?.size).toBe(0);
   expect(facts(reader)).toEqual(initial);
   expect(facts(reader)).toEqual(initial);
   reader.close();
@@ -68,7 +72,7 @@ test("handover rotates the opaque session, a retry fences the old attempt and la
  const retry = facts(journal)!;
  expect(retry.attemptId).not.toBe(initial.attemptId);
  expect(retry.sessionId).not.toBe(handover.sessionId);
- expect(journal.liveWorkFacts(prior)).toBeUndefined();
+ expect(facts(journal, prior)).toBeUndefined();
  expect(journal.reserveWorker(prior, {}, time(6))).toBeNull();
  expect(() => journal.startSubstrateSession(scope, time(7))).toThrow(FencedError);
  journal.endSubstrateSession(second, "failed", time(8));
@@ -90,11 +94,39 @@ test("legacy readers neither invent identities nor migrate, and malformed identi
   malformed.close();
   db.run("DROP TABLE live_work");
   const legacy = Journal.openReadOnly(path)!;
-  expect(legacy.hasLiveWork()).toBe(false);
+  expect(legacy.liveWorkFactsFor([])).toBeUndefined();
   expect(facts(legacy)).toBeUndefined();
   legacy.close();
   expect(db.query("SELECT name FROM sqlite_master WHERE name='live_work'").get()).toBeNull();
   db.close();
+ } finally {
+  rmSync(dir, { recursive: true, force: true });
+ }
+});
+
+test("one schema check and one indexed evidence read cover every requested generation", () => {
+ const dir = mkdtempSync(join(tmpdir(), "ranger-batch-"));
+ const path = join(dir, "journal.sqlite");
+ try {
+  const journal = new Journal(path);
+  reserve(journal, 0);
+  const first = row(journal);
+  const other = { ...node, repo: "example/other" };
+  journal.insertWorker({ ...other, root: 1, status: "parked" });
+  journal.reserveWorker(journal.getWorker(other.nodeId, other.repo)!, {}, time(2));
+  const second = journal.getWorker(other.nodeId, other.repo)!;
+  journal.close();
+  const sqlite = new Database(path, { readonly: true });
+  const queries: string[] = [];
+  const db = drizzle(sqlite, { schema, logger: { logQuery(query) { queries.push(query); } } });
+  const reader = new Journal(path, { db, close: () => sqlite.close() });
+  queries.length = 0;
+  const batch = reader.liveWorkFactsFor([second, { ...first, generation: 0 }, first]);
+  expect(queries).toHaveLength(2);
+  expect(batch?.size).toBe(2);
+  expect(batch?.get(first)?.lastEvidenceAt).toBe(time(0).toISOString());
+  expect(batch?.get(second)?.lastEvidenceAt).toBe(time(2).toISOString());
+  reader.close();
  } finally {
   rmSync(dir, { recursive: true, force: true });
  }

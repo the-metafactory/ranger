@@ -1,4 +1,4 @@
-import { beginAttempt, completeSession, handoverSession, hasLiveWork, liveWorkFacts, type LiveWorkFacts } from "./live-work-journal.ts";
+import { beginAttempt, completeSession, handoverSession, liveWorkFactsFor, type LiveWorkFacts } from "./live-work-journal.ts";
 import { conflictResume, promotedConflictReason, type ResumeReason } from "./resume-priority.ts";
 import { dlopen, read } from "bun:ffi";
 import { constants } from "node:os";
@@ -439,12 +439,8 @@ export class Journal {
   return scoped;
  }
 
- hasLiveWork(): boolean {
-  return hasLiveWork(this.db);
- }
-
- liveWorkFacts(worker: WorkerRow): LiveWorkFacts | undefined {
-  return liveWorkFacts(this.db, worker);
+ liveWorkFactsFor(workers: WorkerRow[]): Map<WorkerRow, LiveWorkFacts> | undefined {
+  return liveWorkFactsFor(this.db, workers);
  }
 
  insertWorker(row: Pick<WorkerRow, "nodeId" | "repo" | "root" | "status">): boolean {

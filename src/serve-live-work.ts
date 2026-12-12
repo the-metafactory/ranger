@@ -11,18 +11,24 @@ export interface LiveWorkFields extends Partial<LiveWorkFacts> {
  waitingOn?: "principal" | "other";
 }
 
+function unresolvedRecovery(journal: Journal, worker: WorkerRow) {
+ const recovery = activeRecovery(journal, nodeRecoveryScope(worker.repo, worker.nodeId));
+ return recovery?.status === "complete" ? null : recovery;
+}
+
 function principalWait(journal: Journal, worker: WorkerRow, card: NeedsYouEntry): boolean {
  if (card.queued !== null) return false;
- if (card.status === "awaiting-merge") return card.reason.class === "needs-eye";
- const recovery = activeRecovery(journal, nodeRecoveryScope(worker.repo, worker.nodeId));
- if (recovery && recovery.status !== "complete") {
+ const recovery = unresolvedRecovery(journal, worker);
+ if (recovery) {
+  if (card.status === "awaiting-merge") return false;
   return recovery.kind === "human" && recovery.status === "exhausted" && worker.outcome === journalOutcome(recoveryReason(recovery));
  }
+ if (card.status === "awaiting-merge") return card.reason.class === "needs-eye";
  return card.reason.class === "review cap" || NEEDS_EYE_CI_RECOVERED_OUTCOME.test(worker.outcome ?? "");
 }
 
-function pendingChecks(worker: WorkerRow, merge: NeedsYouEntry | undefined, now: number): boolean {
- const pr = merge?.pr;
+function pendingChecks(worker: WorkerRow, merge: NeedsYouEntry, now: number): boolean {
+ const pr = merge.pr;
  if (pr?.error !== null || pr.number !== worker.prNumber || worker.mergeMessageId !== null) return false;
  const view = pr.view;
  if (view?.number !== pr.number || view.state !== "open" || view.merged || view.draft ||
@@ -41,20 +47,25 @@ function validTimes({ lastEvidenceAt }: LiveWorkFacts, worker: WorkerRow, now: n
 export function withLiveWork(
  state: DashboardState, journal: Journal | null, workers: WorkerRow[], maps: RangerConfig["maps"],
 ): DashboardState {
- if (!journal?.hasLiveWork() || state.refreshError !== null || state.needsYouUnchecked.length > 0) return state;
+ if (!journal || state.refreshError !== null || state.needsYouUnchecked.length > 0) return state;
  const subject = ({ repo, nodeId }: Pick<WorkerRow, "repo" | "nodeId">) => nodeKey(repo, nodeId);
- const byNode = new Map(workers.map(w => [subject(w), w]));
+ const entries = [...state.current, ...state.needsYou];
+ const displayed = new Set(entries.map(subject));
+ const visible = workers.filter(worker => displayed.has(subject(worker)));
+ const snapshot = journal.liveWorkFactsFor(visible);
+ if (!snapshot) return state;
+ const byNode = new Map(visible.map(w => [subject(w), w]));
  const cards = new Map(state.needsYou.map(card => [subject(card), card]));
  const merges = new Map(state.awaitingMerge.map(merge => [subject(merge), merge]));
  const fields = new Map<string, LiveWorkFields>();
  const attempts = new Set<string>();
  const now = Date.parse(state.generatedAt);
- for (const entry of [...state.current, ...state.needsYou]) {
+ for (const entry of entries) {
   const key = subject(entry);
   if (fields.has(key)) continue;
   const worker = byNode.get(key);
   if (!worker) return state;
-  const facts = journal.liveWorkFacts(worker);
+  const facts = snapshot.get(worker);
   if (!facts || attempts.has(facts.attemptId) || !validTimes(facts, worker, now)) return state;
   attempts.add(facts.attemptId);
   const card = cards.get(key);
@@ -63,7 +74,8 @@ export function withLiveWork(
    fields.set(key, { ...facts, waitingOn: "principal" });
   } else if (worker.status === "awaiting-merge") {
    const map = maps.find(m => m.repo === worker.repo && m.root === worker.root);
-   if (!map?.autoMerge || !pendingChecks(worker, merges.get(key), now)) return state;
+   const merge = merges.get(key);
+   if (!map?.autoMerge || merge?.queued !== null || unresolvedRecovery(journal, worker) || !pendingChecks(worker, merge, now)) return state;
    fields.set(key, { ...facts, waitingOn: "other" });
   } else {
    fields.set(key, facts);

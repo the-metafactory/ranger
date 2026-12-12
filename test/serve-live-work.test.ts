@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewCapOutcome, journalOutcome } from "../src/outcomes.ts";
-import { nodeRecoveryScope, recordRecovery, recoveryReason } from "../src/recovery.ts";
+import { completeRecovery, nodeRecoveryScope, recordRecovery, recoveryReason } from "../src/recovery.ts";
 import { loadConfig } from "../src/config.ts";
 import { Journal, type WorkerPatch } from "../src/journal.ts";
 import { ServeReader, servedMaps, stateFromJournal } from "../src/serve.ts";
@@ -112,17 +112,39 @@ test.each(["parked", "failed"] as const)("unclassified %s does not imply a princ
  expect(state().needsYou[0]).not.toHaveProperty("waitingOn");
 });
 
-test("queued and recovering cards cannot claim principal attention", () => {
- const { state, start, journal } = fixture();
- start("12", { status: "parked", outcome: reviewCapOutcome({ repo, blockers: 1, majors: 0, round: 3, pr: 20 }) });
- expect(state().liveWorkVersion).toBe(1);
- recordRecovery(journal, nodeRecoveryScope(repo, "12"), {
+function dependencyRecovery(journal: Journal, nodeId: string) {
+ recordRecovery(journal, nodeRecoveryScope(repo, nodeId), {
   kind: "dependency", operation: "fetch", evidence: "not ready", action: "retry",
  });
+}
+
+test.each(["queued", "recovering"])("a %s card cannot claim principal attention", condition => {
+ const { state, start, journal } = fixture();
+ start("12", { status: "parked", outcome: reviewCapOutcome({ repo, blockers: 1, majors: 0, round: 3, pr: 20 }) });
+ expect(state().needsYou[0].waitingOn).toBe("principal");
+ if (condition === "queued") {
+  journal.enqueueResume({ nodeId: "12", root: 1, repo, lane: "headless" });
+  expect(state().needsYou[0].queued).not.toBeNull();
+ } else {
+  dependencyRecovery(journal, "12");
+ }
  expect(state().liveWorkVersion).toBeUndefined();
- journal.enqueueResume({ nodeId: "12", root: 1, repo, lane: "headless" });
- expect(state().needsYou[0]?.queued).not.toBeNull();
- expect(state().liveWorkVersion).toBeUndefined();
+});
+
+test.each(["principal", "other"])("active recovery invalidates the %s merge wait", target => {
+ const { state, start, reader, journal } = fixture();
+ start("8", { status: "awaiting-merge", prNumber: 18, verdictSha: checking.headSha });
+ reader.labels.set(repo + "#8", target === "principal" ? ["ranger:needs-eye"] : []);
+ reader.prs.set(repo + "#18", checking);
+ expect(state().current[0].waitingOn).toBe(target);
+ dependencyRecovery(journal, "8");
+ const recovering = state();
+ expect(recovering.liveWorkVersion).toBeUndefined();
+ expect(recovering.current[0]).not.toHaveProperty("waitingOn");
+ expect(recovering.needsYou).toHaveLength(target === "principal" ? 1 : 0);
+ if (target === "principal") expect(recovering.needsYou[0]).not.toHaveProperty("waitingOn");
+ completeRecovery(journal, nodeRecoveryScope(repo, "8"));
+ expect(state().current[0].waitingOn).toBe(target);
 });
 
 test("a held head with no delivered merge card is not evidence of an automated wait", () => {

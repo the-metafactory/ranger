@@ -13,19 +13,24 @@ function matches({ repo, nodeId, generation }: Occupant) {
  return and(eq(liveWork.repo, repo), eq(liveWork.nodeId, nodeId), eq(liveWork.generation, generation));
 }
 
-export function hasLiveWork(db: RangerDb): boolean {
- return db.all(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'live_work'`).length === 1;
-}
-
-export function liveWorkFacts(db: RangerDb, worker: Occupant): LiveWorkFacts | undefined {
- if (!hasLiveWork(db)) return undefined;
- const facts = db.select({
-  attemptId: liveWork.attemptId, sessionId: liveWork.sessionId, lastEvidenceAt: liveWork.lastEvidenceAt,
- }).from(liveWork).where(matches(worker)).get();
- if (!facts || !identity.test(facts.attemptId) || !identity.test(facts.sessionId)) return undefined;
- const time = Date.parse(facts.lastEvidenceAt);
- if (!Number.isFinite(time) || new Date(time).toISOString() !== facts.lastEvidenceAt) return undefined;
- return facts;
+export function liveWorkFactsFor<T extends Occupant>(db: RangerDb, workers: T[]): Map<T, LiveWorkFacts> | undefined {
+ if (!db.all(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'live_work'`).length) return undefined;
+ const snapshot = new Map<T, LiveWorkFacts>();
+ if (!workers.length) return snapshot;
+ const requested = workers.map(({ repo, nodeId, generation }) => [repo, nodeId, generation]);
+ const rows = db.all<LiveWorkFacts & { idx: number }>(sql`
+  SELECT wanted.key AS idx, w.attempt_id AS attemptId, w.session_id AS sessionId, w.last_evidence_at AS lastEvidenceAt
+  FROM json_each(${JSON.stringify(requested)}) AS wanted CROSS JOIN live_work AS w
+  WHERE w.repo = json_extract(wanted.value, '$[0]') AND w.node_id = json_extract(wanted.value, '$[1]')
+   AND w.generation = json_extract(wanted.value, '$[2]')
+ `);
+ for (const { idx, attemptId, sessionId, lastEvidenceAt } of rows) {
+  if (!identity.test(attemptId) || !identity.test(sessionId)) continue;
+  const time = Date.parse(lastEvidenceAt);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== lastEvidenceAt) continue;
+  snapshot.set(workers[idx], { attemptId, sessionId, lastEvidenceAt });
+ }
+ return snapshot;
 }
 
 export function beginAttempt(db: RangerDb, { repo, nodeId, generation }: Occupant, at: string): void {
