@@ -1,3 +1,4 @@
+import { listPlacements, listScopePlacements } from "../src/remote-test/placement.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
 import type { SshRunner } from "../src/remote-test/ssh-client.ts";
 import { WorkerRequestSchema, type WorkerRequest } from "../src/remote-test/worker-request.ts";
-import { openWorkerDatabase, workerRequestDigest, validateRecordedPass, workerBundleDigest, type RecordedPass } from "../src/remote-test/worker-ledger.ts";
+import { openWorkerDatabase, workerScopeId, workerRequestDigest, validateRecordedPass, workerBundleDigest, type RecordedPass } from "../src/remote-test/worker-ledger.ts";
 import { serveWorker } from "../src/remote-test/worker-receiver.ts";
 import { createSshWorkerTransport, lookupSshWorkerPass } from "../src/remote-test/worker-ssh.ts";
 import { bundlePrerequisites, containerWorkerRun, createSourceBundle, verifyReturnBundle, type ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
@@ -243,7 +244,8 @@ describe("container worker run", () => {
    return { s, context, serve, run, launches: () => local.saw.length };
   }
 
-  function selected(f: ReturnType<typeof peer>, repository = target.repository, lane: "implement" | "research" = "implement") {
+  const identity = { attemptId: "a".repeat(32), sessionId: "b".repeat(32) };
+  function selected(f: ReturnType<typeof peer>, repository = target.repository, lane: "implement" | "research" = "implement", correlated = true) {
    const configFile = join(tmp(), "target.json");
    writeFileSync(configFile, JSON.stringify({ ...target, repository }), { mode: 0o600 });
    const { config, map } = loaded(`    workerBackend:
@@ -258,14 +260,29 @@ describe("container worker run", () => {
    const runner: SshRunner = async input => { remote++; return f.context.runner(input); };
    const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
     recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, runner, sshFence: { nodeId: "7", generation: 3, fence, lane,
-    journal: { withGeneration(node, repo, generation, action, apply) {
-     expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
-     fence(action);
-     return apply();
-    } } },
+    journal: {
+     liveWorkFactsFor(workers) {
+      expect(workers).toMatchObject([{ repo: map.repo, nodeId: "7", generation: 3 }]);
+      if (!correlated) return undefined;
+      return new Map(workers.map(row => [row, { ...identity, lastEvidenceAt: new Date().toISOString() }]));
+     },
+     withGeneration(node, repo, generation, action, apply) {
+      expect([node, repo, generation]).toEqual(["7", map.repo, 3]);
+      fence(action);
+      return apply();
+     },
+    } },
    })("do it", {});
    return { run, configFile, calls: () => ({ local, remote }) };
   }
+
+  test("a selected worker binds its current session locally without changing the strict worker request", async () => {
+   const f = peer(() => {});
+   expect((await selected(f).run()).code).toBe(0);
+   expect(f.launches()).toBe(1);
+   const rows = await listPlacements(f.context.stateRoot, identity.attemptId);
+   expect(rows).toMatchObject([{ ...identity, mode: "default", generation: 3, executorId: target.executorId, status: "receipt" }]);
+  });
 
   for (const path of ["partial", "staged", "index.lock"]) {
    test(`an interrupted checkout with ${path} prevents SSH resubmission`, async () => {
@@ -360,11 +377,23 @@ describe("container worker run", () => {
    expect(map.calls()).toEqual({ local: 0, remote: 0 });
   });
 
+  test("a missing attempt cannot submit an unbound worker", async () => {
+   const f = peer(() => {});
+   const map = selected(f, target.repository, "implement", false);
+   expect((await map.run()).code).toBe(1);
+   expect(map.calls()).toEqual({ local: 0, remote: 0 });
+   expect(f.launches()).toBe(0);
+  });
+
   test("a loaded SSH map refuses another repository before local or remote execution", async () => {
    const f = peer(() => {});
    const map = selected(f, "github:github.com/example/other");
    expect((await map.run()).code).toBe(1);
    expect(map.calls()).toEqual({ local: 0, remote: 0 });
+   const records = await listScopePlacements(f.context.stateRoot, target.repository, workerScopeId(target.repository, 1, "7"));
+   expect(records).toMatchObject([{ mode: "default", status: "refused", targets: [{ reason: "policy" }] }]);
+   expect(records[0]).not.toHaveProperty("attemptId");
+   expect(records[0]).not.toHaveProperty("jobId");
    expectCleanAt(f.s, f.s.recorded);
   });
 
@@ -597,7 +626,9 @@ describe("container worker run", () => {
    if (!saved) throw Error("Missing receipt");
    expect((await f.run({ generation: 2 })).code).toBe(0);
    await expect(lookupSshWorkerPass(target, f.context, saved.split(".")[0])).rejects.toThrow("stale");
-   await expect(f.run()).rejects.toThrow("refused this request before launch");
+   const send = spyOn(f.context, "runner");
+   await expect(f.run()).rejects.toThrow("conflicting assignment");
+   expect(send).not.toHaveBeenCalled();
    expect(f.launches()).toBe(2);
    expectCleanAt(f.s, f.s.recorded);
   });
