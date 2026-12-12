@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { observePlacement } from "./placement-evidence.ts";
 import { workerGit as git, WorkerDeadline } from "./worker-git.ts";
 import type { EgressAccounting } from "./worker-contract.ts";
 import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
@@ -23,6 +24,7 @@ export class ReturnBundleRefusal extends Error {
 
 export interface ContainerWorkerTransportResult extends RunResult {
  deadlineMs?: number;
+ recordAdoption?: (tip: string) => Promise<void>;
  workerHead?: string;
  cleanupFailed?: boolean;
  notLaunched?: boolean;
@@ -236,7 +238,7 @@ async function assertUnmoved(pass: ContainerWorkerPass, until: number): Promise<
  pass.guard?.fence("apply the remote worker result");
 }
 
-async function adoptVerifiedTip(pass: ContainerWorkerPass, tip: string, until: number): Promise<void> {
+async function adoptVerifiedTip(pass: ContainerWorkerPass, tip: string, until: number, record?: (tip: string) => Promise<void>): Promise<void> {
  const apply = async (guardFd?: number) => {
   if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, until)) throw new ReturnBundleRefusal("apply", "worker checkout changed before adoption");
   await assertUnmoved(pass, until);
@@ -248,6 +250,7 @@ async function adoptVerifiedTip(pass: ContainerWorkerPass, tip: string, until: n
    if (!clean) throw new ReturnBundleRefusal("apply", reconcile);
   }
   if (merged.code !== 0) throw new ReturnBundleRefusal("apply", `fast-forward to the verified tip failed: ${merged.stderr.trim().slice(0, 300)}`);
+  if (pass.guard && record) await observePlacement("adoption", () => record(tip));
  };
  if (pass.guard) await pass.guard.adopt(apply);
  else await apply();
@@ -291,7 +294,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
      const { assertResearchReturn } = await import("./worker-research.ts");
      await assertResearchReturn(pass.worktree, pass.recordedBase, tip, until);
     }
-    await adoptVerifiedTip(pass, tip, until);
+    await adoptVerifiedTip(pass, tip, until, result.recordAdoption);
     return result;
    } catch (error) {
     return refused(error);

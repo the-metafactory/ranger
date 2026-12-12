@@ -1,3 +1,4 @@
+import { observedEvidence } from "./placement-evidence.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -127,6 +128,21 @@ test("a deadline exhausted by bundle preparation never sends or reserves the req
  expect(await readdir(context.stateRoot)).toEqual(["source.bundle"]);
 });
 
+test("a failed disconnect observation preserves the pending scope and the original recovery instructions", async () => {
+ const { context, input } = await fixture();
+ const runner: SshRunner = async () => {
+  await chmod(join(context.stateRoot, "worker-submissions.sqlite"), 0o644);
+  return { code: 255, stdout: "" };
+ };
+ const warning = spyOn(console, "warn").mockImplementation(() => {});
+ try {
+  await expect(createSshWorkerTransport(target, { ...context, runner }).run(input)).rejects.toThrow("Look up saved job");
+  expect(warning.mock.calls).toEqual([["Ranger could not record placement disconnection."]]);
+  await chmod(join(context.stateRoot, "worker-submissions.sqlite"), 0o600);
+  await expect(createSshWorkerTransport(target, { ...context, runner }).run(input)).rejects.toThrow("unresolved submission");
+ } finally { warning.mockRestore(); }
+});
+
 test("lost reply fences later generations until a header-only lookup recovers the original receipt", async () => {
  const { context, input } = await fixture();
  const calls: WorkerRequest[] = [];
@@ -145,12 +161,22 @@ test("lost reply fences later generations until a header-only lookup recovers th
  const jobId = calls[0].jobId;
  await expect(lookupSshWorkerPass(target, { ...ctx, generation: 4 }, jobId)).rejects.toThrow();
  await expect(lookupSshWorkerPass(target, { ...ctx, scopeId: "../path" }, jobId)).rejects.toThrow();
+ const read = async () => observedEvidence(context.stateRoot, (await lookupPlacement(context.stateRoot, jobId))!);
  expect((await lookupPlacement(context.stateRoot, jobId))?.status).toBe("pending");
+ expect(await read()).toEqual({ receipt: "unknown", disconnected: true });
  const recovered = await lookupSshWorkerPass(target, ctx, jobId);
  expect((await lookupPlacement(context.stateRoot, jobId))?.status).toBe("receipt");
  expect(calls).toEqual([calls[0], calls[0]]);
  expect(recovered.bundle).toEqual(returned);
  expect(recovered.receipt).toEqual(response(calls[0]).receipt);
+ expect(await read()).toEqual({ receipt: "validated", revision: response(calls[0]).receipt.workerHead });
+ await lookupSshWorkerPass(target, ctx, jobId);
+ expect(await read()).toEqual({ receipt: "validated", revision: response(calls[0]).receipt.workerHead });
+ const path = join(context.stateRoot, jobId + ".receipt.json");
+ for (const change of [{ workerHead: "e".repeat(40) }, { generation: 9 }, { requestDigest: calls[0].sourceDigest }, { executorId: "another" }]) {
+  await writeFile(path, JSON.stringify({ ...recovered.receipt, ...change }));
+  expect(await read()).toEqual({ receipt: "invalid" });
+ }
 });
 test("refuses mismatched, truncated, noncanonical or noisy responses without publishing evidence", async () => {
  for (const change of [
@@ -203,10 +229,12 @@ test("only one concurrent generation submits and a confirmed failure releases th
  const entered = new Promise<void>(resolve => { enter = resolve; });
  let resume!: () => void;
  const barrier = new Promise<void>(resolve => { resume = resolve; });
+ let firstId = "";
  let calls = 0;
  const runner: SshRunner = async invocation => {
   calls++;
   const { request } = await decode(invocation.input);
+  if (calls === 1) firstId = request.jobId;
   enter();
   await barrier;
   const receipt = { ...response(request).receipt, code: 1, workerHead: null, returnDigest: null };
@@ -220,7 +248,10 @@ test("only one concurrent generation submits and a confirmed failure releases th
   expect(calls).toBe(1);
  } finally { resume(); }
  expect((await first).code).toBe(1);
+ const original = (await lookupPlacement(context.stateRoot, firstId))!;
+ expect(await observedEvidence(context.stateRoot, original)).toEqual({ receipt: "validated", failed: true });
  expect((await second.run(input)).code).toBe(1);
+ expect(await observedEvidence(context.stateRoot, original)).toEqual({ receipt: "unknown" });
  expect(calls).toBe(2);
 });
 test("a late immediate reply remains uncertain even if it contains a valid receipt", async () => {

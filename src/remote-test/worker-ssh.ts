@@ -1,13 +1,14 @@
+import { observePlacement, receiptProof } from "./placement-evidence.ts";
 import { randomUUID } from "node:crypto";
-import { lstat, unlink, writeFile } from "node:fs/promises";
+import { unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { privateDirectory } from "./artifacts.ts";
-import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
+import { privateOperatorPath } from "./baseline.ts";
 import { RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
-import { matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
-import { readPrivateJson, saveJob } from "./private-io.ts";
+import { advancePlacement, markDisconnected, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
+import { readSavedWorkerEvidence, saveJob } from "./private-io.ts";
 import { readBundleSnapshot, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
 import type { ContainerWorkerTransport } from "./worker-bundle.ts";
@@ -66,14 +67,8 @@ async function paths(context: Pick<WorkerSshContext, "stateRoot">, jobId: string
  };
 }
 
-async function saved(path: string): Promise<unknown> {
- const info = await lstat(path);
- if (!info.isFile() || !isOperatorPrivate(info) || info.nlink !== 1) throw Error("Unsafe saved worker evidence");
- return readPrivateJson(path);
-}
-
 export async function readWorkerSshTarget(path: string): Promise<WorkerSshTarget> {
- return WorkerSshTargetSchema.parse(await saved(path));
+ return WorkerSshTargetSchema.parse(await readSavedWorkerEvidence(path));
 }
 
 async function exchange(target: WorkerSshTarget, context: WorkerSshContext, request: WorkerRequest,
@@ -114,9 +109,9 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
   await saveJob(files.receipt, pass.receipt);
  } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  if (!isDeepStrictEqual(await saved(files.receipt), pass.receipt)) throw Error("Conflicting saved worker receipt", { cause: error });
+  if (!isDeepStrictEqual(await readSavedWorkerEvidence(files.receipt), pass.receipt)) throw Error("Conflicting saved worker receipt", { cause: error });
  }
- await releasePlacement(context.stateRoot, request, "receipt");
+ await releasePlacement(context.stateRoot, request, "receipt", receiptProof(pass.receipt));
  return pass;
 }
 
@@ -125,7 +120,7 @@ type WorkerLookup = WorkerSshContext | { fromSavedRequest: true; stateRoot: stri
 export async function lookupSshWorkerPass(input: WorkerSshTarget, lookup: WorkerLookup, jobId: string): Promise<RecordedPass> {
  const target = WorkerSshTargetSchema.parse(input);
  const files = await paths(lookup, jobId);
- const request = WorkerRequestSchema.parse(await saved(files.request));
+ const request = WorkerRequestSchema.parse(await readSavedWorkerEvidence(files.request));
  const context = "fromSavedRequest" in lookup
   ? { stateRoot: lookup.stateRoot, signal: lookup.signal, repository: target.repository, scopeId: request.scopeId, generation: request.generation }
   : lookup;
@@ -185,11 +180,17 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
     pass = await exchange(target, context, request, files, source, opts.onSpawn);
    } catch (error) {
     if (error instanceof WorkerNotLaunched) throw error;
+    await observePlacement("disconnection", () => markDisconnected(context.stateRoot, request));
     throw new WorkerSubmissionPending(`No verified worker result. Look up saved job ${request.jobId} before resubmission`, { cause: error });
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });
    const { code, workerHead, measurements, egress } = pass.receipt;
-   return { code, deadlineMs, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   const owner = context.liveWork;
+   const recordAdoption = owner && pass.bundle ? async (tip: string) => {
+    await advancePlacement(context.stateRoot, { ...owner, generation: request.generation, repository: request.repository, scopeId: request.scopeId },
+     tip, { adoptedJob: request.jobId });
+   } : undefined;
+   return { code, deadlineMs, recordAdoption, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

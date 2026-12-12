@@ -1,3 +1,4 @@
+import { recordSupervisorVerification } from "./remote-test/placement-evidence.ts";
 import { OperationFailure, processOutcome, workerOutcome, type OperationOutcome } from "./operation-outcome.ts";
 import { completeRecovery, nodeRecoveryScope } from "./recovery.ts";
 import { principalLoginForRepo } from "./config.ts";
@@ -3208,6 +3209,18 @@ async function checkpointAcceptedTests(ctx: ImplementContext, sha: string, comma
  await checkpointNode(ctx, { sha, evidence: { sha, kind: "tests", result: passed ? "passed" : "failed",
   detail: passed ? "supervisor tests accepted on exact committed source" : "supervisor gate accepted with recorded baseline failures" } });
  await checkpointNode(ctx, { sha, evidence: { sha, kind: "tests-gate", result: "passed", detail: command } });
+ const backend = ctx.map.workerBackend;
+ if (passed && backend?.kind === "ssh") {
+  const owner = { repo: ctx.map.repo, nodeId: ctx.node.ref.id, generation: ctx.generation };
+  const repository = somaRepo(owner.repo);
+  await ctx.journal.withGeneration(owner.nodeId, owner.repo, owner.generation, "record supervisor verification", async () => {
+   const facts = ctx.journal.liveWorkFactsFor([owner])?.get(owner);
+   if (facts) await recordSupervisorVerification(backend.stateRoot, {
+    repository, scopeId: workerScopeId(repository, ctx.map.root, owner.nodeId), generation: owner.generation,
+    attemptId: facts.attemptId, sessionId: facts.sessionId,
+   }, sha);
+  });
+ }
 }
 
 /**

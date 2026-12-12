@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, mkdir, open, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { privateOperatorPath } from "./baseline.ts";
+import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 
 export async function readPrivateJson(path: string) {
  const file = await open(await privateOperatorPath(path, true), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -31,4 +31,10 @@ export async function saveJob(path: string, job: unknown) {
   try { await parent.sync(); } finally { await parent.close(); }
  } catch (e) { if (published) await rm(path); throw e; }
  finally { await rm(temporary, { force: true }); }
+}
+
+export async function readSavedWorkerEvidence(path: string): Promise<unknown> {
+ const info = await lstat(path);
+ if (!info.isFile() || !isOperatorPrivate(info) || info.nlink !== 1) throw Error("Unsafe saved worker evidence");
+ return readPrivateJson(path);
 }

@@ -1,3 +1,6 @@
+import { observedEvidence } from "./placement-evidence.ts";
+import * as placementLedger from "../src/remote-test/placement.ts";
+import { recordSupervisorVerification } from "../src/remote-test/placement-evidence.ts";
 import { listPlacements, listScopePlacements } from "../src/remote-test/placement.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -351,6 +354,31 @@ describe("container worker run", () => {
    }
   });
 
+  test("a failed adoption observation leaves the guarded fast-forward accepted and unverified", async () => {
+   let head = "";
+   const f = peer(c => { head = commit(c, "remote-change"); });
+   const advance = spyOn(placementLedger, "advancePlacement").mockRejectedValue(Error("private ledger detail"));
+   const warning = spyOn(console, "warn").mockImplementation(() => {});
+   try {
+    const result = await selected(f).run();
+    expectCleanAt(f.s, head);
+    expect(result.code).toBe(0);
+    expect(warning.mock.calls).toEqual([["Ranger could not record placement adoption."]]);
+    const [record] = await listPlacements(f.context.stateRoot, identity.attemptId);
+    expect(await observedEvidence(f.context.stateRoot, record)).toEqual({ receipt: "validated", revision: head });
+   } finally { advance.mockRestore(); warning.mockRestore(); }
+  });
+
+  test("a verification observation failure warns without leaking the ledger path or rejecting completed checks", async () => {
+   const owner = { ...identity, scopeId: workerScopeId(target.repository, 1, "7"), generation: 3, repository: target.repository };
+   const warning = spyOn(console, "warn").mockImplementation(() => {});
+   try {
+    const observed = await recordSupervisorVerification(join(tmp(), "missing-private-ledger"), owner, "f".repeat(40));
+    expect(observed).not.toBe(true);
+    expect(warning.mock.calls).toEqual([["Ranger could not record placement verification."]]);
+   } finally { warning.mockRestore(); }
+  });
+
   test("a loaded SSH map dispatches one generation and adopts its verified head", async () => {
    let head = "";
    const f = peer(c => { head = commit(c, "remote-change"); });
@@ -359,6 +387,18 @@ describe("container worker run", () => {
    expect(map.calls()).toEqual({ local: 0, remote: 1 });
    expect(f.launches()).toBe(1);
    expectCleanAt(f.s, head);
+   const [placement] = await listPlacements(f.context.stateRoot, identity.attemptId);
+   const read = () => observedEvidence(f.context.stateRoot, placement);
+   const adopted = { receipt: "validated", revision: head, adopted: true } as const;
+   expect(await read()).toEqual(adopted);
+   const binding = { ...identity, scopeId: placement.scopeId, generation: 3, repository: target.repository };
+   for (const rejected of [{ ...binding, generation: 4 }, { ...binding, attemptId: "another" }]) {
+    expect(await recordSupervisorVerification(f.context.stateRoot, rejected, head)).toBe(false);
+   }
+   expect(await recordSupervisorVerification(f.context.stateRoot, binding, f.s.recorded)).toBe(false);
+   expect(await read()).toEqual(adopted);
+   expect(await recordSupervisorVerification(f.context.stateRoot, binding, head)).toBe(true);
+   expect(await read()).toEqual({ ...adopted, verified: true });
    const saved = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
    expect(saved).toHaveLength(1);
    const request = JSON.parse(readFileSync(join(f.context.stateRoot, saved[0]), "utf8")) as unknown;
