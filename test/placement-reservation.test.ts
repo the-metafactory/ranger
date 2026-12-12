@@ -121,7 +121,7 @@ test("automatic selection breaks ties by ID and can prefer a different machine",
  assertReserved(preferred);
  expect(preferred.id).toBe("b");
  await preferred.release();
- const stable = await place(root, [{ ...b, id: "Z" }, a], { attempt: "stable", target: "auto" });
+ const stable = await place(root, [a, { ...b, id: "Z" }], { attempt: "stable", target: "auto" });
  assertReserved(stable);
  expect(stable.id).toBe("Z");
  await stable.release();
