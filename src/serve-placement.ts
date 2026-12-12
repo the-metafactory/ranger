@@ -2,7 +2,7 @@ import type { RangerConfig } from "./config.ts";
 import { somaRepo } from "./graph.ts";
 import type { Journal, WorkerRow } from "./journal.ts";
 import { mapKey } from "./maps.ts";
-import { projectPlacement, type PlacementObservation } from "./placement-observation.ts";
+import { placementCorrelation, projectPlacement, type PlacementObservation } from "./placement-observation.ts";
 import { listPlacementObservations } from "./remote-test/placement.ts";
 import { placementEvidence } from "./remote-test/placement-evidence.ts";
 import { workerScopeId } from "./remote-test/worker-ledger.ts";
@@ -85,10 +85,8 @@ async function observations(input: Source): Promise<PlacementObservation[] | und
     const scope = scopes.get(record.scopeId);
     if (scope?.repository !== record.repository) return;
     const worker = scope.worker;
-    if (record.generation !== undefined && worker?.generation !== record.generation) return;
     const identity = worker && identities?.get(worker);
-    if (record.jobId && (!identity || identity.attemptId !== record.attemptId)) return;
-    const evidence = record.jobId && identity?.sessionId === record.sessionId
+    const evidence = placementCorrelation({ record, worker, identity }) === "matched"
      ? await placementEvidence(root, record, progress) : { receipt: "unknown" as const };
     return projectPlacement({ record, evidence, worker, identity, now: input.now });
    }));
