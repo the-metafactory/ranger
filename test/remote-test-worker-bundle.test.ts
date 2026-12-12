@@ -475,21 +475,15 @@ describe("container worker run", () => {
    expectCleanAt(f.s, f.s.recorded);
   });
 
-  for (const state of ["current", "cancelled", "expired"]) {
-   test(`disconnect before acknowledgement recovers one result for the ${state} generation`, async () => {
+  describe("disconnect before acknowledgement", () => {
+   test("only matching evidence releases the pending scope and duplicate delivery replays one result", async () => {
     const f = disconnected();
-    const journal = new Journal(join(f.s.root, "recovery.sqlite"));
-    const repo = "example/project";
     try {
-     journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
-     const generation = journal.beginGeneration("7", repo);
      const request = await f.disconnect();
-     expect(request.generation).toBe(generation);
      const lookup = () => lookupSshWorkerPass(target, f.context, request.jobId);
      await expect(lookup()).rejects.toThrow("unavailable");
      await expect(f.replay()).rejects.toThrow("active");
-     if (state === "cancelled") expect(journal.requestStop("7", repo, generation, "cancel", new Date())).toBe(true);
-     await expect(f.run({ generation: generation + 1 })).rejects.toThrow("unresolved submission");
+     await expect(f.run({ generation: request.generation + 1 })).rejects.toThrow("unresolved submission");
      expect(f.launches()).toBe(1);
      const original = await f.finish();
      if (!original?.receipt || !original.bundle) throw Error("Expected a terminal bundle");
@@ -507,40 +501,72 @@ describe("container worker run", () => {
      expect(await f.replay()).toEqual(original);
      expect(await lookup()).toEqual(recovered);
      expectCleanAt(f.s, f.s.recorded);
+     expect(f.launches()).toBe(1);
+    } finally { await f.finish(); }
+   });
+
+   const repo = "example/project";
+   async function recoveredPass(cancelWhileActive = false) {
+    const f = disconnected();
+    const journal = new Journal(join(f.s.root, "recovery.sqlite"));
+    try {
+     journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
+     const generation = journal.beginGeneration("7", repo);
+     const request = await f.disconnect();
+     expect(request.generation).toBe(generation);
+     if (cancelWhileActive) expect(journal.requestStop("7", repo, generation, "cancel", new Date())).toBe(true);
+     await f.finish();
+     const recovered = await lookupSshWorkerPass(target, f.context, request.jobId);
      const apply = () => adoptRecovered(f, journal, request, recovered);
-     if (state === "expired") {
-      const clock = spyOn(Date, "now").mockReturnValue(request.deadlineMs + 1);
-      try {
-       const late = await apply();
-       expect(late.code).toBe(1);
-       expect(late.stderr).toContain("deadline expired before adoption");
-       expectCleanAt(f.s, f.s.recorded);
-       expect(f.launches()).toBe(1);
-      } finally { clock.mockRestore(); }
-      return;
-     }
-     const result = await apply();
-     if (state === "cancelled") {
-      expect(result.code).toBe(1);
-      expect(result.stderr).toContain("superseded");
-      expectCleanAt(f.s, f.s.recorded);
-      expect(journal.beginGeneration("7", repo)).toBe(generation + 1);
-      journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
-      expect((await apply()).stderr).toContain("superseded by 2");
-      expectCleanAt(f.s, f.s.recorded);
-     } else {
-      expect(result.code).toBe(0);
-      expectCleanAt(f.s, original.receipt.workerHead!);
-      expect((await apply()).code).toBe(1);
-      expect(git(f.s.worktree, ["rev-list", "--count", f.s.recorded + "..HEAD"])).toBe("1");
-     }
+     return { ...f, journal, generation, request, recovered, apply };
+    } catch (error) {
+     journal.close();
+     await f.finish();
+     throw error;
+    }
+   }
+
+   test("a current recovered pass advances HEAD once", async () => {
+    const f = await recoveredPass();
+    try {
+     expect((await f.apply()).code).toBe(0);
+     expectCleanAt(f.s, f.recovered.receipt.workerHead!);
+     expect((await f.apply()).code).toBe(1);
+     expect(git(f.s.worktree, ["rev-list", "--count", f.s.recorded + "..HEAD"])).toBe("1");
+     expect(f.launches()).toBe(1);
+    } finally { f.journal.close(); }
+   });
+
+   test("a cancelled pass stays fenced after replacement", async () => {
+    const f = await recoveredPass(true);
+    try {
+     const result = await f.apply();
+     expect(result.code).toBe(1);
+     expect(result.stderr).toContain("superseded");
+     expectCleanAt(f.s, f.s.recorded);
+     expect(f.journal.beginGeneration("7", repo)).toBe(f.generation + 1);
+     f.journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
+     expect((await f.apply()).stderr).toContain("superseded by 2");
+     expectCleanAt(f.s, f.s.recorded);
+     expect(f.launches()).toBe(1);
+    } finally { f.journal.close(); }
+   });
+
+   test("recovery preserves the original deadline", async () => {
+    const f = await recoveredPass();
+    const clock = spyOn(Date, "now").mockReturnValue(f.request.deadlineMs + 1);
+    try {
+     const late = await f.apply();
+     expect(late.code).toBe(1);
+     expect(late.stderr).toContain("deadline expired before adoption");
+     expectCleanAt(f.s, f.s.recorded);
      expect(f.launches()).toBe(1);
     } finally {
-     await f.finish();
-     journal.close();
+     clock.mockRestore();
+     f.journal.close();
     }
    });
-  }
+  });
 
   test("a dropped reply and duplicate submission recover the original result with one launch", async () => {
    const f = peer(c => { commit(c, "changed"); });
