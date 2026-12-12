@@ -5,7 +5,9 @@ export interface Report { id: string; directory: string; freshUntil: number; man
 interface Request { attempt: string; target: string; prefer?: string; exclude?: string[] }
 const refused = (...reasons: string[]) => ({ kind: "refused" as const, reasons });
 
-export async function place(root: string, reports: Report[], request: Request, now = () => 0, expires = 60, acquire = acquireCapacity) {
+interface Options { now?: () => number; expires?: number; acquire?: typeof acquireCapacity }
+export async function place(root: string, reports: Report[], request: Request, options: Options = {}) {
+ const { now = () => 0, expires = 60, acquire = acquireCapacity } = options;
  const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
  try {
   db.run("CREATE TABLE IF NOT EXISTS assignment (attempt TEXT PRIMARY KEY, intent TEXT NOT NULL, executor TEXT NOT NULL) STRICT");
@@ -16,38 +18,41 @@ export async function place(root: string, reports: Report[], request: Request, n
    if (!row) return null;
    return row.intent === intent ? { kind: "lookup" as const, id: row.executor } : refused("identity conflict");
   };
+  const reject = (...reasons: string[]) => lookup() ?? refused(...reasons);
   const prior = lookup();
   if (prior) return prior;
-  const observedAt = now();
-  if (observedAt >= expires) return refused("expired");
   const candidates = reports.filter(r => target === "auto" || target === r.id)
    .sort((a, b) => Number(b.id === prefer) - Number(a.id === prefer) || a.id.localeCompare(b.id));
-  if (!candidates.length) return refused("no eligible target");
+  if (!candidates.length) return reject("no eligible target");
   const reasons: string[] = [];
   for (const { id, freshUntil, manual, directory } of candidates) {
+   const observedAt = now();
+   if (observedAt >= expires) return reject("expired");
    if (exclude?.includes(id)) reasons.push(id + ": excluded");
    else if (manual && target === "auto") reasons.push(id + ": manual");
    else if (observedAt >= freshUntil) reasons.push(id + ": stale");
    else {
     const slot = await acquire(directory);
     if (slot) {
-     const acquiredAt = now();
-     if (acquiredAt >= Math.min(expires, freshUntil)) {
-      await slot.release();
-      if (acquiredAt >= expires) return refused("expired");
-      reasons.push(id + ": stale");
-      continue;
+     let won = false;
+     let acquiredAt: number;
+     try {
+      acquiredAt = now();
+      if (acquiredAt < Math.min(expires, freshUntil)) {
+       won = db.query("INSERT INTO assignment VALUES (?, ?, ?) ON CONFLICT(attempt) DO NOTHING").run(attempt, intent, id).changes === 1;
+      }
+     } finally {
+      if (!won) await slot.release();
      }
-     const won = db.query("INSERT INTO assignment VALUES (?, ?, ?) ON CONFLICT(attempt) DO NOTHING").run(attempt, intent, id).changes;
      if (won) return { kind: "reserved" as const, id, release: slot.release };
-     await slot.release();
-     return lookup() ?? refused("assignment unknown");
-    }
+     if (acquiredAt >= expires) return reject("expired");
+     if (acquiredAt < freshUntil) return reject("assignment unknown");
+     reasons.push(id + ": stale");
+    } else reasons.push(id + ": busy");
     const bound = lookup();
     if (bound) return bound;
-    reasons.push(id + ": busy");
    }
   }
-  return lookup() ?? refused(...reasons);
+  return reject(...reasons);
  } finally { db.close(); }
 }
