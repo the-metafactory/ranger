@@ -45,7 +45,7 @@ export async function place(root: string, reports: Report[], request: Request, o
   const prior = lookup();
   if (prior) return prior;
   const candidates = reports.filter(r => target === "auto" || target === r.id)
-   .sort((a, b) => Number(b.id === prefer) - Number(a.id === prefer) || a.id.localeCompare(b.id));
+   .sort((a, b) => Number(b.id === prefer) - Number(a.id === prefer) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (!candidates.length) return reject("no eligible target");
   const reasons: string[] = [];
   for (const candidate of candidates) {

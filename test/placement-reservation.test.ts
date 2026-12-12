@@ -97,17 +97,21 @@ test("one durable binding makes cross-machine duplicates lookup-only even after 
  }
 });
 
-test("a deadline crossed during reservation releases the unused slot without binding", async () => {
+function advanceAfterAcquisition() {
  let tick = 9;
- const request = { attempt: "boundary", target: "a" };
- const result = await place(root, [a], request, {
-  now: () => tick, expires: 10,
-  acquire: async directory => {
+ return {
+  now: () => tick,
+  acquire: async (directory: string | undefined) => {
    const slot = await acquireCapacity(directory);
    tick = 10;
    return slot;
   },
- });
+ };
+}
+
+test("a deadline crossed during reservation releases the unused slot without binding", async () => {
+ const request = { attempt: "boundary", target: "a" };
+ const result = await place(root, [a], request, { ...advanceAfterAcquisition(), expires: 10 });
  expect(result).toEqual({ kind: "refused", reasons: ["expired"] });
  expect((await place(root, [a], request, { now: () => 9, expires: 10 })).kind).toBe("reserved");
 });
@@ -117,9 +121,9 @@ test("automatic selection breaks ties by ID and can prefer a different machine",
  assertReserved(preferred);
  expect(preferred.id).toBe("b");
  await preferred.release();
- const stable = await place(root, [b, a], { attempt: "stable", target: "auto" });
+ const stable = await place(root, [{ ...b, id: "Z" }, a], { attempt: "stable", target: "auto" });
  assertReserved(stable);
- expect(stable.id).toBe("a");
+ expect(stable.id).toBe("Z");
  await stable.release();
 });
 
@@ -177,8 +181,7 @@ test("equivalent exclusion sets replay the original assignment", async () => {
 });
 
 test("automatic placement releases a candidate that goes stale while reserving", async () => {
- let tick = 9;
- const result = await place(root, [{ ...a, freshUntil: 10 }, b], { attempt: "aged", target: "auto" }, { now: () => tick++ });
+ const result = await place(root, [{ ...a, freshUntil: 10 }, b], { attempt: "aged", target: "auto" }, advanceAfterAcquisition());
  assertReserved(result);
  expect(result.id).toBe("b");
  const available = await acquireCapacity(a.directory);
