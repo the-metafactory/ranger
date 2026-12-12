@@ -7,6 +7,7 @@ import { z } from "zod";
 import { killProcessGroup } from "../exec.ts";
 import { ResourceObservationSchema, validateProfileManifest, validateRemoteTestJob, validateRemoteTestReceipt, type RemoteTestReceipt, type ResourceObservation } from "./contract.ts";
 import { ArtifactPolicySchema, persistExecution, readExecutionReceipt, type ArtifactOptions } from "./artifacts.ts";
+import { acquireCapacity, capacityDirectorySchema } from "./capacity.ts";
 import { BUS_WORKER_DIR, readBusWorkerOwner } from "./bus-worker-workspace.ts";
 import { restoreSource } from "./source.ts";
 import { ActiveRemoteTestJob, BusyRemoteTestExecutor, InterruptedRemoteTestJob, RevokedRemoteTestJob, openJobLedger, type JobLedger, type OwnedContainer } from "./job-ledger.ts";
@@ -16,6 +17,7 @@ import type { ReviewedRecipe } from "./recipes.ts";
 
 export const EXECUTOR_LIMITS = REMOTE_TEST_LIMITS;
 const ConfigSchema = z.object({
+ capacityDirectory: capacityDirectorySchema.optional(),
  executorId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/),
  jobsRoot: z.string().refine(s => isAbsolute(s) && !/[\0,:\n]/.test(s) && !s.split("/").includes("..")),
  outboxRoot: z.string().refine(s => isAbsolute(s) && !/[\0,:\n]/.test(s) && !s.split("/").includes("..")).optional(),
@@ -193,12 +195,19 @@ export async function executeRemoteTest(input: ExecutionInput, options: Executio
  if (!selected) throw Error("Job profile is not operator-approved");
  const job = validateRemoteTestJob(input.job, selected.profile);
  const ledger = await openJobLedger(config.jobsRoot, config.executorId, options.now);
+ let capacity: Awaited<ReturnType<typeof acquireCapacity>> = null;
+ const lane = { held: false };
  let cancellationFailed = false;
  const cancel = () => { try { ledger.cancel(job); } catch { cancellationFailed = true; } };
  try {
   if (options.signal?.aborted) cancel();
   const legacy = !ledger.recorded(job) ? await readExecutionReceipt(config.jobsRoot, job, config.executorId) : null;
-  const admitted = legacy ? ledger.adoptLegacy(job, legacy) : ledger.admit(job);
+  let admitted = legacy ? ledger.adoptLegacy(job, legacy) : ledger.admit(job, config.capacityDirectory ? "replay-only" : "execute");
+  if (config.capacityDirectory && admitted.kind === "busy") {
+   capacity = await acquireCapacity(config.capacityDirectory);
+   if (!capacity) throw new BusyRemoteTestExecutor();
+   admitted = ledger.admit(job);
+  }
   if (admitted.kind === "terminal") return admitted.receipt;
   if (admitted.kind === "revoked") throw new RevokedRemoteTestJob(admitted.receipt);
   if (admitted.kind === "busy") throw new BusyRemoteTestExecutor();
@@ -206,17 +215,21 @@ export async function executeRemoteTest(input: ExecutionInput, options: Executio
   options.signal?.addEventListener("abort", cancel, { once: true });
   if (options.signal?.aborted) cancel();
   try {
-   const receipt = await executeAdmittedRemoteTest({ ...input, job, config }, options, ledger, admitted.token);
+   const receipt = await executeAdmittedRemoteTest({ ...input, job, config }, options, ledger, admitted.token, lane);
    if (cancellationFailed) ledger.cancel(job); // Retry persistence after teardown; failure remains uncertain.
    return ledger.complete(job, admitted.token, receipt);
   } catch (error) { ledger.interrupt(job, admitted.token); throw error; }
- } finally { options.signal?.removeEventListener("abort", cancel); ledger.close(); }
+ } finally {
+  options.signal?.removeEventListener("abort", cancel);
+  ledger.close();
+  if (!lane.held) await capacity?.release();
+ }
 }
 
 async function executeAdmittedRemoteTest(
  input: ExecutionInput,
  options: ExecutionOptions,
- ledger: JobLedger, token: string,
+ ledger: JobLedger, token: string, laneState: { held: boolean },
 ): Promise<RemoteTestReceipt> {
  const config = validateExecutorConfig(input.config);
  const profileId = (input.job as { profileId?: unknown } | null)?.profileId;
@@ -254,12 +267,13 @@ async function executeAdmittedRemoteTest(
  const rootInfo = await stat(root);
  if (!rootInfo.isDirectory() || rootInfo.uid !== process.getuid?.() || (rootInfo.mode & 0o022) !== 0 || /[,:\n]/.test(root)) throw new Error("Jobs root must be operator-owned and not writable by others");
  const lane = join(root, ".executor-lane");
+ laneState.held = true;
  try { await mkdir(lane, { mode: 0o700 }); }
  catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new InterruptedRemoteTestJob(1); throw error; }
  try {
   const owner = await open(join(lane, "owner.json"), "wx", 0o600);
   try { await owner.writeFile(JSON.stringify({ ledgerId: ledger.id, jobId: job.jobId, token })); await owner.sync(); } finally { await owner.close(); }
- } catch (error) { await rm(lane, { recursive: true }); throw error; }
+ } catch (error) { await rm(lane, { recursive: true }); laneState.held = false; throw error; }
  const launcher = options.launcher ?? podmanLauncher;
  const controller = new AbortController();
  let interruption: "timed_out" | "cancelled" | "infra_failed" | undefined;
@@ -428,7 +442,7 @@ async function executeAdmittedRemoteTest(
  // Container/source teardown already finished. Releasing the lane may still
  // fail, so its outcome must be known before a terminal receipt is published.
  if (releaseLane) {
-  try { await (options.removeLane ?? (path => rm(path, { recursive: true })))(lane); }
+  try { await (options.removeLane ?? (path => rm(path, { recursive: true })))(lane); laneState.held = false; }
   catch { status = "infra_failed"; }
  }
  return receipt();

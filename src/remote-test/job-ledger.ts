@@ -123,7 +123,7 @@ export class JobLedger {
    return this.terminal(job, this.row(job)!);
   });
  }
- admit(input: unknown): Admission {
+ admit(input: unknown, mode: "execute" | "replay-only" = "execute"): Admission {
   const job = validateJobIdentity(input);
   return this.tx(() => {
    const row = this.row(job); // Conflict check precedes every mutation.
@@ -133,6 +133,7 @@ export class JobLedger {
     const reason = this.fence(job);
     return reason ? { kind: "terminal", receipt: this.refusal(job, reason) } : { kind: "active", attempt: row.attempt, launched: !!row.launched };
    }
+   if (mode === "replay-only") return { kind: "busy" };
    const current = this.db.query("SELECT generation FROM generations WHERE scope=?").get(scope(job)) as { generation: number } | null;
    if (!current || job.generation > current.generation) this.db.query("INSERT INTO generations VALUES(?,?,0,?) ON CONFLICT(scope) DO UPDATE SET generation=excluded.generation,cancelled=0,changed_at=excluded.changed_at").run(scope(job), job.generation, this.now());
    const reason = this.fence(job);

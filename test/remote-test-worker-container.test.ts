@@ -9,6 +9,7 @@ import { runInNewContext } from "node:vm";
 import { loadConfig, type RangerConfig } from "../src/config.ts";
 import type { ContainerWorkerTransportResult } from "../src/remote-test/worker-bundle.ts";
 import { startWorkerEgress } from "../src/remote-test/worker-egress.ts";
+import { acquireCapacity } from "../src/remote-test/capacity.ts";
 import type { ExecutorLauncher } from "../src/remote-test/executor.ts";
 import { createContainerWorkerTransport, workerContainerProgram, WORKER_RESULT_MARKER, type ContainerWorkerOptions, type ContainerWorkerSelection } from "../src/remote-test/worker-container.ts";
 
@@ -132,6 +133,73 @@ describe("container worker program", () => {
   const build = (fetchedBaseTip: string | null) => programFor({ fetchedBaseTip });
   expect(build("a".repeat(40))).toContain("update-ref");
   expect(build(null)).not.toContain("update-ref");
+ });
+});
+
+describe("shared worker capacity", () => {
+ test("an occupied slot prevents credential reads and engine startup", async () => {
+  const capacityDirectory = fs.realpathSync(tmp());
+  const occupied = await acquireCapacity(capacityDirectory);
+  expect(occupied).not.toBeNull();
+  const f = rig({ capacityDirectory, credentialFile: join(tmp(), "absent") });
+  expect(await f.run()).toMatchObject({ code: 1, notLaunched: true });
+  expect(f.calls).toEqual([]);
+  await occupied!.release();
+  await expect(f.run()).rejects.toThrow();
+  expect((await rig({ capacityDirectory }).run()).code).toBe(0);
+ });
+
+ test("a second worker is refused before proxy startup until the first proxy finishes closing", async () => {
+  const capacityDirectory = fs.realpathSync(tmp());
+  const first = rig({ capacityDirectory });
+  const second = rig({ capacityDirectory });
+  let refused: ContainerWorkerTransportResult | undefined;
+  let proxyStarted = false;
+  const result = await first.run({ startEgress: async input => {
+   const proxy = await startWorkerEgress(input);
+   return { ...proxy, close: async () => {
+    await proxy.close();
+    refused = await second.run({ startEgress: options => {
+     proxyStarted = true;
+     return startWorkerEgress(options);
+    } });
+   } };
+  } });
+  expect(result.code).toBe(0);
+  expect(refused).toMatchObject({ code: 1, notLaunched: true });
+  expect(refused?.stderr).toContain("busy");
+  expect(proxyStarted).toBe(false);
+  expect(second.calls).toEqual([]);
+  expect((await second.run()).code).toBe(0);
+ });
+
+ test.each(["create", "invalid id", "rm"])("retains capacity after uncertain %s", async fault => {
+  const capacityDirectory = fs.realpathSync(tmp());
+  const f = rig({ capacityDirectory });
+  const result = await f.run({ launcher: async (argv, options) => {
+   if (argv[1] === fault) throw Error("engine unavailable");
+   if (argv[1] === "create" && fault === "invalid id") return { code: 0, stdout: "--all" };
+   return f.launcher(argv, options);
+  } });
+  expect(result).toMatchObject({ code: 1, cleanupFailed: true });
+  if (fault !== "rm") expect(f.calls.some(call => call[1] === "rm")).toBe(false);
+  expect(await rig({ capacityDirectory }).run()).toMatchObject({ code: 1, notLaunched: true });
+ });
+
+ test("ambiguous proxy startup retains capacity without calling the engine", async () => {
+  const capacityDirectory = fs.realpathSync(tmp());
+  const f = rig({ capacityDirectory });
+  await expect(f.run({ startEgress: async () => { throw Error("proxy startup interrupted"); } })).rejects.toThrow("proxy startup interrupted");
+  expect(f.calls).toEqual([]);
+  expect(await acquireCapacity(capacityDirectory)).toBeNull();
+ });
+
+ test("pre-create failure releases capacity after confirmed proxy cleanup", async () => {
+  const capacityDirectory = fs.realpathSync(tmp());
+  const f = rig({ capacityDirectory });
+  f.setDigest("wrong");
+  expect((await f.run()).code).toBe(1);
+  expect((await rig({ capacityDirectory }).run()).code).toBe(0);
  });
 });
 

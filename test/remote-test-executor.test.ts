@@ -58,6 +58,45 @@ async function fixture(reviewed = false, recipeChange?: "script" | "test-root") 
   execute: (options = {}) => executeRemoteTest({ job, bundlePath: source.bundlePath, config }, { launcher, uid: 1000, gid: 1000, ...options }),
  };
 }
+test("shared capacity gates test admission until sidecar cleanup but permits receipt replay", async () => {
+ const first = await fixture(true), second = await fixture();
+ const capacityDirectory = first.root;
+ for (const lane of [first, second]) Object.assign(lane.config, { capacityDirectory });
+ const removed: string[] = [];
+ const launcher: ExecutorLauncher = async (args, opts) => {
+  if (args[1] === "rm") {
+   await expect(second.execute()).rejects.toThrow("executor is busy");
+   removed.push(args.at(-1)!);
+  }
+  return first.launcher(args, opts);
+ };
+ const receipt = await first.execute({ launcher });
+ expect(receipt.status).toBe("passed");
+ expect(removed).toEqual(["a".repeat(64), "b".repeat(64)]);
+ expect(second.calls).toHaveLength(0);
+ let replayed = false;
+ const calls = first.calls.length;
+ const otherLauncher: ExecutorLauncher = async (args, opts) => {
+  if (args[1] === "start") {
+   expect(await first.execute()).toEqual(receipt);
+   replayed = true;
+  }
+  return second.launcher(args, opts);
+ };
+ expect((await second.execute({ launcher: otherLauncher })).status).toBe("passed");
+ expect(replayed).toBe(true);
+ expect(first.calls).toHaveLength(calls);
+});
+test("uncertain cleanup keeps shared capacity occupied across jobs roots", async () => {
+ const first = await fixture(), second = await fixture();
+ for (const lane of [first, second]) Object.assign(lane.config, { capacityDirectory: first.root });
+ first.cleanupFail();
+ const receipt = await first.execute();
+ expect(receipt.status).toBe("infra_failed");
+ await expect(second.execute()).rejects.toThrow("executor is busy");
+ expect(second.calls).toHaveLength(0);
+ expect(await first.execute()).toEqual(receipt);
+});
 test("executor stores attributed observations and bounded logs before returning passed", async () => {
  const f = await fixture(); f.log("test output is private");
  Object.assign(f.config, { artifacts: { maxLogBytes: 4 } });
@@ -513,4 +552,13 @@ test("sidecar metrics shell distinguishes absent peak from failed or malformed r
  await rm(join(root,"memory.peak"));await mkdir(join(root,"memory.peak"));expect((await run()).code).not.toBe(0);
  await rm(join(root,"memory.peak"),{recursive:true});await rm(join(root,"memory.events"));expect((await run()).code).not.toBe(0);
  expect((await runCmd("sh",["-ec",sidecarMetricsProgram().replaceAll("/sys/fs/cgroup",root+"/absent")])).code).not.toBe(0);
+});
+
+test("shared capacity replay respects the executor recovery fence", async () => {
+ const f = await fixture();
+ Object.assign(f.config, { capacityDirectory: f.root });
+ expect((await f.execute()).status).toBe("passed");
+ await mkdir(join(f.config.jobsRoot, ".executor-lane"), { mode: 0o700 });
+ await expect(reconcileRemoteTests(f.config, { launcher: async () => ({ code: 0, stdout: "" }) })).rejects.toThrow();
+ await expect(f.execute()).rejects.toThrow("recovery fence");
 });
