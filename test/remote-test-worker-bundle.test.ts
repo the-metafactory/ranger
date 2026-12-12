@@ -1,5 +1,6 @@
+import { observedEvidence } from "./placement-evidence.ts";
 import * as placementLedger from "../src/remote-test/placement.ts";
-import { placementEvidence, recordSupervisorVerification } from "../src/remote-test/placement-evidence.ts";
+import { recordSupervisorVerification } from "../src/remote-test/placement-evidence.ts";
 import { listPlacements, listScopePlacements } from "../src/remote-test/placement.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -364,7 +365,7 @@ describe("container worker run", () => {
     expect(result.code).toBe(0);
     expect(warning.mock.calls).toEqual([["Ranger could not record placement adoption."]]);
     const [record] = await listPlacements(f.context.stateRoot, identity.attemptId);
-    expect(await placementEvidence(f.context.stateRoot, record)).toEqual({ receipt: "validated", revision: head });
+    expect(await observedEvidence(f.context.stateRoot, record)).toEqual({ receipt: "validated", revision: head });
    } finally { advance.mockRestore(); warning.mockRestore(); }
   });
 
@@ -387,7 +388,7 @@ describe("container worker run", () => {
    expect(f.launches()).toBe(1);
    expectCleanAt(f.s, head);
    const [placement] = await listPlacements(f.context.stateRoot, identity.attemptId);
-   const read = () => placementEvidence(f.context.stateRoot, placement);
+   const read = () => observedEvidence(f.context.stateRoot, placement);
    const adopted = { receipt: "validated", revision: head, adopted: true } as const;
    expect(await read()).toEqual(adopted);
    const binding = { ...identity, scopeId: placement.scopeId, generation: 3, repository: target.repository };

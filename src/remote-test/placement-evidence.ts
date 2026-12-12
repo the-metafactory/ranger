@@ -1,6 +1,5 @@
-import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
-import { advancePlacement, listPlacementObservations, type PlacementProgress, type PlacementOwner, type PlacementRecord } from "./placement.ts";
+import { advancePlacement, type PlacementProgress, type PlacementOwner, type PlacementRecord } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
 import { workerBundleDigest, workerRequestDigest } from "./worker-ledger.ts";
 import { WorkerPassReceiptSchema, type WorkerPassReceipt } from "./worker-pass-receipt.ts";
@@ -23,11 +22,7 @@ export function receiptProof(receipt: WorkerPassReceipt) {
  };
 }
 
-export async function placementEvidence(root: string, record: PlacementRecord, progress?: PlacementProgress | null): Promise<PlacementEvidence> {
- if (progress === undefined) {
-  const batch = await listPlacementObservations(root, [record]);
-  progress = batch?.find(entry => isDeepStrictEqual(entry.record, record))?.progress ?? null;
- }
+export async function placementEvidence(root: string, record: PlacementRecord, progress: PlacementProgress | null): Promise<PlacementEvidence> {
  if (record.status === "pending" && progress?.stage === "disconnected") return { receipt: "unknown", disconnected: true };
  if (record.status !== "receipt" || !progress || !record.jobId) return { receipt: "unknown" };
  const invalid = { receipt: "invalid" } as const;

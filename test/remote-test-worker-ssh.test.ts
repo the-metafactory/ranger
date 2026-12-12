@@ -1,4 +1,4 @@
-import { placementEvidence } from "../src/remote-test/placement-evidence.ts";
+import { observedEvidence } from "./placement-evidence.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -161,7 +161,7 @@ test("lost reply fences later generations until a header-only lookup recovers th
  const jobId = calls[0].jobId;
  await expect(lookupSshWorkerPass(target, { ...ctx, generation: 4 }, jobId)).rejects.toThrow();
  await expect(lookupSshWorkerPass(target, { ...ctx, scopeId: "../path" }, jobId)).rejects.toThrow();
- const read = async () => placementEvidence(context.stateRoot, (await lookupPlacement(context.stateRoot, jobId))!);
+ const read = async () => observedEvidence(context.stateRoot, (await lookupPlacement(context.stateRoot, jobId))!);
  expect((await lookupPlacement(context.stateRoot, jobId))?.status).toBe("pending");
  expect(await read()).toEqual({ receipt: "unknown", disconnected: true });
  const recovered = await lookupSshWorkerPass(target, ctx, jobId);
@@ -249,9 +249,9 @@ test("only one concurrent generation submits and a confirmed failure releases th
  } finally { resume(); }
  expect((await first).code).toBe(1);
  const original = (await lookupPlacement(context.stateRoot, firstId))!;
- expect(await placementEvidence(context.stateRoot, original)).toEqual({ receipt: "validated", failed: true });
+ expect(await observedEvidence(context.stateRoot, original)).toEqual({ receipt: "validated", failed: true });
  expect((await second.run(input)).code).toBe(1);
- expect(await placementEvidence(context.stateRoot, original)).toEqual({ receipt: "unknown" });
+ expect(await observedEvidence(context.stateRoot, original)).toEqual({ receipt: "unknown" });
  expect(calls).toBe(2);
 });
 test("a late immediate reply remains uncertain even if it contains a valid receipt", async () => {
