@@ -30,6 +30,10 @@ and `below-target`. The second needs attention in protected time. Expect
 
 ## Input and evidence
 
+Use plain decimal integer tokens for all numbers. The command rejects
+fractional and exponent notation to prevent rounding or underflow from
+turning a positive estimate into zero.
+
 All fields above are required. Use opaque, stable identifiers. Project IDs are
 a P followed by 1–127 letters, digits, underscores or hyphens. Policy and
 period IDs allow the same characters plus dots in 1–128 positions. IDs use

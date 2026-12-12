@@ -74,10 +74,15 @@ export function previewPlan(input: unknown) {
  };
 }
 
+function wholeNumbers(_key: string, value: unknown, context?: { source?: string }): unknown {
+ if (typeof value === "number" && context?.source !== String(value)) throw new Error("Expected a decimal integer");
+ return value;
+}
+
 export async function runPlanPreview(): Promise<void> {
  let result;
  try {
-  result = previewPlan(await readRequest());
+  result = previewPlan(await readRequest(wholeNumbers));
  } catch {
   process.stdout.write('{"version":1,"kind":"unavailable","reason":"invalid-request"}\n');
   process.exitCode = 2;

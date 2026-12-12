@@ -88,6 +88,18 @@ test("preview-plan from stdin runs without a config, journal or access to provid
  expect(await run(JSON.stringify(request))).toEqual({ code: 0, stdout: JSON.stringify(previewPlan(request)) + "\n", stderr: "" });
 });
 
+test("stdin rejects numeric underflow and fractions before they can masquerade as whole minutes", async () => {
+ const zero = { ...budget, estimated: 0 };
+ const protectedInput = JSON.stringify({ ...request, protectedTime: true,
+  budgets: { ...budgets, humanMinutes: { ...budget, estimated: 3137 }, attentionMinutes: zero },
+ });
+ for (const token of ["1e-400", "1.00000000000000001"]) {
+  const out = await run(protectedInput.replace("3137", token));
+  expect(out.code).toBe(2);
+  expect(out.stdout).toBe('{"version":1,"kind":"unavailable","reason":"invalid-request"}\n');
+ }
+});
+
 test("malformed, out-of-contract and oversized stdin never echo data or recommend work", async () => {
  for (const input of ["private", JSON.stringify({ ...request, secret: "private" }), " ".repeat(16385) + JSON.stringify(request)]) {
   const out = await run(input);
