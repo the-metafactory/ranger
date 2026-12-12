@@ -30,8 +30,12 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
   const { prompt, base, recordedBase, fetchedBaseTip, author, executorId, generation, jobId, sourceDigest } = request;
   const timeoutMs = request.deadlineMs - Date.now();
   if (timeoutMs < 1000) throw new WorkerNotLaunched("Worker deadline too close");
+  if (request.capacityValidUntil !== undefined && (Date.now() >= request.capacityValidUntil || (request.capacityObservedAt ?? Infinity) > Date.now())) {
+   throw new WorkerNotLaunched("Worker capacity expired", undefined, "expired");
+  }
   const result = await transport.run({ prompt, base, recordedBase, fetchedBaseTip, author, sourceBundle, returnBundle, opts: { timeoutMs } });
-  if (result.notLaunched && result.code !== 0 && !result.cleanupFailed) throw new WorkerNotLaunched("Worker preflight refused");
+  if (result.notLaunched && result.code !== 0 && !result.cleanupFailed) throw new WorkerNotLaunched("Worker preflight refused", undefined, result.refusal ?? "policy");
+  if (request.requiresSharedSlot && !result.cleanupConfirmed) throw Error("Worker cleanup unconfirmed");
   if (!result.egress || result.cleanupFailed) throw Error("Worker completion unconfirmed");
   const unsupportedBlock = result.blockedReport !== undefined && request.acceptsBlockedReport !== true;
   const code = unsupportedBlock || hookStopReason(result.stdout) || Date.now() >= request.deadlineMs ? 1 : result.code;
@@ -41,6 +45,7 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
   return { bundle, receipt: {
    version: 1, jobId, generation, executorId, sourceDigest, requestDigest: workerRequestDigest(request),
    code, workerHead, ...(code === 0 && result.blockedReport !== undefined ? { blockedReport: result.blockedReport } : {}), returnDigest: bundle ? workerBundleDigest(bundle) : null,
+   ...(request.requiresSharedSlot && { cleanupConfirmed: true, cleanupAt: Date.now() }),
    egress: result.egress,
    measurements: result.measurements ?? { startMs: null, cloneMs: null, dependencyMs: null, workerMs: null, returnMs: null, peakMemoryBytes: null },
   } };
@@ -75,13 +80,16 @@ export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unkn
   if (!source) pass = await lookupRecordedPass(stateRoot, request);
   else {
    if (count !== request.sourceBytes || workerBundleDigest(source) !== request.sourceDigest) throw Error("Invalid worker source");
-   const runner = transport ?? createContainerWorkerTransport({ kind: "container", configFile, stateRoot }, { config: { substrates }, deadlineMs: request.deadlineMs });
+   const runner = transport ?? createContainerWorkerTransport({ kind: "container", configFile, stateRoot }, { config: { substrates }, deadlineMs: request.deadlineMs, capacityValidUntil: request.capacityValidUntil });
    pass = await runRecordedPass(stateRoot, request, () => execute(stateRoot, request, source, runner));
   }
   if (!pass) throw Error("Worker result unavailable");
   return { receipt: pass.receipt, bundle: pass.bundle?.toString("base64") ?? null };
  } catch (error) {
-  if (error instanceof WorkerNotLaunched) return { refused: true, requestDigest: workerRequestDigest(request) };
+  if (error instanceof WorkerNotLaunched) return {
+   refused: true, requestDigest: workerRequestDigest(request),
+   ...(request.requiresSharedSlot && { reason: error.reason ?? "unavailable" }),
+  };
   throw error;
  }
 }

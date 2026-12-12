@@ -445,3 +445,15 @@ export const jobRuns = sqliteTable(
   index("job_runs_unreported_idx").on(table.id).where(sql`reported_at IS NULL AND status IN ('succeeded', 'failed')`),
  ],
 );
+
+export const workerPlacement = sqliteTable("worker_placement", {
+ repo: text("repo").notNull(),
+ nodeId: text("node_id").notNull(),
+ root: integer("root").notNull(),
+ configFile: text("config_file").notNull(),
+ stateRoot: text("state_root").notNull(),
+ intent: text("intent").notNull(),
+}, table => [
+ primaryKey({ columns: [table.repo, table.nodeId] }),
+ foreignKey({ columns: [table.repo, table.nodeId], foreignColumns: [workers.repo, workers.nodeId] }).onDelete("cascade"),
+]);

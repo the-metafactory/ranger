@@ -30,7 +30,10 @@ export const WorkerPassReceiptSchema = BindingSchema.extend({
  code: z.number().int().min(0).max(255),
  egress: EgressAccountingSchema,
  measurements: WorkerPassMeasurementsSchema,
-}).strict().refine(receipt => receipt.blockedReport === undefined || (receipt.code === 0 && receipt.returnDigest === null), "Blocked passes require success without a bundle").refine(receipt => receipt.code !== 0 || receipt.workerHead !== null, {
+ cleanupConfirmed: z.literal(true).optional(),
+ cleanupAt: z.number().int().positive().safe().optional(),
+}).strict().refine(r => !!r.cleanupConfirmed === (r.cleanupAt !== undefined), "Missing cleanup observation")
+ .refine(receipt => receipt.blockedReport === undefined || (receipt.code === 0 && receipt.returnDigest === null), "Blocked passes require success without a bundle").refine(receipt => receipt.code !== 0 || receipt.workerHead !== null, {
  path: ["workerHead"], message: "A successful worker pass requires a head",
 });
 export type WorkerPassReceipt = z.infer<typeof WorkerPassReceiptSchema>;

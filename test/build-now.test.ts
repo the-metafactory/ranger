@@ -533,3 +533,90 @@ describe("node #58 — the claim lock serializes claimers", () => {
   expect(r.journal.getWorker("10", REPO)).toMatchObject({ status: "parked", pid: null, outcome: expect.stringContaining("resume node 10") });
  });
 });
+
+describe("approved worker placement", () => {
+ const placement = { target: "auto", prefer: ["north"], exclude: ["south"] };
+ const workerBackend = { kind: "ssh" as const, pool: true as const, configFile: "/pool", stateRoot: "/state" };
+
+ test("an explicit request fails before claim on local maps and cannot override the lane", async () => {
+  const r = rig();
+  await expect(buildNow("10", r.ctx({ placement }))).rejects.toThrow("placement");
+  untouched(r, "10");
+  r.ctx().map.workerBackend = workerBackend;
+  await expect(buildNow("10", r.ctx({ placement, force: true }))).rejects.toThrow("placement");
+  untouched(r, "10");
+ });
+
+ test("pool maps share one coordinator authority and require SSH", () => {
+  const { configPath } = rig().ctx();
+  const pool = { repo: REPO, root: 1, workerBackend };
+  const config = (backend: object) => {
+   writeFileSync(configPath, JSON.stringify({ maps: [pool, { repo: "acme/other", root: 1, workerBackend: backend }] }));
+   return loadConfig(configPath, {});
+  };
+  expect(config(workerBackend).config.maps[0].workerBackend?.pool).toBe(true);
+  expect(() => config({ ...workerBackend, stateRoot: "/fork" })).toThrow("stateRoot");
+  expect(() => config({ ...workerBackend, kind: "container" })).toThrow("SSH");
+ });
+
+ test("a placed brief stays held after approval until the matching start", async () => {
+  const r = rig();
+  const digest = new Bun.CryptoHasher("sha256").update(JSON.stringify(placement)).digest("hex");
+  const marker = `<!-- ranger-placement-v1: ${digest} -->`;
+  const context = (body: string, choice?: { target: string }, autonomy = "propose") => r.ctx({
+   placement: choice, readFrontier: async () => ({ frontier: [{ ...entry("10", "build", autonomy), body }] }),
+  });
+  r.ctx().map.workerBackend = workerBackend;
+  await expect(buildNow("10", context(marker, placement, "approve"))).rejects.toThrow("HITL");
+  for (const ctx of [context(marker), context(marker, { target: "north" }), context(marker + marker, placement), context(marker.slice(0, -5), placement)]) {
+   await expect(buildNow("10", ctx)).rejects.toThrow("placement");
+   untouched(r, "10");
+  }
+  expect(await buildNow("10", context(marker, placement))).toMatchObject({ placementDigest: digest });
+ });
+
+ test("a malformed or conflicting choice never claims work", async () => {
+  const r = rig();
+  r.ctx().map.workerBackend = workerBackend;
+  await expect(buildNow("10", r.ctx({ placement: { target: "north", exclude: ["north"] } }))).rejects.toThrow("placement");
+  untouched(r, "10");
+ });
+
+ test("an omitted choice preserves pool defaults but forbids a downgrade to local execution", async () => {
+  const r = rig();
+  const ctx = r.ctx();
+  ctx.map.workerBackend = workerBackend;
+  expect(await buildNow("10", ctx)).not.toHaveProperty("placementDigest");
+  expect(r.journal.workerPlacement(ctx.map, "10")).toBeUndefined();
+  expect(() => r.journal.workerPlacement({ ...ctx.map, workerBackend: undefined }, "10")).toThrow("placement");
+ });
+
+ test("the claim persists privately through restart and retry and refuses backend drift", async () => {
+  const r = rig();
+  const ctx = r.ctx({ placement });
+  ctx.map.workerBackend = workerBackend;
+  const result = await buildNow("10", ctx);
+  expect(result.placementDigest).toBe(new Bun.CryptoHasher("sha256").update(JSON.stringify(placement)).digest("hex"));
+  expect(r.spawned).toHaveLength(1);
+  expect(JSON.stringify(r.spawned)).not.toContain("north");
+  const reopened = openJournal(r.config);
+  try {
+   expect(reopened.workerPlacement(ctx.map, "10")).toEqual(placement);
+   reopened.beginGeneration("10", REPO);
+   expect(reopened.workerPlacement(ctx.map, "10")).toEqual(placement);
+   for (const backend of [undefined, { ...workerBackend, configFile: "/different" }]) {
+    expect(() => reopened.workerPlacement({ ...ctx.map, workerBackend: backend }, "10")).toThrow("placement");
+   }
+  } finally {
+   reopened.close();
+  }
+ });
+
+ test("repeated or invalid placement flags fail before looking up the map", () => {
+  for (const flags of [["--placement", "{}"], ["--placement", '{"target":"north","target":"south"}'], ["--placement", '{"target":"north"}', "--placement", '{"target":"south"}']]) {
+   const result = Bun.spawnSync([process.execPath, "src/cli.ts", "build-now", "10", "-m", REPO, "-c", "/nonexistent/fixture", ...flags]);
+   expect(result.exitCode).not.toBe(0);
+   expect(result.stderr.toString()).toContain("Invalid placement");
+  }
+ });
+});

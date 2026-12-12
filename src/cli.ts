@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { PlacementIntentSchema, type PlacementIntent } from "./remote-test/placement-intent.ts";
 import { failureOutcome } from "./operation-outcome.ts";
 import { nodeRecoveryScope, recordRecovery, recoveryReason } from "./recovery.ts";
 import { readPrivateJson } from "./remote-test/private-io.ts";
@@ -537,18 +538,30 @@ async function runResumeNode(
  * Operator verb (node #58): claim one walkable frontier node and start it
  * now, through the walk's own classification and claim (src/build-now.ts).
  */
+function parsePlacement(value: string, prior?: PlacementIntent): PlacementIntent {
+ if (prior !== undefined || value.length > 4096) throw new Error("Invalid placement");
+ try {
+  const choice: unknown = JSON.parse(value);
+  if (JSON.stringify(choice) !== value.replace(/[ \r\n\t]/g, "")) throw new Error("Ambiguous placement");
+  return PlacementIntentSchema.parse(choice);
+ } catch (error) {
+  throw new Error("Invalid placement", { cause: error });
+ }
+}
+
 async function runBuildNow(
  nodeId: string,
  selector: string,
  configPath: string,
  force?: boolean,
+ placement?: PlacementIntent,
 ): Promise<{ result: BuildNowResult; out: string }> {
  const { config, journal } = loadCtx(configPath);
  try {
   const map = pickMap(config, selector);
   if (map.walk === "none") throw new Error(`${mapKey(map)} is walk: none — registered, not walked`);
   const { token, botIdentity, graphToken } = await writeContext(config, map);
-  const result = await buildNow(nodeId, { config, configPath, journal, map, token, botIdentity, graphToken, force });
+  const result = await buildNow(nodeId, { config, configPath, journal, map, token, botIdentity, graphToken, force, placement });
   return { result, out: JSON.stringify(result, null, 2) };
  } finally {
   journal.close();
@@ -839,8 +852,8 @@ remoteTest.command("worker-status")
   try {
    const { workerStatus } = await import("./remote-test/worker-status.ts");
    const receipt = await workerStatus(options, abort.signal);
-   if (receipt === "refused") {
-    process.stderr.write("Worker request refused before launch.\n");
+   if ("refused" in receipt) {
+    process.stderr.write(`Worker request refused before launch${receipt.reason ? " (" + receipt.reason + ")" : ""}.\n`);
     process.exitCode = 1;
     return;
    }
@@ -1348,13 +1361,14 @@ program
  )
  .argument("<id>", "node id to build")
  .requiredOption("-m, --map <owner/name#root>", "map repo#root (repo alone only when unique)")
+ .option("--placement <json>", "approved SSH target, preferences and exclusions", parsePlacement)
  .option("--force", "start beside whatever holds the implement lane")
  .option("-c, --config <path>", "path to ranger.yaml (fallback: $RANGER_CONFIG, then ~/.config/ranger/ranger.yaml)")
- .action(async (id: string, options: { map: string; config: string | undefined; force?: boolean }) => {
+ .action(async (id: string, options: { map: string; config: string | undefined; force?: boolean; placement?: PlacementIntent }) => {
   try {
    if (!/^\d+$/.test(id)) throw new Error(`node id must be numeric, got ${id}`);
    const configPath = resolveConfigPath(options.config, process.env, process.cwd());
-   const { result, out } = await runBuildNow(id, options.map, configPath, options.force);
+   const { result, out } = await runBuildNow(id, options.map, configPath, options.force, options.placement);
    process.stdout.write(out + "\n");
    // Claimed but nothing spawned (RANGER_NO_SPAWN, or a failed spawn): the
    // row holds the node with no worker, so this is not a start.

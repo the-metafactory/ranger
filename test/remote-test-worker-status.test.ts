@@ -108,6 +108,8 @@ test("worker-status distinguishes a verified refusal from an uncertain request",
  const f = await fixture();
  await writeFile(f.replyPath, JSON.stringify({ refused: true, requestDigest: workerRequestDigest(f.request) }));
  expect(await f.run()).toEqual({ status: 1, stdout: "", stderr: "Worker request refused before launch.\n" });
+ await writeFile(f.replyPath, JSON.stringify({ refused: true, requestDigest: workerRequestDigest(f.request), reason: "busy" }));
+ expect(await f.run()).toEqual({ status: 1, stdout: "", stderr: "Worker request refused before launch (busy).\n" });
  await writeFile(f.replyPath, JSON.stringify({ refused: true, requestDigest: f.request.sourceDigest }));
  const result = await f.run();
  expect(result.status).toBe(1);

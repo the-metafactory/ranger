@@ -1,9 +1,14 @@
+import { buildNow } from "../src/build-now.ts";
+import { ServeReader, servedMaps, stateFromJournal } from "../src/serve.ts";
+import { dashboardWithPlacement } from "../src/serve-placement.ts";
+import type { PlacementIntent } from "../src/remote-test/placement-intent.ts";
+import { workerPool } from "./worker-pool.ts";
 import { observedEvidence } from "./placement-evidence.ts";
 import * as placementLedger from "../src/remote-test/placement.ts";
 import { recordSupervisorVerification } from "../src/remote-test/placement-evidence.ts";
 import { listPlacements, listScopePlacements } from "../src/remote-test/placement.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -264,6 +269,7 @@ describe("container worker run", () => {
    const run = (fence: (action: string) => void = () => {}) => workerRunFor(ctx, {
     recordedBase: f.s.recorded, fetchedBaseTip: f.s.a, runner, sshFence: { nodeId: "7", generation: 3, fence, lane,
     journal: {
+     workerPlacement: () => undefined,
      liveWorkFactsFor(workers) {
       expect(workers).toMatchObject([{ repo: map.repo, nodeId: "7", generation: 3 }]);
       if (!correlated) return undefined;
@@ -277,6 +283,113 @@ describe("container worker run", () => {
     } },
    })("do it", {});
    return { run, configFile, calls: () => ({ local, remote }) };
+  }
+
+  test("an approved pool claim reaches one verified dashboard result through the worker bundle", async () => {
+   const placement = { target: "auto", prefer: ["second"], exclude: ["first"] };
+   await exercisePoolClaim(placement, "verified");
+  });
+
+  test("an approved pool claim shows both refusals without dispatching any worker", async () => {
+   const refusedPlacement = { target: "auto" };
+   await exercisePoolClaim(refusedPlacement, "refused");
+  });
+
+  async function exercisePoolClaim(placement: PlacementIntent, outcome: "verified" | "refused") {
+   const s = scene();
+   const nodeId = "7";
+   const repo = "example/project";
+   let local = 0, sends = 0;
+   let tip = "";
+   const synthetic = transport(cwd => { tip = commit(cwd, "reviewed"); });
+   const pool = await workerPool(realpathSync(tmp()), target.repository, work => synthetic.run(work));
+   if (outcome === "refused") {
+    await pool.sample(0, { observedAt: Date.now() - 60_000, validUntil: Date.now() - 30_000 });
+    await pool.sample(1, { testsIdle: false });
+   }
+   const configPath = join(s.root, "config.json");
+   const journalPath = join(s.root, "journal.sqlite");
+   writeFileSync(configPath, JSON.stringify({
+    bot: { identity: bot.name }, state: { journalPath },
+    maps: [{
+     repo, root: 1, nodes: [nodeId], walk: "full", commands: { test: "bun test" },
+     workerBackend: { kind: "ssh", pool: true, configFile: pool.configFile, stateRoot: pool.stateRoot },
+    }],
+   }));
+   const { config } = loadConfig(configPath, {});
+   const map = config.maps[0];
+   const journal = new Journal(journalPath);
+   try {
+    const claim = await buildNow(nodeId, {
+     config, map, configPath, journal, placement, token: "", botIdentity: bot.name, registry: {},
+     readFrontier: async () => ({ frontier: [{
+      ref: { id: nodeId }, node: { id: nodeId, title: "Review layout", kind: "task", autonomy: "auto", probes: [] },
+      status: "open", assignees: [], blockedBy: [], author: "reviewer", url: "", typed: true,
+     }] }),
+     announce: async () => ({ messageId: "synthetic" }),
+     claim: async (repository, id, actor) => ({ repo: repository, node: id, held: true, assignees: [actor] }),
+     spawnRunNode: async () => 4242,
+    });
+    expect(claim).toMatchObject({ nodeId, lane: "implement", pid: 4242 });
+    expect(journal.workerPlacement(map, nodeId)).toEqual(placement);
+    const worker = journal.getWorker(nodeId, repo);
+    if (!worker) throw Error("Missing claimed worker");
+    const facts = journal.liveWorkFactsFor([worker])?.get(worker);
+    if (!facts) throw Error("Missing claim identity");
+    const { attemptId, sessionId } = facts;
+    const { generation } = worker;
+    const fence = (action: string) => journal.assertGeneration(nodeId, repo, generation, action);
+    const run = workerRunFor({
+     config, map, worktree: s.worktree, commitAuthor: bot, workerRun: async () => { local++; throw Error("Unexpected local worker"); },
+    }, {
+     recordedBase: s.recorded, fetchedBaseTip: s.a, runner: invocation => { sends++; return pool.runner(invocation); },
+     sshFence: { nodeId, generation, journal, fence, lane: "implement" },
+    });
+    const result = await run("Review the layout", {});
+    const maps = servedMaps(config);
+    const reader = new ServeReader(config, maps, journalPath);
+    const dashboard = () => dashboardWithPlacement(capture => stateFromJournal(config, maps, reader, new Date(), undefined, capture));
+    expect(local).toBe(0);
+    if (outcome === "verified") {
+     expect(sends).toBe(1);
+     expect(result.code).toBe(0);
+     expect(pool.launches).toEqual(["second"]);
+     expectCleanAt(s, tip);
+     expect((await dashboard()).placement?.observations).toMatchObject([{
+      attemptId, sessionId, generation, mode: "auto", state: "awaiting-verification", receipt: "validated", adopted: true,
+     }]);
+     fence("verify the adopted layout");
+     expect(readFileSync(join(s.worktree, "reviewed"), "utf8")).toBe("reviewed\n");
+     await recordSupervisorVerification(pool.stateRoot, {
+      attemptId, sessionId, generation, repository: target.repository, scopeId: workerScopeId(target.repository, map.root, nodeId),
+     }, tip);
+    } else {
+     expect(result.code).toBe(1);
+     expect(sends).toBe(0);
+     expect(pool.launches).toEqual([]);
+     expectCleanAt(s, s.recorded);
+    }
+    const snapshot = await dashboard();
+    expect(snapshot.placement?.observations).toHaveLength(1);
+    expect(JSON.stringify(snapshot.placement)).not.toMatch(/executor-[01]/);
+    if (outcome === "refused") {
+     const refusal = snapshot.placement?.observations[0];
+     expect(refusal).toMatchObject({
+      mode: "auto", state: "refused", receipt: "unknown", targets: [
+       { alias: "Atlas", decision: "refused", reason: "stale" },
+       { alias: "Birch", decision: "refused", reason: "busy" },
+      ],
+     });
+     expect(refusal).not.toHaveProperty("attemptId");
+     expect(refusal).not.toHaveProperty("sessionId");
+     return;
+    }
+    expect(snapshot.placement?.observations[0]).toMatchObject({
+     attemptId, sessionId, generation, mode: "auto", state: "verified", receipt: "validated", adopted: true, verified: true,
+     slot: "released", cleanup: "confirmed", targets: [{ decision: "selected", alias: "Birch" }],
+    });
+    expect(pool.launches).toEqual(["second"]);
+   } finally { journal.close(); }
   }
 
   test("a selected worker binds its current session locally without changing the strict worker request", async () => {

@@ -127,3 +127,23 @@ test("a blocked pass returns an ordinary v1 failure unless the exact request opt
   expect(f.count()).toBe(1);
  }
 });
+
+test("pooled admissions require explicit cleanup, replay the original proof and reject expired capacity", async () => {
+ const f = await fixture();
+ const now = Date.now();
+ const header = { requiresSharedSlot: true, capacityObservedAt: now - 1000, capacityValidUntil: now + 15_000 };
+ await expect(f.run({ ...header, capacityValidUntil: now + 60_000 })).rejects.toThrow();
+ expect(await f.run({ ...header, jobId: randomUUID(), capacityObservedAt: now + 10_000 })).toMatchObject({ refused: true, reason: "expired" });
+ await expect(f.run({ requiresSharedSlot: true })).rejects.toThrow();
+ expect(await f.run({ ...header, jobId: randomUUID(), capacityValidUntil: Date.now() })).toMatchObject({ refused: true, reason: "expired" });
+ expect(f.count()).toBe(0);
+ const confirmed = await f.run(header, undefined, { async run(input) {
+  return { ...await f.transport.run(input), cleanupConfirmed: true };
+ } });
+ expect(confirmed.receipt).toMatchObject({ cleanupConfirmed: true, cleanupAt: expect.any(Number) });
+ expect(await f.run(header, Buffer.alloc(0))).toEqual(confirmed);
+ const uncertain = await fixture();
+ await expect(uncertain.run(header)).rejects.toThrow("uncertain");
+ await expect(uncertain.run(header)).rejects.toThrow("uncertain");
+ expect(uncertain.count()).toBe(1);
+});

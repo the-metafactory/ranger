@@ -50,6 +50,7 @@ export interface ContainerWorkerOptions {
  launcher?: ExecutorLauncher;
  startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
  deadlineMs?: number;
+ capacityValidUntil?: number;
  now?: () => number;
  uid?: number;
  gid?: number;
@@ -294,6 +295,9 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
   async run({ prompt, sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, opts }) {
    const now = options.now ?? Date.now;
    const config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile));
+   if (options.capacityValidUntil !== undefined && !config.capacityDirectory) {
+    return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Worker requires shared capacity" };
+   }
    const requested = opts.timeoutMs === undefined ? config.timeoutSeconds : Math.floor(opts.timeoutMs / 1000);
    const remaining = () => options.deadlineMs === undefined ? Infinity : options.deadlineMs - now();
    const seconds = Math.min(Math.floor(remaining() / 1000), Math.max(60, Math.min(config.timeoutSeconds, requested)));
@@ -315,7 +319,11 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
    await mkdir(config.socketDirectory, { recursive: true, mode: 0o700 });
    const capacity = await acquireCapacity(config.capacityDirectory);
-   if (!capacity) return { notLaunched: true, code: 1, stdout: "", stderr: "container worker refused: shared capacity busy" };
+   if (!capacity) return { notLaunched: true, refusal: "busy", code: 1, stdout: "", stderr: "container worker refused: shared capacity busy" };
+   if (options.capacityValidUntil !== undefined && now() >= options.capacityValidUntil) {
+    await capacity.release();
+    return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
+   }
    const credential = await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
     await capacity.release();
     throw error;
@@ -376,22 +384,26 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     const chunks: Uint8Array[] = [];
     let logBytes = 0;
     const attachMs = Math.min(remaining(), seconds * 1000 + ENGINE_TIMEOUT_MS);
-    if (attachMs <= 0) throw Error("Worker deadline expired before launch");
-    const attached = await launch(["start", "--attach", container], attachMs, (chunk) => {
-     if (logBytes >= LOG_LIMIT_BYTES) return;
-     chunks.push(chunk);
-     logBytes += chunk.byteLength;
-    });
-    const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
-    const report = workerReport(attached.stdout);
-    if (report.kind === "reported" && report.outcome.measurements) outcome.measurements = report.outcome.measurements;
-    const state = attached.code !== 0 ? undefined :
-     (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
-    if (report.kind === "reported" && report.outcome.blockedReport !== undefined) {
-     try { await lstat(returnBundle); throw Error("Blocked worker also returned a bundle"); }
-     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (options.capacityValidUntil !== undefined && now() >= options.capacityValidUntil) {
+     outcome = { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired before launch" };
+    } else {
+     if (attachMs <= 0) throw Error("Worker deadline expired before launch");
+     const attached = await launch(["start", "--attach", container], attachMs, (chunk) => {
+      if (logBytes >= LOG_LIMIT_BYTES) return;
+      chunks.push(chunk);
+      logBytes += chunk.byteLength;
+     });
+     const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
+     const report = workerReport(attached.stdout);
+     if (report.kind === "reported" && report.outcome.measurements) outcome.measurements = report.outcome.measurements;
+     const state = attached.code !== 0 ? undefined :
+      (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
+     if (report.kind === "reported" && report.outcome.blockedReport !== undefined) {
+      try { await lstat(returnBundle); throw Error("Blocked worker also returned a bundle"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+     }
+     outcome = classifyOutcome(recordedBase, state, attached.stdout, stderr, attached.code, report);
     }
-    outcome = classifyOutcome(recordedBase, state, attached.stdout, stderr, attached.code, report);
    } catch (error) {
     outcome = { ...outcome, code: 1, stderr: `container worker failed: ${message(error)}` };
    } finally {
@@ -402,7 +414,8 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await cleanup("socket removal", () => rm(socketPath, { force: true }));
     if (!cleanupFailures.length) await cleanup("capacity release", () => capacity.release());
    }
-   if (cleanupFailures.length > 0) outcome = { ...outcome, cleanupFailed: true, blockedReport: undefined, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
+   if (cleanupFailures.length > 0) outcome = { ...outcome, cleanupFailed: true, notLaunched: undefined, refusal: undefined, blockedReport: undefined, code: 1, stderr: `${outcome.stderr}\ncontainer worker cleanup failed: ${cleanupFailures.join(", ")}`.trim() };
+   if (options.capacityValidUntil !== undefined && !cleanupFailures.length) outcome.cleanupConfirmed = true;
    return { ...outcome, egress: egress.accounting() };
   },
  };

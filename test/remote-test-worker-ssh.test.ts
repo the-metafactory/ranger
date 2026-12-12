@@ -1,3 +1,5 @@
+import { acquireCapacity } from "../src/remote-test/capacity.ts";
+import { workerPool } from "./worker-pool.ts";
 import { observedEvidence } from "./placement-evidence.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
@@ -8,7 +10,7 @@ import { readBundleSnapshot, type SshRunner } from "../src/remote-test/ssh-clien
 import { SSH_LIMITS } from "../src/remote-test/ssh-protocol.ts";
 import { workerBundleDigest, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import { WorkerRequestSchema, type WorkerRequest } from "../src/remote-test/worker-request.ts";
-import { createSshWorkerTransport, lookupSshWorkerPass } from "../src/remote-test/worker-ssh.ts";
+import { configuredWorkerTransport, createSshWorkerTransport, lookupSshWorkerPass, readWorkerSshTarget, WorkerSubmissionPending, WorkerSubmissionRefused } from "../src/remote-test/worker-ssh.ts";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
@@ -481,4 +483,177 @@ test("lookup rejects a saved request redirected after a lost reply before contac
  await writeFile(join(context.stateRoot, job.jobId + ".request.json"), JSON.stringify({ ...job, executorId: elsewhere.executorId }));
  await expect(lookupSshWorkerPass(elsewhere, ctx, job.jobId)).rejects.toThrow("identity mismatch");
  expect(sent).toHaveLength(1);
+});
+
+async function poolFixture() {
+ const { context, input } = await fixture();
+ const { configFile: config, configure, sample, targets: members } = await workerPool(context.stateRoot, context.repository, async () => {
+  throw Error("Synthetic wire reply expected");
+ });
+ const submissions: WorkerRequest[] = [];
+ const runner: SshRunner = async invocation => {
+  const { request } = await decode(invocation.input);
+  submissions.push(request);
+  const reply = response(request);
+  return { code: 0, stdout: JSON.stringify({ ...reply, receipt: { ...reply.receipt, cleanupConfirmed: true, cleanupAt: Date.now() } }) };
+ };
+ const owner = { ...context, liveWork: { attemptId: "attempt", sessionId: "session" }, runner };
+ return { config, configure, sample, members, context: owner, input, submissions };
+}
+
+test("the private pool honors the default, exact and automatic choices with released aliases", async () => {
+ for (const placement of [undefined, { target: "second" }, { target: "auto", exclude: ["first"] }]) {
+  const f = await poolFixture();
+  const transport = await configuredWorkerTransport(f.config, { ...f.context, placement });
+  expect((await transport.run(f.input)).code).toBe(0);
+  const [request] = f.submissions;
+  expect(request).toMatchObject({ executorId: placement ? "executor-1" : "executor-0", requiresSharedSlot: true });
+  expect(JSON.stringify(request)).not.toMatch(/Birch|Atlas|host-|capacityFile/);
+  const saved = await lookupPlacement(f.context.stateRoot, request.jobId);
+  expect(saved?.targets.at(-1)).toMatchObject({ alias: placement ? "Birch" : "Atlas", decision: "selected" });
+  const member = f.members[placement ? 1 : 0];
+  expect(await readWorkerSshTarget(f.config, { stateRoot: f.context.stateRoot, jobId: request.jobId })).toEqual({ ...member.endpoint, hostId: member.hostId });
+ }
+});
+
+test("legacy endpoints, pool exclusions and mismatched or stale evidence cannot bypass placement", async () => {
+ const f = await poolFixture();
+ const request = async () => (await configuredWorkerTransport(f.config, { ...f.context, placement: { target: "first" } })).run(f.input);
+ await f.configure({ exclude: ["first"] });
+ await expect(request()).rejects.toThrow("No eligible worker executor (excluded)");
+ await f.configure();
+ await f.sample(0, { observedAt: Date.now() - 50_000, validUntil: Date.now() - 10_000 });
+ await expect(request()).rejects.toThrow("No eligible worker executor (stale)");
+ await f.sample(0);
+ await f.configure({ targets: [{ ...f.members[0], capacityFile: f.members[1].capacityFile }] });
+ await expect(request()).rejects.toThrow(WorkerSubmissionRefused);
+ await writeFile(f.config, JSON.stringify(target));
+ await expect(request()).rejects.toThrow(WorkerSubmissionRefused);
+ expect(f.submissions).toEqual([]);
+});
+
+test.each([{}, { cleanupConfirmed: true, cleanupAt: 1 }])("invalid cleanup %j cannot release a pooled assignment", async proof => {
+ const f = await poolFixture();
+ let job = "";
+ const runner: SshRunner = async invocation => {
+  const { request } = await decode(invocation.input);
+  job = request.jobId;
+  const reply = response(request);
+  return { code: 0, stdout: JSON.stringify({ ...reply, receipt: { ...reply.receipt, ...proof } }) };
+ };
+ const transport = await configuredWorkerTransport(f.config, { ...f.context, runner });
+ await expect(transport.run(f.input)).rejects.toThrow(WorkerSubmissionPending);
+ expect((await lookupPlacement(f.context.stateRoot, job))?.status).toBe("pending");
+});
+
+test("real pooled receivers split concurrent work, enforce shared test capacity and retain uncertain cleanup", async () => {
+ const { context, input } = await fixture();
+ const ready = Promise.withResolvers<boolean>();
+ const release = Promise.withResolvers<boolean>();
+ let uncertain = false;
+ const pool = await workerPool(context.stateRoot, context.repository, async work => {
+  if (pool.launches.length === 2) ready.resolve(true);
+  await release.promise;
+  return { code: 0, workerHead: work.recordedBase, stdout: "", stderr: "", cleanupFailed: uncertain };
+ });
+ const send = async (id: string, name = "auto") => {
+  const transport = await configuredWorkerTransport(pool.configFile, {
+   ...context, scopeId: workerBundleDigest(Buffer.from(id)), runner: pool.runner, placement: { target: name },
+   liveWork: { attemptId: "attempt-" + id, sessionId: "session-" + id },
+  });
+  return transport.run(input);
+ };
+ const passes = Promise.all([send("a"), send("b")]);
+ try {
+  await Promise.race([ready.promise, passes]);
+  expect([...pool.launches].sort()).toEqual(["first", "second"]);
+  await expect(send("c")).rejects.toThrow(WorkerSubmissionRefused);
+ } finally { release.resolve(true); }
+ expect((await passes).map(p => p.code)).toEqual([0, 0]);
+ const remoteTest = await acquireCapacity(pool.slots[0]);
+ expect(remoteTest).not.toBeNull();
+ await expect(send("d", "first")).rejects.toThrow(/busy/);
+ await remoteTest?.release();
+ uncertain = true;
+ await expect(send("e", "first")).rejects.toThrow(WorkerSubmissionPending);
+ await expect(send("f", "first")).rejects.toThrow(WorkerSubmissionRefused);
+ expect(await acquireCapacity(pool.slots[0])).toBeNull();
+ expect(pool.launches).toHaveLength(3);
+});
+
+test("operator pool opt-in must agree with the configured file and may not change before submission", async () => {
+ const f = await poolFixture();
+ await expect(configuredWorkerTransport(f.config, { ...f.context, pool: false })).rejects.toThrow(WorkerSubmissionRefused);
+ const transport = await configuredWorkerTransport(f.config, { ...f.context, pool: true });
+ await f.configure({ defaultTarget: "second" });
+ await expect(transport.run(f.input)).rejects.toThrow(WorkerSubmissionRefused);
+ await f.configure({ targets: [f.members[0], { ...f.members[1], hostId: f.members[0].hostId }] });
+ await expect(configuredWorkerTransport(f.config, { ...f.context, pool: true })).rejects.toThrow();
+ await writeFile(f.config, JSON.stringify(target));
+ await expect(configuredWorkerTransport(f.config, { ...f.context, pool: true })).rejects.toThrow(WorkerSubmissionRefused);
+ await expect(configuredWorkerTransport(f.config, { ...f.context, pool: false, placement: { target: "auto" } })).rejects.toThrow(WorkerSubmissionRefused);
+ expect(f.submissions).toHaveLength(0);
+});
+
+async function lostPoolResponse(busy = false) {
+ const { context, input } = await fixture();
+ const pool = await workerPool(context.stateRoot, context.repository, async work => ({
+  code: 0, stdout: "", stderr: "", workerHead: work.recordedBase,
+ }));
+ const transport = await configuredWorkerTransport(pool.configFile, {
+  ...context, pool: true, liveWork: { attemptId: "first", sessionId: "run" }, placement: { target: "second" },
+  runner: async invocation => { await pool.runner(invocation); throw Error("Synthetic loss"); },
+ });
+ const slot = busy ? await acquireCapacity(pool.slots[1]) : undefined;
+ if (busy) expect(slot).not.toBeNull();
+ try {
+  await expect(transport.run(input)).rejects.toThrow(WorkerSubmissionPending);
+ } finally { await slot?.release(); }
+ const saved = (await readdir(pool.stateRoot)).find(file => file.endsWith(".request.json"));
+ if (!saved) throw Error("Missing saved job");
+ const jobId = saved.split(".")[0];
+ return { context, pool, jobId };
+}
+
+test("pooled lookup after a lost response requires the original executor and host even when the default changes", async () => {
+ const { context, pool, jobId } = await lostPoolResponse();
+ const lookup = { stateRoot: pool.stateRoot, jobId };
+ const original = await readWorkerSshTarget(pool.configFile, lookup);
+ const invalid = { ...pool.targets[1], hostId: "different" };
+ await pool.configure({ targets: [pool.targets[0], invalid] });
+ let reads = 0;
+ const recover = async () => lookupSshWorkerPass(await readWorkerSshTarget(pool.configFile, lookup), {
+  ...context, runner: invocation => { reads++; return pool.runner(invocation); },
+ }, jobId);
+ await expect(recover()).rejects.toThrow("identity mismatch");
+ for (const change of [{ target: "other" }, { remoteCli: "/other" }, { remoteConfig: "/different.json" }]) {
+  const second = pool.targets[1];
+  await pool.configure({ targets: [pool.targets[0], { ...second, endpoint: { ...second.endpoint, ...change } }] });
+  await expect(recover()).rejects.toThrow("identity mismatch");
+ }
+ expect(reads).toBe(0);
+ await pool.configure({ defaultTarget: "second" });
+ expect(await readWorkerSshTarget(pool.configFile, lookup)).toEqual(original);
+ expect((await recover()).receipt.cleanupConfirmed).toBe(true);
+ expect((await recover()).receipt.cleanupConfirmed).toBe(true);
+ expect(pool.launches).toEqual(["second"]);
+ expect((await lookupPlacement(pool.stateRoot, jobId))?.status).toBe("receipt");
+});
+
+test("the same attempt cannot follow a reassigned SSH endpoint after release", async () => {
+ const f = await poolFixture();
+ const run = async () => (await configuredWorkerTransport(f.config, f.context)).run({ ...f.input, returnBundle: f.input.returnBundle + String(f.submissions.length) });
+ expect((await run()).code).toBe(0);
+ const first = f.members[0];
+ await f.configure({ targets: [{ ...first, endpoint: { ...first.endpoint, target: "other" } }] });
+ await expect(run()).rejects.toThrow(WorkerSubmissionPending);
+ expect(f.submissions).toHaveLength(1);
+});
+
+test("a lost receiver refusal retains the bounded reason on lookup and in the assignment", async () => {
+ const { context, pool, jobId } = await lostPoolResponse(true);
+ const endpoint = await readWorkerSshTarget(pool.configFile, { stateRoot: pool.stateRoot, jobId });
+ await expect(lookupSshWorkerPass(endpoint, { ...context, runner: pool.runner }, jobId)).rejects.toThrow("(busy)");
+ expect(await lookupPlacement(pool.stateRoot, jobId)).toMatchObject({ status: "refused", refusalReason: "busy" });
+ expect(pool.launches).toEqual([]);
 });

@@ -8,9 +8,11 @@ import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { sha256Reference } from "./contract.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
 import { validateWorkerPassReceipt, type WorkerPassReceipt } from "./worker-pass-receipt.ts";
-import { WorkerRequestSchema, type WorkerRequest } from "./worker-request.ts";
+import { WorkerRefusalSchema, WorkerRequestSchema, type WorkerRequest, type WorkerRefusal } from "./worker-request.ts";
 
-export class WorkerNotLaunched extends Error {}
+export class WorkerNotLaunched extends Error {
+ constructor(message: string, options?: ErrorOptions, readonly reason?: WorkerRefusal) { super(message, options); }
+}
 
 export interface RecordedPass { receipt: WorkerPassReceipt; bundle: Buffer | null }
 export const workerRequestDigest = (request: WorkerRequest) =>
@@ -21,6 +23,13 @@ export function workerScopeId(repository: string, root: number, nodeId: string):
  return workerBundleDigest(Buffer.from(JSON.stringify([repository, root, nodeId])));
 }
 
+export function validWorkerCleanup(request: WorkerRequest, receipt: Pick<WorkerPassReceipt, "cleanupAt" | "cleanupConfirmed">): boolean {
+ if (!request.requiresSharedSlot) return receipt.cleanupConfirmed === undefined && receipt.cleanupAt === undefined;
+ const { cleanupAt } = receipt;
+ return receipt.cleanupConfirmed === true && cleanupAt !== undefined && Number.isSafeInteger(cleanupAt) &&
+  request.capacityObservedAt !== undefined && cleanupAt >= request.capacityObservedAt && cleanupAt <= Date.now();
+}
+
 export function validateRecordedPass(request: WorkerRequest, result: { receipt: unknown; bundle: Buffer | null }): RecordedPass {
  const { jobId, generation, executorId, sourceDigest } = request;
  const { bundle } = result;
@@ -29,6 +38,7 @@ export function validateRecordedPass(request: WorkerRequest, result: { receipt: 
   jobId, generation, executorId, sourceDigest, requestDigest: workerRequestDigest(request),
   returnDigest: bundle === null ? null : workerBundleDigest(bundle),
  });
+ if (!validWorkerCleanup(request, receipt)) throw Error("Worker cleanup evidence mismatch");
  if (receipt.blockedReport !== undefined && request.acceptsBlockedReport !== true) throw Error("Worker request did not accept blocked reports");
  if ((receipt.code === 0 && receipt.workerHead !== request.recordedBase) !== (bundle !== null)) throw Error("Worker return bundle does not match outcome");
  return { receipt, bundle };
@@ -68,6 +78,11 @@ function initialize(db: Database, executor: string) {
  } else if (version !== 1) throw Error("Unsupported worker ledger version");
  const owner = db.query("SELECT executor FROM owner").get() as { executor: string } | null;
  if (owner?.executor !== executor) throw Error("Worker ledger executor conflict");
+ db.run("CREATE TABLE IF NOT EXISTS pass_refusals (job TEXT PRIMARY KEY, reason TEXT NOT NULL) STRICT;");
+}
+
+function rememberRefusal(db: Database, request: WorkerRequest, reason?: WorkerRefusal) {
+ if (request.requiresSharedSlot && reason) db.query("INSERT INTO pass_refusals(job,reason) VALUES (?,?)").run(request.jobId, WorkerRefusalSchema.parse(reason));
 }
 
 interface Row { digest: string; state: string; receipt: string | null; bundle: Uint8Array | null }
@@ -79,7 +94,10 @@ function admit(db: Database, request: WorkerRequest, launch: boolean): RecordedP
   const scope = JSON.stringify([request.repository, request.scopeId]);
   const row = db.query("SELECT digest,state,receipt,bundle FROM passes WHERE job=?").get(request.jobId) as Row | null;
   if (row && row.digest !== digest) throw Error("Worker job identity conflict");
-  if (row?.state === "refused") throw new WorkerNotLaunched("Worker pass previously refused");
+  if (row?.state === "refused") {
+   const saved = db.query<{ reason: string }, [string]>("SELECT reason FROM pass_refusals WHERE job=?").get(request.jobId);
+   throw new WorkerNotLaunched("Worker pass previously refused", undefined, WorkerRefusalSchema.optional().parse(saved?.reason));
+  }
   const stale = db.query("SELECT 1 FROM passes WHERE scope=? AND generation>? AND state!='refused' LIMIT 1").get(scope, request.generation);
   if (row && stale) throw Error("Worker generation is stale");
   if (row) {
@@ -93,7 +111,10 @@ function admit(db: Database, request: WorkerRequest, launch: boolean): RecordedP
   const reason = stale ? "Worker generation is stale" : expired ? "Worker request expired" : busy ? "Worker executor is busy" : null;
   db.query("INSERT INTO passes(job,digest,scope,generation,state) VALUES(?,?,?,?,?)")
    .run(request.jobId, digest, scope, request.generation, reason ? "refused" : "active");
-  return reason ? new WorkerNotLaunched(reason) : null;
+  if (!reason) return null;
+  const code = stale ? "policy" : expired ? "expired" : "busy";
+  rememberRefusal(db, request, code);
+  return new WorkerNotLaunched(reason, undefined, code);
  }).immediate();
  if (outcome instanceof WorkerNotLaunched) throw outcome;
  return outcome;
@@ -115,9 +136,12 @@ export async function runRecordedPass(root: string, request: WorkerRequest, exec
   try { result = validateRecordedPass(job, await execute()); }
   catch (error) {
    const refused = error instanceof WorkerNotLaunched;
-   const update = db.query("UPDATE passes SET state=? WHERE job=? AND state='active' AND digest=?")
-    .run(refused ? "refused" : "uncertain", job.jobId, workerRequestDigest(job));
-   if (update.changes !== 1) throw Error("Lost worker admission", { cause: error });
+   db.transaction(() => {
+    const update = db.query("UPDATE passes SET state=? WHERE job=? AND state='active' AND digest=?")
+     .run(refused ? "refused" : "uncertain", job.jobId, workerRequestDigest(job));
+    if (update.changes !== 1) throw Error("Lost worker admission", { cause: error });
+    if (refused) rememberRefusal(db, job, error.reason);
+   }).immediate();
    if (refused) throw error;
    throw Error("Worker execution uncertain", { cause: error });
   }

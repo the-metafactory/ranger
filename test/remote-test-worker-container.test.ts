@@ -42,7 +42,7 @@ interface Rig {
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress" | "deadlineMs">) => Promise<ContainerWorkerTransportResult>;
+ run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress" | "deadlineMs" | "capacityValidUntil" | "now">) => Promise<ContainerWorkerTransportResult>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -137,6 +137,45 @@ describe("container worker program", () => {
 });
 
 describe("shared worker capacity", () => {
+ test.each([true, false])("expiry during inspection prevents launch and only confirmed cleanup releases capacity (removed=%j)", async removed => {
+  const capacityDirectory = fs.realpathSync(tmp());
+  const f = rig({ capacityDirectory });
+  const capacityValidUntil = NOW + 1000;
+  let clock = NOW;
+  const result = await f.run({ capacityValidUntil, now: () => clock, launcher: async (argv, options) => {
+   const reply = await f.launcher(argv, options);
+   if (argv[1] === "inspect") clock = capacityValidUntil;
+   return argv[1] === "rm" && !removed ? { code: 1, stdout: "" } : reply;
+  } });
+  expect(f.calls.map(call => call[1])).toEqual(["image", "create", "inspect", "rm"]);
+  const slot = await acquireCapacity(capacityDirectory);
+  if (removed) {
+   expect(result).toMatchObject({ code: 1, notLaunched: true, refusal: "expired", cleanupConfirmed: true });
+   expect(slot).not.toBeNull();
+   await slot?.release();
+  } else {
+   expect(result).toMatchObject({ code: 1, cleanupFailed: true });
+   expect(result.cleanupConfirmed).toBeUndefined();
+   expect(result.notLaunched).toBeUndefined();
+   expect(slot).toBeNull();
+  }
+ });
+
+ test("a pooled request needs a live shared slot and proves cleanup after release", async () => {
+  const capacityValidUntil = NOW + 60_000;
+  const capacityDirectory = fs.realpathSync(tmp());
+  const missing = rig();
+  expect(await missing.run({ capacityValidUntil })).toMatchObject({ notLaunched: true, refusal: "policy" });
+  expect(missing.calls).toEqual([]);
+  const stale = rig({ capacityDirectory });
+  expect(await stale.run({ capacityValidUntil: NOW })).toMatchObject({ notLaunched: true, refusal: "expired" });
+  expect(stale.calls).toEqual([]);
+  const held = await acquireCapacity(capacityDirectory);
+  expect(await rig({ capacityDirectory }).run({ capacityValidUntil })).toMatchObject({ notLaunched: true, refusal: "busy" });
+  await held!.release();
+  expect(await rig({ capacityDirectory }).run({ capacityValidUntil })).toMatchObject({ code: 0, cleanupConfirmed: true });
+ });
+
  test("an occupied slot prevents credential reads and engine startup", async () => {
   const capacityDirectory = fs.realpathSync(tmp());
   const occupied = await acquireCapacity(capacityDirectory);

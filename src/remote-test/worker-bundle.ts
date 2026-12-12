@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { observePlacement } from "./placement-evidence.ts";
 import { workerGit as git, WorkerDeadline } from "./worker-git.ts";
+import type { WorkerRefusal } from "./worker-request.ts";
 import type { EgressAccounting } from "./worker-contract.ts";
 import type { WorkerPassMeasurements } from "./worker-pass-receipt.ts";
 import type { RunOptions, RunResult } from "../exec.ts";
@@ -27,6 +28,8 @@ export interface ContainerWorkerTransportResult extends RunResult {
  recordAdoption?: (tip: string) => Promise<void>;
  workerHead?: string;
  cleanupFailed?: boolean;
+ cleanupConfirmed?: true;
+ refusal?: WorkerRefusal;
  notLaunched?: boolean;
  egress?: EgressAccounting;
  measurements?: WorkerPassMeasurements;

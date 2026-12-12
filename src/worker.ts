@@ -1,3 +1,4 @@
+import { matchesPlacementBrief } from "./remote-test/placement-intent.ts";
 import { nodePreflight, selectNodeSubstrate, pinnedNodeSubstrate } from "./node-dependency.ts";
 import { OperationFailure, processOutcome, workerOutcome, failureOutcome, type OperationOutcome } from "./operation-outcome.ts";
 import { activeRecovery, activeRecoveryReason, completeRecovery, completeRecoveryChecks, nodeRecoveryScope, recordRecovery, recoveryHold, recoveryReason, refundRecoveryReservation, reserveRecovery } from "./recovery.ts";
@@ -567,6 +568,7 @@ export async function runNode(
  }
  let observedNode: NodeResult | undefined;
  try {
+  const placement = journal.workerPlacement(map, nodeId);
   // A GitLab map's graph reads run under its read gate (node #122).
   const graphToken = await graphReadToken(config, repo, token, ctx.readGate);
   const node = await (ctx.graphReadNode ?? graphNode)(
@@ -581,6 +583,7 @@ export async function runNode(
    },
   );
   completeRecovery(journal, recoveryScope, { operation: "graph:node", target: nodeId });
+  if (!matchesPlacementBrief(node.body, placement)) throw new Error("Worker brief requires its confirmed placement");
   observedNode = node;
   // Reuse this one root read for the prompt and ledger, including a node
   // completed elsewhere. A root failure must not change that reconciliation.

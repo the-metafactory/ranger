@@ -1,9 +1,9 @@
 import { join } from "node:path";
 import { advancePlacement, type PlacementProgress, type PlacementOwner, type PlacementRecord } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
-import { workerBundleDigest, workerRequestDigest } from "./worker-ledger.ts";
+import { validWorkerCleanup, workerBundleDigest, workerRequestDigest } from "./worker-ledger.ts";
 import { WorkerPassReceiptSchema, type WorkerPassReceipt } from "./worker-pass-receipt.ts";
-import { WorkerRequestSchema } from "./worker-request.ts";
+import { PLACEMENT_MAX_AGE_MS, WorkerRequestSchema } from "./worker-request.ts";
 
 export interface PlacementEvidence {
  receipt: "unknown" | "validated" | "invalid";
@@ -13,11 +13,13 @@ export interface PlacementEvidence {
  failed?: true;
  disconnected?: boolean;
  cancelled?: boolean;
+ resources?: unknown;
 }
 
 export function receiptProof(receipt: WorkerPassReceipt) {
  return {
   receipt: workerBundleDigest(Buffer.from(JSON.stringify(receipt))),
+  ...(receipt.cleanupConfirmed && { cleanupConfirmed: receipt.cleanupConfirmed, cleanupAt: receipt.cleanupAt }),
   revision: receipt.code === 0 && receipt.returnDigest !== null ? receipt.workerHead : null,
  };
 }
@@ -41,9 +43,13 @@ export async function placementEvidence(root: string, record: PlacementRecord, p
    job.executorId !== record.executorId || job.repository !== record.repository || workerRequestDigest(job) !== record.requestDigest ||
    pass.jobId !== job.jobId || pass.generation !== job.generation || pass.executorId !== job.executorId ||
    pass.sourceDigest !== job.sourceDigest || pass.requestDigest !== record.requestDigest ||
-   progress.receipt !== proof.receipt || progress.revision !== proof.revision) return invalid;
+   !validWorkerCleanup(job, pass) || progress.receipt !== proof.receipt || progress.revision !== proof.revision) return invalid;
   return {
    receipt: "validated",
+   ...(pass.cleanupConfirmed && pass.cleanupAt && { resources: {
+    jobId: job.jobId, executorId: job.executorId, generation: job.generation, requestDigest: pass.requestDigest,
+    slot: "released", cleanup: "confirmed", observedAt: pass.cleanupAt, validUntil: pass.cleanupAt + PLACEMENT_MAX_AGE_MS,
+   } }),
    ...(pass.code === 0 ? {} : { failed: true }),
    ...(proof.revision ? { revision: proof.revision } : {}),
    ...(progress.stage === "adopted" || progress.stage === "verified" ? { adopted: true } : {}),

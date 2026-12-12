@@ -1,3 +1,4 @@
+import { placementDigest, PlacementIntentSchema, type PlacementIntent } from "./remote-test/placement-intent.ts";
 import { resolveNodeSelector, type DispatchDeps } from "./node-dependency.ts";
 import { join } from "node:path";
 import { drainGate, freshClaimRefusal } from "./candidates.ts";
@@ -67,6 +68,7 @@ export class BuildNowRefusal extends Error {
 }
 
 export interface BuildNowContext extends DispatchDeps {
+ placement?: PlacementIntent;
  config: RangerConfig;
  configPath: string;
  journal: Journal;
@@ -91,6 +93,7 @@ export interface BuildNowContext extends DispatchDeps {
 }
 
 export interface BuildNowResult {
+ placementDigest?: string;
  nodeId: string;
  repo: string;
  root: number;
@@ -125,6 +128,11 @@ function notWalkable(node: ClassifiedNode): string | null {
 }
 
 export async function buildNow(nodeId: string, ctx: BuildNowContext): Promise<BuildNowResult> {
+ if (ctx.placement !== undefined) {
+  const parsed = PlacementIntentSchema.safeParse(ctx.placement);
+  if (!parsed.success || !ctx.map.workerBackend?.pool || ctx.map.workerBackend.kind !== "ssh" || ctx.force) throw new BuildNowRefusal("Invalid placement or unsupported backend or lane override");
+  ctx = { ...ctx, placement: parsed.data };
+ }
  const refusal = laneCredentialRefusal(ctx.config, ctx.map.repo);
  if (refusal !== null) throw new BuildNowRefusal(refusal);
  if (ctx.readFrontier === undefined && ctx.graphToken === undefined) {
@@ -216,6 +224,7 @@ async function buildUnderLock(nodeId: string, ctx: BuildNowContext, owned: Owned
  if (drain !== null && (drain.scope === "map" || lane === "implement")) refuse(drain.reason);
 
  const outcome = await claimNode({
+  placement: ctx.placement,
   config: ctx.config, journal,
   endpointProbe: ctx.endpointProbe, endpointLookup: ctx.endpointLookup,
   nodeSelector: resolveNodeSelector(ctx),
@@ -248,5 +257,6 @@ async function buildUnderLock(nodeId: string, ctx: BuildNowContext, owned: Owned
   messageId: outcome.messageId,
   announceError: outcome.announceError,
   pid: outcome.pid,
+  ...(ctx.placement && { placementDigest: placementDigest(ctx.placement) }),
  };
 }
