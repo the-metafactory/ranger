@@ -12,7 +12,14 @@ export async function place(root: string, reports: Report[], request: Request, o
  try {
   db.run("CREATE TABLE IF NOT EXISTS assignment (attempt TEXT PRIMARY KEY, intent TEXT NOT NULL, executor TEXT NOT NULL) STRICT");
   const { attempt, target, prefer, exclude } = request;
-  const intent = JSON.stringify([target, prefer, exclude, expires]);
+  const excluded = new Set(exclude);
+  const intent = JSON.stringify([target, prefer, [...excluded].sort(), expires]);
+  const ineligible = ({ id, manual, freshUntil }: Report, at: number) => {
+   if (excluded.has(id)) return "excluded";
+   if (manual && target === "auto") return "manual";
+   if (at >= freshUntil) return "stale";
+   return null;
+  };
   const lookup = () => {
    const row = db.query<{ intent: string; executor: string }, [string]>("SELECT intent, executor FROM assignment WHERE attempt=?").get(attempt);
    if (!row) return null;
@@ -41,22 +48,23 @@ export async function place(root: string, reports: Report[], request: Request, o
    .sort((a, b) => Number(b.id === prefer) - Number(a.id === prefer) || a.id.localeCompare(b.id));
   if (!candidates.length) return reject("no eligible target");
   const reasons: string[] = [];
-  for (const { id, freshUntil, manual, directory } of candidates) {
+  for (const candidate of candidates) {
    const observedAt = now();
    if (observedAt >= expires) return reject("expired");
-   if (exclude?.includes(id)) reasons.push(id + ": excluded");
-   else if (manual && target === "auto") reasons.push(id + ": manual");
-   else if (observedAt >= freshUntil) reasons.push(id + ": stale");
-   else {
-    const slot = await acquire(directory);
-    if (slot) {
-     const result = await bindSlot(slot, id, freshUntil);
-     if (result) return result;
-     reasons.push(id + ": stale");
-    } else reasons.push(id + ": busy");
-    const bound = lookup();
-    if (bound) return bound;
+   const reason = ineligible(candidate, observedAt);
+   const { id, freshUntil, directory } = candidate;
+   if (reason) {
+    reasons.push(id + ": " + reason);
+    continue;
    }
+   const slot = await acquire(directory);
+   if (slot) {
+    const result = await bindSlot(slot, id, freshUntil);
+    if (result) return result;
+   }
+   reasons.push(id + (slot ? ": stale" : ": busy"));
+   const bound = lookup();
+   if (bound) return bound;
   }
   return reject(...reasons);
  } finally { db.close(); }

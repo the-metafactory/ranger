@@ -166,3 +166,23 @@ test("a rejected assignment insert releases its capacity and propagates the fail
  await expect(place(root, [a], { attempt: "bad", target: "a" })).rejects.toThrow("insert failed");
  expect((await place(root, [a], { attempt: "next", target: "a" })).kind).toBe("reserved");
 });
+
+test("equivalent exclusion sets replay the original assignment", async () => {
+ const request = { attempt: "ordered", target: "auto", exclude: ["laptop", "b"] };
+ const winner = await place(root, [a, b], request);
+ assertReserved(winner);
+ await winner.release();
+ expect(await place(root, [a, b], { ...request, exclude: ["b", "laptop", "b"] })).toEqual({ kind: "lookup", id: "a" });
+ expect(await place(root, [a, b], { ...request, exclude: ["a"] })).toEqual({ kind: "refused", reasons: ["identity conflict"] });
+});
+
+test("automatic placement releases a candidate that goes stale while reserving", async () => {
+ let tick = 9;
+ const result = await place(root, [{ ...a, freshUntil: 10 }, b], { attempt: "aged", target: "auto" }, { now: () => tick++ });
+ assertReserved(result);
+ expect(result.id).toBe("b");
+ const available = await acquireCapacity(a.directory);
+ expect(available).not.toBeNull();
+ await available!.release();
+ await result.release();
+});
