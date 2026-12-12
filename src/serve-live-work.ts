@@ -23,9 +23,9 @@ function principalWait(journal: Journal, worker: WorkerRow, card: NeedsYouEntry)
 
 function pendingChecks(worker: WorkerRow, merge: NeedsYouEntry | undefined, now: number): boolean {
  const pr = merge?.pr;
- if (!pr || pr.error !== null || pr.number !== worker.prNumber || worker.mergeMessageId !== null) return false;
+ if (pr?.error !== null || pr.number !== worker.prNumber || worker.mergeMessageId !== null) return false;
  const view = pr.view;
- if (!view || view.number !== pr.number || view.state !== "open" || view.merged || view.draft ||
+ if (view?.number !== pr.number || view.state !== "open" || view.merged || view.draft ||
      view.ci !== "pending" || view.ciSource !== "checks" || view.headSha !== worker.verdictSha) return false;
  const readAt = Date.parse(view.readAt);
  return worker.startedAt !== null && readAt >= Date.parse(worker.startedAt) && readAt <= now && now - readAt < 5 * 60_000;
