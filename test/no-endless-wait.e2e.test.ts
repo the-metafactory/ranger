@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fixture } from "./planning-fixture.ts";
+import { digest } from "../src/planning.ts";
 import { stringify } from "yaml";
 import { Journal } from "../src/journal.ts";
 import { recordThrottle } from "../src/budget.ts";
@@ -33,7 +35,7 @@ afterEach(() => {
 
 interface Host { config: string; env: NodeJS.ProcessEnv; journal: () => Journal; node: (id: string) => void }
 
-function host(env: NodeJS.ProcessEnv = {}): Host {
+function host(env: NodeJS.ProcessEnv = {}, planning?: { file: string; sha256: string }): Host {
  const data = join(dir, "soma");
  mkdirSync(data);
  writeFileSync(join(data, "acme__widgets-frontier.json"), JSON.stringify({ repo: REPO, root: "1", frontier: [] }));
@@ -43,7 +45,7 @@ function host(env: NodeJS.ProcessEnv = {}): Host {
  const config = join(dir, "ranger.yaml");
  writeFileSync(config, stringify({
   version: 1,
-  maps: [{ repo: REPO, root: 1, walk: "full", commands: { test: "bun test" }, discord: { tokenEnv: "RANGER_DISCORD_TOKEN", channelId: "1" } }],
+  maps: [{ planning, repo: REPO, root: 1, walk: "full", commands: { test: "bun test" }, discord: { tokenEnv: "RANGER_DISCORD_TOKEN", channelId: "1" } }],
   auth: { defaultWriteTokenEnv: "RANGER_WRITE_TEST", readOnlyTokens: { "acme/*": "RANGER_RO_TEST" } },
   bot: { identity: "ivy-bot" },
   state: { journalPath },
@@ -307,3 +309,44 @@ test("a mixed-actor push to a gate-parked PR produces one decision across repeat
   restoreEnv();
  }
 }, 60_000);
+
+function plannedHost(expired: boolean) {
+ const plan = fixture();
+ const at = expired ? 1 : Date.now();
+ plan.handoff.observedAt = plan.handoff.entries[0].startAt = at;
+ plan.handoff.expiresAt = plan.handoff.entries[0].endAt = at + 60_000;
+ const file = join(dir, "private.json");
+ const raw = JSON.stringify(plan);
+ writeFileSync(file, raw, { mode: 0o600 });
+ const h = host({}, { file, sha256: digest(raw) });
+ const frontier = ["10", "11", "12"].map(id => ({
+  ref: { id }, node: { id, title: "Survey", kind: "research", autonomy: "auto",
+   probes: [{ type: "git-ref-exists", ref: "research/survey" }] },
+  status: "open", assignees: [], blockedBy: [], author: "alice", typed: true, parent: { id: "1" },
+  url: `https://github.com/${REPO}/issues/${id}`,
+ }));
+ writeFileSync(join(dir, "soma", "acme__widgets-frontier.json"), JSON.stringify({ repo: REPO, root: "1", frontier }));
+ return h;
+}
+
+test("an expired planning observation leaves one hold per node and no work", async () => {
+ const h = plannedHost(true);
+ const snapshots = await soak(h);
+ expect(stillWaking(snapshots)).toEqual({});
+ for (const id of ["10", "11", "12"]) {
+  expect(snapshots.at(-1)?.get(id)?.filter(e => e.includes("outside-window"))).toHaveLength(1);
+ }
+ expect(discord.posts).toHaveLength(0);
+}, 60_000);
+
+test("walk ranks approved research, holds the hard cap and reserves the observation once", async () => {
+ const h = plannedHost(false);
+ const run = await runCli(["walk", "-c", h.config], h.env);
+ const events = eventsByNode(h);
+ expect(said(events, "11", '"phase":"reserved"'), run.stdout + run.stderr + JSON.stringify([...events])).toBe(true);
+ expect(said(events, "10", '"before":0,"after":1')).toBe(true);
+ expect(said(events, "10", '"phase":"reserved"')).toBe(false);
+ expect(said(events, "11", '"before":1,"after":0')).toBe(true);
+ expect(said(events, "12", "costMinor:hard")).toBe(true);
+ expect(discord.posts).toHaveLength(1);
+}, 30_000);

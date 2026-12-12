@@ -1,4 +1,5 @@
 import { matchesPlacementBrief } from "./remote-test/placement-intent.ts";
+import { planningGate } from "./planning-gate.ts";
 import { hasMergeConflict } from "./forge.ts";
 import { conflictResume, promotedConflictReason } from "./resume-priority.ts";
 import { resolveNodeSelector, workerPreflight, type DispatchDeps } from "./node-dependency.ts";
@@ -42,6 +43,7 @@ import { githubReleaseReads, watchReleases, type ReleaseReads } from "./release.
 import {
  drainGate,
  freshCandidates,
+ walkableCandidates,
  freshClaimRefusal,
  implementCandidates,
  planTick,
@@ -183,6 +185,12 @@ export async function claimNode(args: ClaimNodeArgs): Promise<ClaimNodeOutcome> 
   return { claimed: false, messageId: null, error: detail, refusedBy: "vsa" };
  }
  if (vsa !== null) journalOnce("vsa-waived", `#${node.id} claimed without an ISC citation: ISC: none (${vsa.waived})`);
+ const planning = map.planning ? await planningGate(map, journal, now) : null;
+ if (planning) {
+  owned();
+  const refusal = planning.refusal(node.id, false);
+  if (refusal) return { claimed: false, messageId: null, error: refusal };
+ }
  let messageId: string | null = null;
  let announceError: string | null = null;
  try {
@@ -211,7 +219,11 @@ export async function claimNode(args: ClaimNodeArgs): Promise<ClaimNodeOutcome> 
   });
  }
 
+ const finalGate = planning ? await planningGate(map, journal, now) : null;
  owned();
+ if (planning && !finalGate) return { claimed: false, messageId, error: "planning configuration changed" };
+ const plannedRefusal = finalGate?.refusal(node.id, true);
+ if (plannedRefusal) return { claimed: false, messageId, error: plannedRefusal };
  const reservation = recordFreshClaim(args, messageId, now(), previous);
  if (reservation === null) return { claimed: false, messageId, error: `#${node.id} ownership changed during claim; skipped` };
  let claim: ClaimResult;
@@ -608,11 +620,16 @@ export async function walk(ctx: WalkContext): Promise<WalkResult> {
      });
      if (!briefs.ok) errors.push(`build briefs unverified — build nodes held this tick: ${briefs.error}`);
      const vsaRefused = new Set<string>();
-     const planOf = (nodes: typeof classified) => planTick(freshCandidates(nodes, map, journal.listWorkers(map.repo)).filter((n) => !vsaRefused.has(n.id) && matchesPlacementBrief(n.body)), {
-      laneBusy: lanesTakenThisTick.has(implementLane(map)) || implementLaneBusy(journal, implementLane(map)),
-      vetoed: (id) => journal.hasVeto(id, map.repo),
-      implementDrained: drain?.scope === "lane",
-     });
+     const planning = map.planning ? await planningGate(map, journal, () => ctx.now?.() ?? new Date()) : null;
+     const planOf = (nodes: typeof classified) => {
+      const fresh = freshCandidates(nodes, map, journal.listWorkers(map.repo)).filter(n => !vsaRefused.has(n.id) && matchesPlacementBrief(n.body));
+      if (planning) owned();
+      return planTick(planning ? planning.order(walkableCandidates(fresh)) : fresh, {
+       laneBusy: lanesTakenThisTick.has(implementLane(map)) || implementLaneBusy(journal, implementLane(map)),
+       vetoed: (id) => journal.hasVeto(id, map.repo),
+       implementDrained: drain?.scope === "lane",
+      });
+     };
      const gate = await gateProposeReads({
       plan: planOf(classified),
       replan: () => planOf(classified),
@@ -704,6 +721,7 @@ export async function walk(ctx: WalkContext): Promise<WalkResult> {
       }
       mapResult.claimed.push(node.id);
       if (laneOf(node.id) === "implement") lanesTakenThisTick.add(implementLane(map));
+      if (planning) break;
      }
     });
    } catch (error) {

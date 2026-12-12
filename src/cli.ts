@@ -86,6 +86,7 @@ import { PR_SCAN_FAILURES, runPrHeadSubmitter } from "./remote-test/pr-head-subm
 import { BusProducerRefusal, busOutcomeExitCode, busOutcomeMessage, retryBusCommand, runBusCommand, statusBusCommand, type RunBusCommand } from "./remote-test/bus-producer.ts";
 import { BusWorkerReadinessRefusal, runBusWorkerCommand } from "./remote-test/bus-worker.ts";
 import { spawnBudget } from "./digest.ts";
+import { runSchedulePreview } from "./planning.ts";
 import { runPlanPreview } from "./plan-preview.ts";
 import { runSelectionCli } from "./selection-cli.ts";
 
@@ -734,8 +735,12 @@ const planPreview = program.command("preview-plan")
  .description("Preview a project allocation from JSON on stdin without reading local settings or scheduling work")
  .action(runPlanPreview);
 
+const schedulePreview = program.command("preview-schedule")
+ .description("Rank synthetic fresh claims from JSON on stdin without dispatch or local settings")
+ .action(runSchedulePreview);
+
 program.hook("preAction", (_root, action) => {
- if (action !== planPreview) recordGitHubUsageFor(action);
+ if (action !== planPreview && action !== schedulePreview) recordGitHubUsageFor(action);
 });
 
 program.command("select-substrate")

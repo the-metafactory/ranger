@@ -110,6 +110,7 @@ const ID_PATTERN = /^\d+$/;
 
 /** A map the dashboard shows: a registered one, or a serve-only extra (#38). */
 export interface ServeMap {
+ planningEnabled?: true;
  /** `owner/name#root` — two maps may share a repo. */
  key: string;
  repo: string;
@@ -152,6 +153,7 @@ function checkoutFor(
 export function servedMaps(config: RangerConfig): ServeMap[] {
  const maps: ServeMap[] = config.maps.map((m) => ({
   key: mapKey(m),
+  ...(m.planning ? { planningEnabled: true as const } : {}),
   repo: m.repo,
   root: m.root,
   walk: m.walk,
@@ -494,6 +496,7 @@ function nextFor(
     : `daily spawn cap reached (${inputs.spawnsToday}/${inputs.spawnCap})`,
   );
  }
+ if (map.planningEnabled) return none("fresh claims depend on private planning evidence checked at walk time");
  // The tick's own plan (candidates.ts): the order and the veto rule walk uses.
  const holder = tick.holders[map.lane];
  const frontier = freshCandidates(report.frontier, map, inputs.workers);

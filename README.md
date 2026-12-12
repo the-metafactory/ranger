@@ -83,6 +83,7 @@ A worker whose node needs a change that is merged on another repo's main but in 
 | Command | What it does |
 | --- | --- |
 | `scout` | Reports every map's frontier, audit, and waiting nodes. Writes nothing. |
+| `preview-schedule` | Ranks synthetic fresh claims from stdin. See [planning admission and rollback](docs/planning.md). |
 | `preview-plan` | Previews one project allocation using only JSON on stdin. See [the request, examples and decision rules](docs/plan-preview.md). |
 | `select-substrate` | Selects a parser substrate from JSON on stdin, with quota refresh and strict caller restrictions. See [the contract](docs/selection.md). |
 | `tick` | Runs one bounded pass: escalation cards, then the walk. The launchd job runs this. |

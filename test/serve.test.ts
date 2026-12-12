@@ -935,6 +935,17 @@ describe("#37 — a checkout the session may open", () => {
    workers: { spawnCapPerDay: 10, wallClockMin: 90, maxAttempts: 2, deadmanThreshold: 3, reviewRounds: 2 },
   }) as unknown as RangerConfig;
 
+ test("the dashboard neither exposes a planning pin nor predicts an unverified claim", () => {
+  const cfg = config("/checkout");
+  cfg.maps[0].planning = { file: "/private/inputs", sha256: "a".repeat(64) };
+  const maps = servedMaps(cfg);
+  expect(JSON.stringify(maps)).not.toContain("/private/inputs");
+  expect(JSON.stringify(maps)).not.toContain("a".repeat(64));
+  const next = assembleState(inputs({ maps })).maps[0].next;
+  expect(next.nodeId).toBeUndefined();
+  expect(next.reason).toContain("private planning");
+ });
+
  test("the principal's own checkout is offered", () => {
   expect(servedMaps(config("/Users/someone/acme"))[0].localCheckout).toBe("/Users/someone/acme");
  });

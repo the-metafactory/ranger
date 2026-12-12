@@ -307,6 +307,7 @@ const resumeHoldKey = (entry: Pick<ResumeQueueRow, "repo" | "nodeId">) => `resum
 export type { ResumeReason };
 
 export type EventKind =
+ | "planning"
  | "progress-preserved"
  | "progress-preservation-failed"
  | "ledger-failed"
