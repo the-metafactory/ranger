@@ -1,4 +1,5 @@
 import {
+ foreignKey,
  index,
  uniqueIndex,
  integer,
@@ -73,6 +74,19 @@ export const workers = sqliteTable("workers", {
   */
  proposalCommentId: text("proposal_comment_id"),
 }, (table) => [primaryKey({ columns: [table.repo, table.nodeId] })]);
+
+export const liveWork = sqliteTable("live_work", {
+ repo: text("repo").notNull(),
+ nodeId: text("node_id").notNull(),
+ generation: integer("generation").notNull(),
+ attemptId: text("attempt_id").notNull(),
+ sessionId: text("session_id").notNull(),
+ substrateSession: integer("substrate_session"),
+ lastEvidenceAt: text("last_evidence_at").notNull(),
+}, table => [
+ primaryKey({ columns: [table.repo, table.nodeId] }),
+ foreignKey({ columns: [table.repo, table.nodeId], foreignColumns: [workers.repo, workers.nodeId] }).onDelete("cascade"),
+]);
 
 export interface ProcessIdentity { pid: number; started: string }
 

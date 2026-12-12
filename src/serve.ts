@@ -1,3 +1,4 @@
+import { withLiveWork, type LiveWorkFields } from "./serve-live-work.ts";
 import { activeRecovery, nodeRecoveryScope } from "./recovery.ts";
 import { decodeForgeKey, isGithubRepo, nodeKey } from "./forge-ref.ts";
 import { changeRequestLabel, changeRequestUrl } from "./forge-text.ts";
@@ -256,7 +257,7 @@ export interface UncheckedRow {
  error: string | null;
 }
 
-export interface CurrentJob {
+export interface CurrentJob extends LiveWorkFields {
  repo: string;
  /** The map the worker's node sits on. */
  root: number;
@@ -339,6 +340,7 @@ export interface DashboardMap {
 }
 
 export interface DashboardState {
+ liveWorkVersion?: 1;
  generatedAt: string;
  refreshing: boolean;
  refreshError: string | null;
@@ -2185,7 +2187,7 @@ export function stateFromJournal(
   reader.want(
    state.current.filter((j) => j.title === null).map((j) => nodeKey(j.repo, j.nodeId)),
   );
-  return state;
+  return withLiveWork(state, journal, workers, config.maps);
  } finally {
   journal?.close();
  }
