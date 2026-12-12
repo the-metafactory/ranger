@@ -86,6 +86,7 @@ import { PR_SCAN_FAILURES, runPrHeadSubmitter } from "./remote-test/pr-head-subm
 import { BusProducerRefusal, busOutcomeExitCode, busOutcomeMessage, retryBusCommand, runBusCommand, statusBusCommand, type RunBusCommand } from "./remote-test/bus-producer.ts";
 import { BusWorkerReadinessRefusal, runBusWorkerCommand } from "./remote-test/bus-worker.ts";
 import { spawnBudget } from "./digest.ts";
+import { runPlanPreview } from "./plan-preview.ts";
 import { runSelectionCli } from "./selection-cli.ts";
 
 /**
@@ -729,8 +730,12 @@ program
  .description("Autonomous orienteer work-graph walker")
  .version(pkg.version);
 
+const planPreview = program.command("preview-plan")
+ .description("Preview a project allocation from JSON on stdin without reading local settings or scheduling work")
+ .action(runPlanPreview);
+
 program.hook("preAction", (_root, action) => {
- recordGitHubUsageFor(action);
+ if (action !== planPreview) recordGitHubUsageFor(action);
 });
 
 program.command("select-substrate")
