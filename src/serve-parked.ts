@@ -1,3 +1,4 @@
+import type { LiveWorkFields } from "./serve-live-work.ts";
 import { recoveryReason, type RecoveryState } from "./recovery.ts";
 import { isGithubRepo, nodeKey, parseForgeRef } from "./forge-ref.ts";
 import { changeRequestLabel, changeRequestNoun, changeRequestUrl, nodeUrl } from "./forge-text.ts";
@@ -386,7 +387,7 @@ export interface NeedsYouMap {
  localCheckout?: string;
 }
 
-export interface NeedsYouEntry {
+export interface NeedsYouEntry extends LiveWorkFields {
  /** The map's `owner/name#root`. */
  key: string;
  repo: string;

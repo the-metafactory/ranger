@@ -1,3 +1,4 @@
+import { withLiveWork, type LiveWorkFields } from "./serve-live-work.ts";
 import { activeRecovery, nodeRecoveryScope } from "./recovery.ts";
 import { decodeForgeKey, isGithubRepo, nodeKey } from "./forge-ref.ts";
 import { changeRequestLabel, changeRequestUrl } from "./forge-text.ts";
@@ -256,7 +257,7 @@ export interface UncheckedRow {
  error: string | null;
 }
 
-export interface CurrentJob {
+export interface CurrentJob extends LiveWorkFields {
  repo: string;
  /** The map the worker's node sits on. */
  root: number;
@@ -339,6 +340,7 @@ export interface DashboardMap {
 }
 
 export interface DashboardState {
+ liveWorkVersion?: 1;
  generatedAt: string;
  refreshing: boolean;
  refreshError: string | null;
@@ -2108,6 +2110,15 @@ export function stateFromJournal(
    return o ?? { workers: 0, workerSlots: 1, jobs: 0, jobSlots: 1 };
   };
   const laneOccupancy = { visual: occupancy("visual"), headless: occupancy("headless") };
+  const recoveries = new Map<string, ReturnType<typeof activeRecovery>>();
+  const recovery = (repo: string, nodeId: string) => {
+   const key = nodeRecoveryScope(repo, nodeId);
+   const cached = recoveries.get(key);
+   if (cached !== undefined) return cached;
+   const value = journal === null ? null : activeRecovery(journal, key);
+   recoveries.set(key, value);
+   return value;
+  };
   const entryInputs: Parameters<typeof needsYouEntries>[0] = {
    resumeQueue,
    laneHolders,
@@ -2125,7 +2136,7 @@ export function stateFromJournal(
     }
     return reader.titles.get(nodeKey(repo, nodeId)) ?? null;
    },
-   recovery: (repo, nodeId) => journal == null ? null : activeRecovery(journal, nodeRecoveryScope(repo, nodeId)),
+   recovery,
    reviewRounds: config.workers.reviewRounds,
    exists: existsSync,
   };
@@ -2185,7 +2196,7 @@ export function stateFromJournal(
   reader.want(
    state.current.filter((j) => j.title === null).map((j) => nodeKey(j.repo, j.nodeId)),
   );
-  return state;
+  return withLiveWork(state, journal, workers, config.maps, recovery);
  } finally {
   journal?.close();
  }

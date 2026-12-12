@@ -1,3 +1,4 @@
+import { beginAttempt, completeSession, handoverSession, liveWorkFactsFor, type LiveWorkFacts } from "./live-work-journal.ts";
 import { conflictResume, promotedConflictReason, type ResumeReason } from "./resume-priority.ts";
 import { dlopen, read } from "bun:ffi";
 import { constants } from "node:os";
@@ -438,6 +439,10 @@ export class Journal {
   return scoped;
  }
 
+ liveWorkFactsFor(workers: WorkerRow[]): Map<WorkerRow, LiveWorkFacts> | undefined {
+  return liveWorkFactsFor(this.db, workers);
+ }
+
  insertWorker(row: Pick<WorkerRow, "nodeId" | "repo" | "root" | "status">): boolean {
   return this.db.insert(workers).values({ ...row, startedAt: new Date().toISOString() })
    .onConflictDoNothing().returning({ nodeId: workers.nodeId }).all().length > 0;
@@ -446,14 +451,20 @@ export class Journal {
  reserveWorker(row: WorkerRow, patch: WorkerPatch = {}, at = new Date()): number | null {
   using lock = this.lockGeneration(row.nodeId, row.repo);
   if (!lock) return null;
-  const reserved = this.db.update(workers).set({ ...patch, status: "claimed", pid: null, workerPgid: patch.workerPgid === undefined ? row.workerPgid : patch.workerPgid,
-   startedAt: at.toISOString(), finishedAt: null, generation: sql`${workers.generation} + 1` })
-   .where(and(eq(workers.nodeId, row.nodeId), eq(workers.repo, row.repo),
-    eq(workers.generation, row.generation), eq(workers.status, row.status),
-    row.pid === null ? isNull(workers.pid) : eq(workers.pid, row.pid),
-    row.startedAt === null ? isNull(workers.startedAt) : eq(workers.startedAt, row.startedAt)))
-   .returning({ generation: workers.generation }).all();
-  return reserved[0]?.generation ?? null;
+  const startedAt = at.toISOString();
+  return this.db.transaction(() => {
+   const reserved = this.db.update(workers).set({ ...patch, status: "claimed", pid: null, workerPgid: patch.workerPgid === undefined ? row.workerPgid : patch.workerPgid,
+    startedAt, finishedAt: null, generation: sql`${workers.generation} + 1` })
+    .where(and(eq(workers.nodeId, row.nodeId), eq(workers.repo, row.repo),
+     eq(workers.generation, row.generation), eq(workers.status, row.status),
+     row.pid === null ? isNull(workers.pid) : eq(workers.pid, row.pid),
+     row.startedAt === null ? isNull(workers.startedAt) : eq(workers.startedAt, row.startedAt)))
+    .returning({ generation: workers.generation }).all();
+   const generation = reserved.at(0)?.generation;
+   if (generation === undefined) return null;
+   beginAttempt(this.db, { repo: row.repo, nodeId: row.nodeId, generation }, startedAt);
+   return generation;
+  });
  }
 
  updateReservation(nodeId: string, repo: string, generation: number, patch: WorkerPatch): boolean {
@@ -665,18 +676,22 @@ export class Journal {
  beginGeneration(nodeId: string, repo: string): number {
   using lock = this.lockGeneration(nodeId, repo);
   if (!lock) throw new FencedError(`node ${nodeId}: generation is busy`);
-  const rows = this.db
-   .update(workers)
-   .set({ generation: sql`${workers.generation} + 1` })
-   .where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo)))
-   .returning({ generation: workers.generation })
-   .all();
-  if (rows.length === 0) {
-   throw new FencedError(
-    `node ${nodeId} has no worker row — run-node needs the claim's row to take a generation`,
-   );
-  }
-  return rows[0].generation;
+  return this.db.transaction(() => {
+   const rows = this.db
+    .update(workers)
+    .set({ generation: sql`${workers.generation} + 1` })
+    .where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo)))
+    .returning({ generation: workers.generation })
+    .all();
+   if (rows.length === 0) {
+    throw new FencedError(
+     `node ${nodeId} has no worker row — run-node needs the claim's row to take a generation`,
+    );
+   }
+   const { generation } = rows[0];
+   beginAttempt(this.db, { repo, nodeId, generation }, new Date().toISOString());
+   return generation;
+  });
  }
 
  private readonly memoryGuards = new Set<string>();
@@ -1615,17 +1630,21 @@ export class Journal {
     .values({ ...scope, startedAt: at })
     .returning({ id: substrateSessions.id })
     .all();
+   handoverSession(this.db, scope, row.id, at);
    return row.id;
   });
  }
 
  /** Close a session row; a row already closed (superseded) stays as it is. */
  endSubstrateSession(id: number, outcome: SessionOutcome, now = new Date()): void {
-  this.db
-   .update(substrateSessions)
-   .set({ endedAt: now.toISOString(), outcome })
-   .where(and(eq(substrateSessions.id, id), isNull(substrateSessions.endedAt)))
-   .run();
+  const at = now.toISOString();
+  this.db.transaction(tx => {
+   const row = tx.update(substrateSessions)
+    .set({ endedAt: at, outcome })
+    .where(and(eq(substrateSessions.id, id), isNull(substrateSessions.endedAt)))
+    .returning({ repo: substrateSessions.repo, nodeId: substrateSessions.nodeId, generation: substrateSessions.generation }).all().at(0);
+   if (row) completeSession(this.db, row, id, at);
+  });
  }
 
  /**

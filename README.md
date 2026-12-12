@@ -89,7 +89,7 @@ A worker whose node needs a change that is merged on another repo's main but in 
 | `run-node <id>` | Supervises one node's worker session and then runs the node kind's steps to its close. |
 | `sweep` | Reconciles the journal with crashed workers and stale claims. |
 | `escalate` | Posts and edits the decision cards in each map's Discord thread. `--digest` sends the daily digest. |
-| `serve` | Runs the local dashboard. |
+| `serve` | Runs the local dashboard with [Desk Live work](docs/desk-live-work.md). |
 | `job` | Queues, runs, and lists scheduled jobs. |
 | `journal` | Shows the journal's workers, events, and health. |
 | `merge-gate <id>` | Checks one node's PR against the merge desk's gate. Exits 0 only when the gate passes. |
