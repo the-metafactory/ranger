@@ -106,8 +106,8 @@ import { NEEDS_EYE_LABEL } from "./labels.ts";
 import { resolveSageReviewToken } from "./sage-auth.ts";
 import { containerWorkerRun, type ContainerWorkerTransport } from "./remote-test/worker-bundle.ts";
 import type { SshRunner } from "./remote-test/ssh-client.ts";
-import { workerBundleDigest } from "./remote-test/worker-ledger.ts";
-import { createSshWorkerTransport, readWorkerSshTarget, WorkerSubmissionPending, WorkerSubmissionRefused } from "./remote-test/worker-ssh.ts";
+import { workerScopeId } from "./remote-test/worker-ledger.ts";
+import { configuredWorkerTransport, WorkerSubmissionPending, WorkerSubmissionRefused } from "./remote-test/worker-ssh.ts";
 import { createContainerWorkerTransport } from "./remote-test/worker-container.ts";
 import { createShadowTestBackend, measureShadowTests, runShadowMeasured } from "./remote-test/shadow.ts";
 import { assertTestEvidence, assertTestSource, createSshTestBackend, localTestBackend, runTestBackend, testCorrelationId, type TestBackend, type TestRequest, type TestResult } from "./remote-test/supervisor-backend.ts";
@@ -253,7 +253,7 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
  recordedBase: string; fetchedBaseTip: string | null;
  runner?: SshRunner;
  sshFence?: {
-  nodeId: string; generation: number; journal: Pick<Journal, "withGeneration">;
+  nodeId: string; generation: number; journal: Pick<Journal, "withGeneration" | "liveWorkFactsFor">;
   fence: (action: string) => void; lane: "research" | "implement";
  };
 }): WorkerRun {
@@ -265,10 +265,13 @@ export function workerRunFor(ctx: Pick<ImplementContext, "map" | "config" | "wor
   if (!pass.sshFence?.nodeId) throw new GitSafetyError("SSH worker requires a fenced node generation");
   const { nodeId, generation, journal, fence, lane } = pass.sshFence;
   const repository = somaRepo(ctx.map.repo);
-  const scopeId = workerBundleDigest(Buffer.from(JSON.stringify([repository, ctx.map.root, nodeId])));
+  const scopeId = workerScopeId(repository, ctx.map.root, nodeId);
   return async (prompt, opts) => {
    try {
-    const transport = ctx.workerTransport ?? createSshWorkerTransport(await readWorkerSshTarget(selection.configFile), {
+    const owner = { repo: ctx.map.repo, nodeId, generation };
+    const facts = journal.liveWorkFactsFor([owner])?.get(owner);
+    const transport = ctx.workerTransport ?? await configuredWorkerTransport(selection.configFile, {
+     liveWork: facts && { attemptId: facts.attemptId, sessionId: facts.sessionId },
      repository, generation, scopeId, runner: pass.runner, fence, acceptsBlockedReport: lane === "implement" ? true : undefined, stateRoot: selection.stateRoot,
     });
     return await containerWorkerRun({

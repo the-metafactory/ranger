@@ -1,0 +1,174 @@
+import { seedLegacyPending } from "./legacy-pending.ts";
+import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
+import { openWorkerDatabase, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
+import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
+
+const roots: string[] = [];
+afterEach(async () => {
+ for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+const database = "worker-submissions.sqlite";
+const identity = { attemptId: "attempt-A", sessionId: "session-A" };
+const scope = { generation: 3, repository: "github:github.com/example/project", scopeId: "sha256:" + "a".repeat(64) };
+const request = (executorId = "localbox"): WorkerRequest => ({
+ ...scope, version: 1, jobId: randomUUID(), executorId, base: "main", recordedBase: "a".repeat(40), fetchedBaseTip: null,
+ sourceDigest: "sha256:" + "b".repeat(64), sourceBytes: 5, deadlineMs: Date.now() + 60_000,
+ prompt: "private briefing text", author: { name: "Worker", email: "worker@example.test" },
+});
+async function setup() {
+ const root = await mkdtemp(join(tmpdir(), "placement-"));
+ roots.push(root);
+ return root;
+}
+
+test("competing writers keep an immutable target through release, handover and a later generation", async () => {
+ const root = await setup();
+ const jobs = [request(), request("peer")];
+ const accepted = await Promise.all(jobs.map(job => reservePlacement(root, job, identity)));
+ expect(accepted.filter(Boolean)).toHaveLength(1);
+ const winner = jobs[accepted.indexOf(true)];
+ const loser = jobs[accepted.indexOf(false)];
+ const current = () => lookupPlacement(root, winner.jobId);
+ expect(await current()).toMatchObject({ status: "pending", executorId: winner.executorId, requestDigest: workerRequestDigest(winner), ...identity });
+ expect(await reservePlacement(root, winner, identity)).toBe(false);
+ expect(await releasePlacement(root, { ...winner, prompt: "wrong" }, "receipt")).toBe(false);
+ expect(await reservePlacement(root, { ...loser, generation: 4 }, { attemptId: "retry", sessionId: "new" })).toBe(false);
+ expect(await releasePlacement(root, winner, "receipt")).toBe(true);
+ expect(await current()).toMatchObject({ status: "receipt" });
+ expect(await reservePlacement(root, winner, identity)).toBe(false);
+ expect(await reservePlacement(root, loser, identity)).toBe(false);
+ expect(await reservePlacement(root, loser)).toBe(false);
+ expect(await reservePlacement(root, { ...loser, scopeId: "sha256:" + "e".repeat(64) }, identity)).toBe(false);
+ expect(await reservePlacement(root, request(winner.executorId), { ...identity, mode: "auto" })).toBe(false);
+ const next = request(winner.executorId);
+ expect(await reservePlacement(root, next, { ...identity, sessionId: "session-B" })).toBe(true);
+ expect(await releasePlacement(root, winner, "refused")).toBe(false);
+ expect(await releasePlacement(root, next, "refused")).toBe(true);
+ const records = await listPlacements(root, identity.attemptId);
+ expect(records.map(r => [r.jobId, r.sessionId, r.status])).toEqual([[winner.jobId, identity.sessionId, "receipt"], [next.jobId, "session-B", "refused"]]);
+ const retry = { ...loser, generation: 4 };
+ expect(await reservePlacement(root, retry, identity)).toBe(false);
+ expect(await reservePlacement(root, retry, { attemptId: "retry", sessionId: "new" })).toBe(true);
+ expect(await releasePlacement(root, retry, "not-sent")).toBe(true);
+ expect(await reservePlacement(root, request(winner.executorId), identity)).toBe(false);
+ expect(await listPlacements(root, identity.attemptId)).toEqual(records);
+ expect((await readFile(join(root, database))).toString()).not.toContain(winner.prompt);
+});
+
+test("refused before launch retains released decisions without creating an attempt or fabricating sample time", async () => {
+ const root = await setup();
+ const refusal = {
+  ...scope, mode: "auto", requestId: "decision-1",
+  targets: [
+   { executorId: "first", alias: "Alpha", decision: "refused", reason: "excluded" },
+   { executorId: "other", decision: "refused", reason: "stale", validUntil: 12345 },
+  ],
+ } as const;
+ expect(await lookupPlacement(root, refusal.requestId)).toBeNull();
+ expect(await readdir(root)).toEqual([]);
+ expect(await recordPlacementRefusal(root, refusal)).toBe(true);
+ expect(await recordPlacementRefusal(root, refusal)).toBe(false);
+ expect(await lookupPlacement(root, refusal.requestId)).toEqual({ ...refusal, sequence: 1, status: "refused" });
+ expect(await reservePlacement(root, request(), { ...identity, requestId: refusal.requestId })).toBe(false);
+ const job = request();
+ const intent: PlacementIntent = {
+  ...identity, requestId: "decision-2", mode: "auto",
+  targets: [...refusal.targets, { executorId: job.executorId, alias: "Beta", decision: "selected", observedAt: Date.now(), validUntil: Date.now() + 60_000 }],
+ };
+ expect(await reservePlacement(root, job, intent)).toBe(true);
+ expect(await lookupPlacement(root, "decision-2")).toMatchObject({ ...intent, jobId: job.jobId, status: "pending" });
+ expect(await releasePlacement(root, job, "receipt")).toBe(true);
+ expect(await reservePlacement(root, request(), intent)).toBe(false);
+ const records = await listScopePlacements(root, scope.repository, scope.scopeId);
+ expect(records.map(r => r.requestId)).toEqual([refusal.requestId, "decision-2"]);
+ expect(records[1].sequence).toBeGreaterThan(records[0].sequence);
+ expect(await lookupJobPlacement(root, job.jobId)).toEqual(records[1]);
+ expect(await lookupPlacement(root, refusal.requestId)).toEqual({ ...refusal, sequence: 1, status: "refused" });
+});
+
+test("exact targets, bounded reasons, valid clocks and private reads", async () => {
+ const root = await setup();
+ const job = request();
+ const target = { executorId: job.executorId, decision: "selected" } as const;
+ for (const invalid of [{ ...target, executorId: "another" }, { ...target, alias: "/private" },
+  { ...target, observedAt: 3, validUntil: 2 }, { ...target, reason: "raw log" }]) {
+  await expect(reservePlacement(root, job, { targets: [invalid] })).rejects.toThrow();
+ }
+ expect(await reservePlacement(root, job)).toBe(true);
+ expect(await lookupPlacement(root, job.jobId)).toEqual({
+  ...scope, requestId: job.jobId, jobId: job.jobId, requestDigest: workerRequestDigest(job), mode: "default", sequence: 1,
+  executorId: job.executorId, status: "pending", targets: [target],
+ });
+ await chmod(join(root, database), 0o644);
+ await expect(lookupPlacement(root, job.jobId)).rejects.toThrow();
+});
+
+test("an older unresolved scope blocks submission and can still be released without backfilling a decision", async () => {
+ const root = await setup();
+ const job = request();
+ expect(await matchesPlacementLookup(root, job)).toBe(false);
+ expect(await readdir(root)).toEqual([]);
+ const verify = async () => {
+  expect(await matchesPlacementLookup(root, job)).toBe(true);
+  expect(await matchesPlacementLookup(root, { ...job, executorId: "other" })).toBe(false);
+  expect(await matchesPlacementLookup(root, { ...job, scopeId: "sha256:" + "d".repeat(64) })).toBe(false);
+  expect(await matchesPlacementLookup(root, { ...job, jobId: randomUUID() })).toBe(false);
+ };
+ await seedLegacyPending(root, job);
+ await verify();
+ expect(await lookupPlacement(root, job.jobId)).toBeNull();
+ expect(await reservePlacement(root, request(), identity)).toBe(false);
+ expect(await releasePlacement(root, job, "receipt")).toBe(true);
+ expect(await lookupPlacement(root, job.jobId)).toBeNull();
+ expect(await reservePlacement(root, job, identity)).toBe(false);
+ expect(await reservePlacement(root, request(), identity)).toBe(true);
+ await verify();
+});
+
+test("an expired or future selected sample cannot admit work or consume a pending slot", async () => {
+ const root = await setup();
+ const job = request();
+ const selected = { executorId: job.executorId, decision: "selected" } as const;
+ for (const timing of [{ validUntil: Date.now() - 1 }, { observedAt: Date.now() + 60_000 }]) {
+  expect(await reservePlacement(root, job, { targets: [{ ...selected, ...timing }] })).toBe(false);
+ }
+ expect(await lookupJobPlacement(root, job.jobId)).toBeNull();
+ expect(await reservePlacement(root, job)).toBe(true);
+});
+
+test("a failed placement insert rolls back its pending claim", async () => {
+ const root = await setup();
+ const first = request();
+ expect(await reservePlacement(root, first)).toBe(true);
+ expect(await releasePlacement(root, first, "not-sent")).toBe(true);
+ const db = await openWorkerDatabase(root, database);
+ try {
+  db.run("CREATE TRIGGER reject_write BEFORE INSERT ON placements BEGIN SELECT RAISE(ABORT,'write denied'); END");
+  await expect(reservePlacement(root, request())).rejects.toThrow("write denied");
+  expect(db.query("SELECT job FROM pending").all()).toEqual([]);
+ } finally { db.close(); }
+});
+
+test("older pages remain reachable through both exclusive sequence cursors", async () => {
+ const root = await setup();
+ for (let i = 0; i < 101; i++) {
+  const job = request();
+  await reservePlacement(root, job, identity);
+  await releasePlacement(root, job, "receipt");
+ }
+ for (const page of [
+  (before?: number) => listPlacements(root, identity.attemptId, before),
+  (before?: number) => listScopePlacements(root, scope.repository, scope.scopeId, before),
+ ]) {
+  const latest = await page();
+  expect(latest).toHaveLength(100);
+  const older = await page(latest[0].sequence);
+  expect(older.map(record => record.sequence)).toEqual([1]);
+  expect(await page(older[0].sequence)).toEqual([]);
+ }
+});

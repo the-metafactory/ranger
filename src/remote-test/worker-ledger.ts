@@ -17,6 +17,10 @@ export const workerRequestDigest = (request: WorkerRequest) =>
  sha256Reference(createHash("sha256").update(JSON.stringify(WorkerRequestSchema.parse(request))));
 export const workerBundleDigest = (bundle: Uint8Array) => sha256Reference(createHash("sha256").update(bundle));
 
+export function workerScopeId(repository: string, root: number, nodeId: string): string {
+ return workerBundleDigest(Buffer.from(JSON.stringify([repository, root, nodeId])));
+}
+
 export function validateRecordedPass(request: WorkerRequest, result: { receipt: unknown; bundle: Buffer | null }): RecordedPass {
  const { jobId, generation, executorId, sourceDigest } = request;
  const { bundle } = result;

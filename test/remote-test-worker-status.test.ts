@@ -1,3 +1,4 @@
+import { seedLegacyPending } from "./legacy-pending.ts";
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { WorkerRequestSchema } from "../src/remote-test/worker-request.ts";
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 
-async function fixture(code = 0, acceptsBlockedReport = false) {
+async function fixture({ code = 0, acceptsBlockedReport = false, pending = true } = {}) {
  const root = await mkdtemp(join(tmpdir(), "ranger-worker-status-"));
  roots.push(root);
  const target = {
@@ -31,6 +32,7 @@ async function fixture(code = 0, acceptsBlockedReport = false) {
   measurements: { startMs: 1, cloneMs: 2, dependencyMs: 3, workerMs: 4, returnMs: 5, peakMemoryBytes: 6 },
   egress: { upstreamHost: "private-model.example.com", requests: 1, bytes: 42, refused: 0 },
  };
+ if (pending) await seedLegacyPending(root, request);
  const config = join(root, "private-target.json");
  const requestPath = join(root, jobId + ".request.json");
  const receiptPath = join(root, jobId + ".receipt.json");
@@ -58,7 +60,7 @@ process.stdout.write(await Bun.file(${JSON.stringify(replyPath)}).text());
 
 test("worker-status sends only the exact saved header and reports the sanitized receipt even after expiry", async () => {
  for (const code of [0, 7]) {
-  const f = await fixture(code);
+  const f = await fixture({ code });
   const { status, stdout, stderr } = await f.run();
   expect(status).toBe(code === 0 ? 0 : 1);
   expect(stderr).toBe("");
@@ -93,7 +95,7 @@ test("bad job IDs, unsafe config and identity mismatches never contact SSH", asy
 });
 
 test("worker-status withholds peer diagnostics and never publishes a mismatched receipt", async () => {
- const f = await fixture(1);
+ const f = await fixture({ code: 1 });
  await writeFile(f.replyPath, JSON.stringify({ receipt: { ...f.receipt, generation: 3 }, bundle: null }));
  const result = await f.run();
  expect(result.status).toBe(1);
@@ -114,7 +116,7 @@ test("worker-status distinguishes a verified refusal from an uncertain request",
 });
 
 test("worker-status flags a blocked pass without printing its private ruling", async () => {
- const f = await fixture(0, true);
+ const f = await fixture({ acceptsBlockedReport: true });
  const receipt = { ...f.receipt, workerHead: f.request.recordedBase, returnDigest: null,
   blockedReport: "private-reason\nGap: ruling security\nResume condition: private-decision" };
  await writeFile(f.replyPath, JSON.stringify({ receipt, bundle: null }));
@@ -134,4 +136,29 @@ test("worker-status rejects a blocked receipt for an older request without chang
  expect(result.stdout).toBe("");
  expect(await readFile(f.wirePath, "utf8")).toBe(JSON.stringify(f.request) + "\n");
  expect(await Bun.file(f.receiptPath).exists()).toBe(false);
+});
+
+test("legacy status refuses a redirected request before SSH and preserves repeat lookup after release", async () => {
+ const f = await fixture();
+ const redirect = async () => {
+  await writeFile(f.requestPath, JSON.stringify({ ...f.request, executorId: "elsewhere" }));
+  await writeFile(f.config, JSON.stringify({ ...f.target, executorId: "elsewhere" }));
+  expect((await f.run()).status).toBe(1);
+  expect(await Bun.file(f.wirePath).exists()).toBe(false);
+ };
+ await redirect();
+ await writeFile(f.requestPath, JSON.stringify(f.request));
+ await writeFile(f.config, JSON.stringify(f.target));
+ for (let i = 0; i < 2; i++) {
+  expect((await f.run()).status).toBe(0);
+  expect(await readFile(f.wirePath, "utf8")).toBe(JSON.stringify(f.request) + "\n");
+  await rm(f.wirePath);
+ }
+ await redirect();
+});
+
+test("a saved request alone cannot authorize sending a private header", async () => {
+ const f = await fixture({ pending: false });
+ expect((await f.run()).status).toBe(1);
+ expect(await Bun.file(f.wirePath).exists()).toBe(false);
 });

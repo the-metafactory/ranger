@@ -58,6 +58,8 @@ The executor’s `container.json` selects a reviewed image already available to 
 
 The project key stays on the executor behind the [egress proxy](remote-test-worker-egress.md). The budget command must print a fresh [project budget snapshot](remote-test-worker-codex.md#project-budget-admission) for the same project with an enforced limit and remaining funds. Both timeout settings accept 60–7200 seconds and default to 3600. An earlier supervisor deadline still applies.
 
+The coordinator keeps placement decisions in its private worker submission database. Coordinators must share the same state root to enforce the same assignment. A configured SSH backend records the map default. An attempt keeps its executor across sequential passes and session changes. A later attempt gets a new identity. Local journal identifiers stay on the coordinator. The worker still receives the existing strict request.
+
 The coordinator reserves one pending job per node scope. The executor admits one pass at a time and fences superseded generations within that scope. Replaying the identical job can recover a terminal result. Changing any request field under the same job ID causes a conflict.
 
 ## Pilot checks
@@ -85,6 +87,10 @@ Use the job UUID from the diagnostic or the coordinator’s `<uuid>.request.json
 ranger remote-test worker-status --config /private/ranger/target.json \
   --state-root /private/ranger/submissions --job f0e583bb-8123-43fb-b743-4d7c785d20df
 ```
+
+The placement record survives release. A pending record means delivery may be uncertain. A saved receipt says nothing about Git adoption, independent verification or slot cleanup. A refusal recorded before an attempt exists has its own request identity. The ledger can store an explicit capacity sample time and validity deadline separately. The configured SSH path supplies neither.
+
+Lookup requires a matching placement or a matching legacy reservation digest. Ranger retains that digest when it releases an older pending reservation, so a later lookup can recover the same result. A standalone request file without this evidence cannot authorize a connection. For a historical request released before this upgrade, preserve the local files for reconciliation.
 
 Lookup sends only the saved header. A successful reply can include the entire return bundle, up to 64 MiB before base64 encoding. Ranger verifies the digest before releasing the reservation and discards the bundle after lookup. It never starts a worker or applies commits. A verified reply saves `<uuid>.receipt.json` privately and clears the matching reservation. The printed summary omits the executor ID, upstream host, logs and bundle.
 

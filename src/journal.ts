@@ -439,7 +439,7 @@ export class Journal {
   return scoped;
  }
 
- liveWorkFactsFor(workers: WorkerRow[]): Map<WorkerRow, LiveWorkFacts> | undefined {
+ liveWorkFactsFor<T extends Pick<WorkerRow, "repo" | "nodeId" | "generation">>(workers: T[]): Map<T, LiveWorkFacts> | undefined {
   return liveWorkFactsFor(this.db, workers);
  }
 

@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { lookupPlacement } from "../src/remote-test/placement.ts";
 import { readBundleSnapshot, type SshRunner } from "../src/remote-test/ssh-client.ts";
 import { SSH_LIMITS } from "../src/remote-test/ssh-protocol.ts";
 import { workerBundleDigest, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
@@ -86,6 +87,10 @@ test("transport callers keep the legacy request header unless they opt into bloc
  };
  await createSshWorkerTransport(target, { ...context, runner }).run(input);
  expect(seen).not.toHaveProperty("acceptsBlockedReport");
+ const record = await lookupPlacement(context.stateRoot, seen.jobId);
+ expect(record).toMatchObject({ mode: "default", status: "receipt", generation: context.generation });
+ expect(record?.attemptId).toBeUndefined();
+ expect(record?.sessionId).toBeUndefined();
 });
 
 test("SSH and adoption use the same deadline capped by the pass and the configured target", async () => {
@@ -140,7 +145,9 @@ test("lost reply fences later generations until a header-only lookup recovers th
  const jobId = calls[0].jobId;
  await expect(lookupSshWorkerPass(target, { ...ctx, generation: 4 }, jobId)).rejects.toThrow();
  await expect(lookupSshWorkerPass(target, { ...ctx, scopeId: "../path" }, jobId)).rejects.toThrow();
+ expect((await lookupPlacement(context.stateRoot, jobId))?.status).toBe("pending");
  const recovered = await lookupSshWorkerPass(target, ctx, jobId);
+ expect((await lookupPlacement(context.stateRoot, jobId))?.status).toBe("receipt");
  expect(calls).toEqual([calls[0], calls[0]]);
  expect(recovered.bundle).toEqual(returned);
  expect(recovered.receipt).toEqual(response(calls[0]).receipt);
@@ -321,6 +328,8 @@ test("only a matching durable refusal releases a submitted job, including recove
   const transport = createSshWorkerTransport(target, ctx);
   await expect(transport.run(input)).rejects.toThrow(action === "refused" ? "refused" : "No verified worker result");
   if (action === "lost") await expect(lookupSshWorkerPass(target, ctx, first.jobId)).rejects.toThrow("refused");
+  const saved = await lookupPlacement(context.stateRoot, first.jobId);
+  expect(saved?.status).toBe(action === "refused" || action === "lost" ? "refused" : "pending");
   if (action === "refused" || action === "lost") expect((await transport.run(input)).code).toBe(0);
   else await expect(transport.run(input)).rejects.toThrow("unresolved submission");
  }
@@ -371,6 +380,8 @@ test("supersession after reservation prevents SSH launch and releases this submi
  const fence = () => { throw Error("generation superseded"); };
  await expect(createSshWorkerTransport(target, { ...context, runner, fence }).run(input)).rejects.toThrow("before SSH");
  expect(launches).toBe(0);
+ const request = (await readdir(context.stateRoot)).find(file => file.endsWith(".request.json"))!;
+ expect((await lookupPlacement(context.stateRoot, request.split(".")[0]))?.status).toBe("not-sent");
  expect((await createSshWorkerTransport(target, { ...context, runner }).run(input)).code).toBe(0);
  expect(launches).toBe(1);
 });
@@ -388,4 +399,55 @@ test("a rejected SSH process registration before stdin leaves no pending submiss
  await expect(transport.run({ ...input, opts: { ...input.opts, onSpawn } })).rejects.toThrow("before submission");
  expect(sends).toBe(0);
  expect((await transport.run(input)).code).toBe(0);
+});
+
+const liveWork = { attemptId: "1".repeat(32), sessionId: "2".repeat(32) };
+
+test("a released attempt stays on its executor across further passes and session handover", async () => {
+ const { context, input } = await fixture();
+ const sent: WorkerRequest[] = [];
+ const runner: SshRunner = async invocation => {
+  const { request } = await decode(invocation.input);
+  expect(request).not.toHaveProperty("attemptId");
+  expect(request).not.toHaveProperty("sessionId");
+  const placement = await lookupPlacement(context.stateRoot, request.jobId);
+  expect(placement).toMatchObject({
+   mode: "default", repository: target.repository, executorId: target.executorId, status: "pending",
+   requestId: request.jobId, jobId: request.jobId, requestDigest: workerRequestDigest(request),
+   scopeId: context.scopeId, generation: context.generation,
+   attemptId: liveWork.attemptId, sessionId: sent.length ? "3".repeat(32) : liveWork.sessionId,
+  });
+  expect(placement?.targets).toEqual([{ executorId: target.executorId, decision: "selected" }]);
+  sent.push(request);
+  const receipt = { ...response(request).receipt, code: 1, workerHead: null, returnDigest: null };
+  return { code: 0, stdout: JSON.stringify({ receipt, bundle: null }) };
+ };
+ const ctx = { ...context, runner, liveWork };
+ await createSshWorkerTransport(target, ctx).run(input);
+ const next = { ...ctx, liveWork: { ...liveWork, sessionId: "3".repeat(32) } };
+ await expect(createSshWorkerTransport({ ...target, executorId: "other" }, next).run(input)).rejects.toThrow("conflicting assignment");
+ await createSshWorkerTransport(target, next).run(input);
+ expect(sent.map(r => r.executorId)).toEqual([target.executorId, target.executorId]);
+ expect(sent[0].jobId).not.toBe(sent[1].jobId);
+ for (const request of sent) {
+  expect(await lookupPlacement(context.stateRoot, request.jobId)).toMatchObject({
+   status: "receipt", executorId: target.executorId, attemptId: liveWork.attemptId,
+  });
+ }
+});
+
+test("lookup rejects a saved request redirected after a lost reply before contacting the substitute", async () => {
+ const { context, input } = await fixture();
+ const sent: WorkerRequest[] = [];
+ const runner: SshRunner = async invocation => {
+  sent.push((await decode(invocation.input)).request);
+  return { code: 255, stdout: "" };
+ };
+ const ctx = { ...context, runner, liveWork };
+ await expect(createSshWorkerTransport(target, ctx).run(input)).rejects.toThrow("No verified worker result");
+ const job = sent[0];
+ const elsewhere = { ...target, executorId: "other" };
+ await writeFile(join(context.stateRoot, job.jobId + ".request.json"), JSON.stringify({ ...job, executorId: elsewhere.executorId }));
+ await expect(lookupSshWorkerPass(elsewhere, ctx, job.jobId)).rejects.toThrow("identity mismatch");
+ expect(sent).toHaveLength(1);
 });

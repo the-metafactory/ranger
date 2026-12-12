@@ -6,11 +6,12 @@ import { z } from "zod";
 import { privateDirectory } from "./artifacts.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
+import { matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
 import { readPrivateJson, saveJob } from "./private-io.ts";
 import { readBundleSnapshot, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
 import type { ContainerWorkerTransport } from "./worker-bundle.ts";
-import { openWorkerDatabase, validateRecordedPass, workerBundleDigest, workerRequestDigest, WorkerNotLaunched, type RecordedPass } from "./worker-ledger.ts";
+import { validateRecordedPass, workerBundleDigest, workerRequestDigest, WorkerNotLaunched, type RecordedPass } from "./worker-ledger.ts";
 import { WorkerPassReceiptSchema } from "./worker-pass-receipt.ts";
 import { WorkerRequestSchema, WorkerSshTargetSchema, type WorkerRequest, type WorkerSshTarget } from "./worker-request.ts";
 
@@ -19,6 +20,7 @@ export class WorkerSubmissionRefused extends WorkerNotLaunched {}
 
 export interface WorkerSshContext {
  acceptsBlockedReport?: true;
+ liveWork?: { attemptId: string; sessionId: string };
  repository: string;
  generation: number;
  scopeId: string;
@@ -74,17 +76,6 @@ export async function readWorkerSshTarget(path: string): Promise<WorkerSshTarget
  return WorkerSshTargetSchema.parse(await saved(path));
 }
 
-async function reservation(root: string, request: WorkerRequest, action: "reserve" | "release"): Promise<boolean> {
- const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
- try {
-  db.run("CREATE TABLE IF NOT EXISTS pending (scope TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL) STRICT");
-  const statement = action === "reserve"
-   ? "INSERT INTO pending(scope,job,digest) VALUES (?,?,?) ON CONFLICT(scope) DO NOTHING"
-   : "DELETE FROM pending WHERE scope=? AND job=? AND digest=?";
-  return db.query(statement).run(request.scopeId, request.jobId, workerRequestDigest(request)).changes === 1;
- } finally { db.close(); }
-}
-
 async function exchange(target: WorkerSshTarget, context: WorkerSshContext, request: WorkerRequest,
  files: Awaited<ReturnType<typeof paths>>, source?: Buffer, onSpawn?: (pid: number) => void): Promise<RecordedPass> {
  const header = Buffer.from(JSON.stringify(request) + "\n");
@@ -110,13 +101,13 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
   return (context.runner ?? sshRunner)({ ...invocation, responseBytes, onSpawn: onSpawn && register });
  };
  const reply = await send().catch(async (error: unknown) => {
-  if (source && error instanceof WorkerNotLaunched) await reservation(context.stateRoot, request, "release");
+  if (source && error instanceof WorkerNotLaunched) await releasePlacement(context.stateRoot, request, "not-sent");
   throw error;
  });
  if (reply.code !== 0 || signal?.aborted || (source && Date.now() >= request.deadlineMs)) throw Error("Worker SSH exchange interrupted");
  const pass = decode(request, reply.stdout);
  if (pass === "refused") {
-  await reservation(context.stateRoot, request, "release");
+  await releasePlacement(context.stateRoot, request, "refused");
   throw new WorkerSubmissionRefused("Worker executor refused this request before launch");
  }
  try {
@@ -125,7 +116,7 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
   if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   if (!isDeepStrictEqual(await saved(files.receipt), pass.receipt)) throw Error("Conflicting saved worker receipt", { cause: error });
  }
- await reservation(context.stateRoot, request, "release");
+ await releasePlacement(context.stateRoot, request, "receipt");
  return pass;
 }
 
@@ -142,7 +133,23 @@ export async function lookupSshWorkerPass(input: WorkerSshTarget, lookup: Worker
   request.repository !== context.repository || request.repository !== target.repository || request.executorId !== target.executorId) {
   throw Error("Worker lookup identity mismatch");
  }
+ if (!await matchesPlacementLookup(context.stateRoot, request)) throw Error("Worker lookup identity mismatch");
  return exchange(target, context, request, files);
+}
+
+export async function configuredWorkerTransport(configFile: string, context: WorkerSshContext) {
+ const target = await readWorkerSshTarget(configFile);
+ if (target.repository !== context.repository) {
+  context.fence?.("record a worker policy refusal");
+  await recordPlacementRefusal(context.stateRoot, {
+   repository: context.repository, scopeId: context.scopeId, generation: context.generation,
+   mode: "default", requestId: randomUUID(),
+   targets: [{ executorId: target.executorId, decision: "refused", reason: "policy" }],
+  });
+  throw new WorkerSubmissionRefused("Worker repository is not authorized");
+ }
+ if (!context.liveWork) throw new WorkerNotLaunched("Missing worker attempt identity");
+ return createSshWorkerTransport(target, context);
 }
 
 export function createSshWorkerTransport(input: WorkerSshTarget, context: WorkerSshContext): ContainerWorkerTransport {
@@ -167,9 +174,11 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
    });
    const files = await paths(context, request.jobId);
    await saveJob(files.request, request);
-   if (!await reservation(context.stateRoot, request, "reserve")) {
+   if (!await reservePlacement(context.stateRoot, request, {
+    mode: "default", attemptId: context.liveWork?.attemptId, sessionId: context.liveWork?.sessionId,
+   })) {
     await unlink(files.request);
-    throw new WorkerSubmissionPending("Worker scope already has an unresolved submission");
+    throw new WorkerSubmissionPending("Worker scope has an unresolved submission or conflicting assignment");
    }
    let pass: RecordedPass;
    try {
