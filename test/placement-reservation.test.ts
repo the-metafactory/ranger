@@ -76,9 +76,10 @@ test("one durable binding makes cross-machine duplicates lookup-only even after 
 
 test("a deadline crossed during reservation releases the unused slot without binding", async () => {
  let tick = 9;
- const result = await place(root, [a], { attempt: "boundary", target: "a" }, () => tick++, 10);
+ const request = { attempt: "boundary", target: "a" };
+ const result = await place(root, [a], request, () => tick++, 10);
  expect(result).toEqual({ kind: "refused", reasons: ["expired"] });
- expect((await place(root, [a], { attempt: "next", target: "a" })).kind).toBe("reserved");
+ expect((await place(root, [a], request, () => 9, 10)).kind).toBe("reserved");
 });
 
 test("automatic selection breaks ties by ID and can prefer a different machine", async () => {
@@ -90,4 +91,21 @@ test("automatic selection breaks ties by ID and can prefer a different machine",
  if (stable.kind !== "reserved") throw Error("missing winner");
  expect(stable.id).toBe("a");
  await stable.release();
+});
+
+test("same-slot duplicates see busy before binding and lookup once the winner binds", async () => {
+ const request = { attempt: "duplicate", target: "a" };
+ const duplicate = await place(root, [a], request, undefined, undefined, async directory => {
+  const winner = await place(root, [a], request, undefined, undefined, async path => {
+   const pending = await acquireCapacity(path);
+   expect(await place(root, [a], request)).toEqual({ kind: "refused", reasons: ["a: busy"] });
+   return pending;
+  });
+  if (winner.kind !== "reserved") throw Error("missing winner");
+  const slot = await acquireCapacity(directory);
+  expect(slot).toBeNull();
+  await winner.release();
+  return slot;
+ });
+ expect(duplicate).toEqual({ kind: "lookup", id: "a" });
 });

@@ -5,7 +5,7 @@ export interface Report { id: string; directory: string; freshUntil: number; man
 interface Request { attempt: string; target: string; prefer?: string; exclude?: string[] }
 const refused = (...reasons: string[]) => ({ kind: "refused" as const, reasons });
 
-export async function place(root: string, reports: Report[], request: Request, now = () => 0, expires = 60) {
+export async function place(root: string, reports: Report[], request: Request, now = () => 0, expires = 60, acquire = acquireCapacity) {
  const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
  try {
   db.run("CREATE TABLE IF NOT EXISTS assignment (attempt TEXT PRIMARY KEY, intent TEXT NOT NULL, executor TEXT NOT NULL) STRICT");
@@ -29,7 +29,7 @@ export async function place(root: string, reports: Report[], request: Request, n
    else if (manual && target === "auto") reasons.push(id + ": manual");
    else if (observedAt >= freshUntil) reasons.push(id + ": stale");
    else {
-    const slot = await acquireCapacity(directory);
+    const slot = await acquire(directory);
     if (slot) {
      const acquiredAt = now();
      if (acquiredAt >= Math.min(expires, freshUntil)) {
@@ -43,9 +43,11 @@ export async function place(root: string, reports: Report[], request: Request, n
      await slot.release();
      return lookup() ?? refused("assignment unknown");
     }
+    const bound = lookup();
+    if (bound) return bound;
     reasons.push(id + ": busy");
    }
   }
-  return refused(...reasons);
+  return lookup() ?? refused(...reasons);
  } finally { db.close(); }
 }
