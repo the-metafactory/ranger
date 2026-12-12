@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -8,7 +9,7 @@ import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
 import { observedEvidence } from "./placement-evidence.ts";
 import { receiptProof } from "../src/remote-test/placement-evidence.ts";
 import { saveJob } from "../src/remote-test/private-io.ts";
-import { workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
+import { lookupRecordedPass, openWorkerDatabase, runRecordedPass, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import { WorkerPassReceiptSchema } from "../src/remote-test/worker-pass-receipt.ts";
 import { placementResources } from "../src/placement-resources.ts";
 
@@ -202,7 +203,7 @@ test("all maps in one authority share the total cap and cannot move a saved job 
  expect(await matchesPlacementLookup(root, first.request, "other", endpointDigest)).toBe(false);
 });
 
-test("expiry during acquisition records a refusal and never leaves an unresolved assignment", async () => {
+test("deadline expiry during acquisition records a refusal and never leaves an unresolved assignment", async () => {
  const root = await setup();
  const route = options();
  const input = job("a");
@@ -214,4 +215,55 @@ test("expiry during acquisition records a refusal and never leaves an unresolved
  const refusal = await lookupPlacement(root, input.jobId);
  expect(refusal?.targets).toMatchObject([{ reason: "expired" }, { reason: "expired" }]);
  expect(await admitPlacement(root, job("a"), route)).toMatchObject({ kind: "reserved" });
+});
+
+test("a capacity sample expiring at acquisition refuses a still-live request and leaves the host free", async () => {
+ const root = await setup();
+ const route = { ...options(), candidates: [candidate("b")] };
+ const input = job("a");
+ const at = Date.now();
+ const expiry = at + 1_000;
+ route.candidates[0].sample.validUntil = expiry;
+ expect(expiry).toBeLessThan(input.deadlineMs);
+ const clock = spyOn(Date, "now").mockReturnValueOnce(at).mockReturnValue(expiry);
+ try {
+  expect(await admitPlacement(root, input, route)).toEqual({ kind: "refused", reasons: ["stale"] });
+ } finally { clock.mockRestore(); }
+ expect((await lookupPlacement(root, input.jobId))?.targets).toMatchObject([{ alias: "Worker b", reason: "stale" }]);
+ expect(await admitPlacement(root, job("a"), { ...route, candidates: [candidate("b")] })).toMatchObject({ kind: "reserved" });
+});
+
+test("automatic ties sort by stable executor identity without changing the configured order", async () => {
+ const root = await setup();
+ const candidates = [candidate("b"), candidate("a")];
+ const route = { ...options(), prefer: [], candidates };
+ expect(await admitPlacement(root, job("a"), route)).toMatchObject({ kind: "reserved", request: { executorId: "private-a" } });
+ expect(candidates.map(c => c.handle)).toEqual(["b", "a"]);
+});
+
+test("the executor persists the same bounded refusal it reports for an expired request", async () => {
+ const root = await setup();
+ const accepted = await admitPlacement(root, job("a"), options());
+ if (accepted.kind !== "reserved") throw Error("missing assignment");
+ const expired = { ...accepted.request, deadlineMs: Date.now() - 1 };
+ await expect(runRecordedPass(root, expired, async () => { throw Error("unexpected launch"); }))
+  .rejects.toMatchObject({ reason: "expired", message: "Worker request expired" });
+ await expect(lookupRecordedPass(root, expired)).rejects.toMatchObject({ reason: "expired" });
+});
+
+test("legacy reservations check pending work and indexed pool generations without scanning retained history", async () => {
+ const root = await setup();
+ const calls = spyOn(Database.prototype, "query");
+ let queries: string[];
+ try {
+  expect(await reservePlacement(root, { ...job("a"), executorId: "legacy" })).toBe(true);
+  queries = calls.mock.calls.map(([sql]) => sql).filter(sql => sql.includes("placement_admissions"));
+ } finally { calls.mockRestore(); }
+ const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
+ try {
+  const plan = queries.flatMap(sql => db.query<{ detail: string }, []>("EXPLAIN QUERY PLAN " + sql).all()).map(row => row.detail);
+  expect(plan.some(detail => detail.includes("placement_generation"))).toBe(true);
+  expect(plan.some(detail => detail.includes("pending"))).toBe(true);
+  expect(plan.filter(detail => detail.startsWith("SCAN ") && !detail.includes("pending"))).toEqual([]);
+ } finally { db.close(); }
 });

@@ -501,6 +501,21 @@ async function poolFixture() {
  return { config, configure, sample, members, context: owner, input, submissions };
 }
 
+test("only the selected member can shorten the worker deadline", async () => {
+ for (const selected of ["first", "second"]) {
+  const f = await poolFixture();
+  f.members[0].endpoint.timeoutSeconds = 60;
+  await f.configure();
+  const transport = await configuredWorkerTransport(f.config, { ...f.context, placement: { target: selected } });
+  const start = Date.now();
+  const result = await transport.run(f.input);
+  const allowance = selected === "first" ? 60_000 : 120_000;
+  expect(f.submissions[0].deadlineMs).toBeGreaterThanOrEqual(start + allowance);
+  expect(f.submissions[0].deadlineMs).toBeLessThanOrEqual(Date.now() + allowance);
+  expect(result.deadlineMs).toBe(f.submissions[0].deadlineMs);
+ }
+});
+
 test("the private pool honors the default, exact and automatic choices with released aliases", async () => {
  for (const placement of [undefined, { target: "second" }, { target: "auto", exclude: ["first"] }]) {
   const f = await poolFixture();
@@ -656,4 +671,42 @@ test("a lost receiver refusal retains the bounded reason on lookup and in the as
  await expect(lookupSshWorkerPass(endpoint, { ...context, runner: pool.runner }, jobId)).rejects.toThrow("(busy)");
  expect(await lookupPlacement(pool.stateRoot, jobId)).toMatchObject({ status: "refused", refusalReason: "busy" });
  expect(pool.launches).toEqual([]);
+});
+
+test.each([false, true])("interruption during pooled request persistence rolls back admission (saved=%j)", async saved => {
+ const f = await poolFixture();
+ const { repository, scopeId, generation, stateRoot } = f.context;
+ const { prompt, base, recordedBase, fetchedBaseTip, author } = f.input;
+ const jobId = crypto.randomUUID();
+ const input = { version: 1, jobId, repository, scopeId, generation, prompt, base, recordedBase, fetchedBaseTip, author,
+  sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs: Date.now() + 60_000 };
+ const path = join(stateRoot, jobId + ".request.json");
+ const child = Bun.spawn([process.execPath, "-e", `
+  import { savePooledRequest } from "./src/remote-test/private-io.ts";
+  import { admitPlacement } from "./src/remote-test/placement.ts";
+  import { poolCandidates, readWorkerConfig } from "./src/remote-test/worker-pool.ts";
+  const { stateRoot, input, config, path, saved } = JSON.parse(process.argv[1]);
+  await admitPlacement(stateRoot, input, {
+   target: "first", attemptId: "attempt", sessionId: "session",
+   candidates: await poolCandidates(await readWorkerConfig(config), Date.now()),
+   saveRequest(request) {
+    if (saved) savePooledRequest(path, request);
+    process.exit(23);
+   },
+  });
+ `, JSON.stringify({ stateRoot, input, config: f.config, path, saved })], { stderr: "inherit" });
+ expect(await child.exited).toBe(23);
+ expect(await lookupPlacement(stateRoot, jobId)).toBeNull();
+ expect(await Bun.file(path).exists()).toBe(saved);
+ if (saved) {
+  const original = await readWorkerSshTarget(f.config, { stateRoot, jobId });
+  await expect(lookupSshWorkerPass(original, f.context, jobId)).rejects.toThrow("identity mismatch");
+ }
+ expect(f.submissions).toHaveLength(0);
+ const transport = await configuredWorkerTransport(f.config, { ...f.context, placement: { target: "first" } });
+ expect((await transport.run(f.input)).code).toBe(0);
+ const [sent] = f.submissions;
+ const requestFile = join(stateRoot, sent.jobId + ".request.json");
+ expect((await stat(requestFile)).mode & 0o777).toBe(0o600);
+ expect(await Bun.file(requestFile).json()).toEqual(sent);
 });

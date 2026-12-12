@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { closeSync, constants, fsyncSync, openSync, writeFileSync } from "node:fs";
 import { link, lstat, mkdir, open, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
@@ -31,6 +31,16 @@ export async function saveJob(path: string, job: unknown) {
   try { await parent.sync(); } finally { await parent.close(); }
  } catch (e) { if (published) await rm(path); throw e; }
  finally { await rm(temporary, { force: true }); }
+}
+
+export function savePooledRequest(path: string, request: unknown) {
+ const file = openSync(path, "wx", 0o600);
+ try {
+  writeFileSync(file, JSON.stringify(request) + "\n");
+  fsyncSync(file);
+ } finally { closeSync(file); }
+ const directory = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+ try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
 export async function readSavedWorkerEvidence(path: string): Promise<unknown> {

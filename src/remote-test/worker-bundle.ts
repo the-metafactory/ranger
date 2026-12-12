@@ -37,7 +37,7 @@ export interface ContainerWorkerTransportResult extends RunResult {
 
 export interface ContainerWorkerTransport {
  readonly timeoutMs?: number;
- run(input: { deadlineMs?: number; prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<ContainerWorkerTransportResult>;
+ run(input: { startedAtMs?: number; deadlineMs?: number; prompt: string; sourceBundle: string; returnBundle: string; base: string; recordedBase: string; fetchedBaseTip: string | null; author: CommitIdentity; opts: RunOptions }): Promise<ContainerWorkerTransportResult>;
 }
 
 export interface ContainerWorkerPass {
@@ -261,7 +261,8 @@ async function adoptVerifiedTip(pass: ContainerWorkerPass, tip: string, until: n
 
 export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, opts: RunOptions) => Promise<RunResult> {
  const run = async (prompt: string, opts: RunOptions): Promise<RunResult> => {
-  const deadline = Date.now() + Math.min(opts.timeoutMs ?? Infinity, pass.transport.timeoutMs ?? Infinity);
+  const startedAtMs = Date.now();
+  const deadline = startedAtMs + Math.min(opts.timeoutMs ?? Infinity, pass.transport.timeoutMs ?? Infinity);
   if (pass.guard && !await cleanCheckout(pass.worktree, pass.recordedBase, deadline)) {
    return { code: 1, stdout: "", stderr: "Reconcile the worker HEAD, index and worktree before submission" };
   }
@@ -278,7 +279,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     return { code: 1, stdout: "", stderr: "source bundle does not match the recorded worker pass" };
    }
    if (pass.guard && Date.now() >= deadline) return { code: 1, stdout: "", stderr: "worker deadline expired before submission" };
-   const result = await pass.transport.run({ deadlineMs: Number.isFinite(deadline) ? deadline : undefined, prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
+   const result = await pass.transport.run({ startedAtMs, deadlineMs: Number.isFinite(deadline) ? deadline : undefined, prompt, sourceBundle, returnBundle, base: pass.base, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author, opts });
    const failed = (detail: string): RunResult => ({ ...result, code: 1, stderr: `${result.stderr}\n${detail}`.trim() });
    if (result.code !== 0) return result;
    const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);

@@ -15,7 +15,8 @@ export function placementDigest({ target, prefer = [], exclude = [] }: Placement
 }
 
 export function matchesPlacementBrief(body: string | undefined, choice?: PlacementIntent) {
- if (!body?.includes("ranger-placement-v1")) return true;
- return choice !== undefined && body.split("ranger-placement-v1").length === 2 &&
+ const markers = body?.match(/<!--\s*ranger-placement-v1\b/gi);
+ if (!body || !markers) return true;
+ return choice !== undefined && markers.length === 1 &&
   body.includes(`<!-- ranger-placement-v1: ${placementDigest(choice)} -->`);
 }

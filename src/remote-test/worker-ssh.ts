@@ -10,7 +10,7 @@ import { RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
 import { PlacementIntentSchema, type PlacementIntent } from "./placement-intent.ts";
 import { endpointDigest, memberFor, poolCandidates, readWorkerConfig, type WorkerPool } from "./worker-pool.ts";
 import { admitPlacement, advancePlacement, markDisconnected, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
-import { readSavedWorkerEvidence, saveJob } from "./private-io.ts";
+import { readSavedWorkerEvidence, saveJob, savePooledRequest } from "./private-io.ts";
 import { readBundleSnapshot, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
 import type { ContainerWorkerTransport } from "./worker-bundle.ts";
@@ -180,26 +180,21 @@ export function createSshWorkerTransport(input: WorkerSshTarget, context: Worker
 }
 
 async function prepare(config: WorkerSshTarget | WorkerPool, context: WorkerSshContext,
- input: Omit<WorkerRequest, "executorId">, configFile?: string) {
+ input: Omit<WorkerRequest, "executorId">, startedAt: number, configFile?: string) {
  const files = await paths(context, input.jobId);
  if ("targets" in config) {
   if (!context.liveWork || !configFile || !isDeepStrictEqual(config, await readWorkerConfig(configFile))) {
    throw new WorkerSubmissionRefused("Worker pool configuration changed");
   }
-  const candidates = await poolCandidates(config);
+  const candidates = await poolCandidates(config, startedAt);
   context.fence?.("admit a worker placement");
   const admission = await admitPlacement(context.stateRoot, input, {
    ...context.liveWork, defaultTarget: config.defaultTarget, ...context.placement, candidates,
+   saveRequest: request => { savePooledRequest(files.request, request); },
   });
   if (admission.kind === "refused") throw new WorkerSubmissionRefused("No eligible worker executor (" + admission.reasons.join(", ") + ")");
   if (admission.kind !== "reserved") throw new WorkerSubmissionPending("Worker attempt already assigned or in conflict");
   const { request } = admission;
-  try {
-   await saveJob(files.request, request);
-  } catch (error) {
-   await releasePlacement(context.stateRoot, request, "not-sent");
-   throw error;
-  }
   return { target: memberFor(config, request.executorId).endpoint, request, files };
  }
  const request = WorkerRequestSchema.parse({ ...input, executorId: config.executorId });
@@ -214,10 +209,10 @@ async function prepare(config: WorkerSshTarget | WorkerPool, context: WorkerSshC
 }
 
 function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshContext, configFile?: string): ContainerWorkerTransport {
- const targetTimeoutMs = ("targets" in config ? Math.min(...config.targets.map(t => t.endpoint.timeoutSeconds)) : config.timeoutSeconds) * 1000;
+ const targetTimeoutMs = ("targets" in config ? Math.max(...config.targets.map(t => t.endpoint.timeoutSeconds)) : config.timeoutSeconds) * 1000;
  return {
   timeoutMs: targetTimeoutMs,
-  async run({ sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, prompt, opts, deadlineMs: passDeadline }) {
+  async run({ sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, prompt, opts, startedAtMs, deadlineMs: passDeadline }) {
    if (context.signal?.aborted) throw Error("Worker submission aborted");
    const timeoutMs = Math.min(opts.timeoutMs ?? Infinity, targetTimeoutMs);
    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw Error("Invalid worker timeout");
@@ -230,7 +225,7 @@ function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshConte
     version: 1, jobId: randomUUID(), scopeId: context.scopeId, generation: context.generation,
     repository: context.repository, base, recordedBase, fetchedBaseTip, author,
     prompt, sourceBytes: source.length, sourceDigest: workerBundleDigest(source), deadlineMs,
-   }, configFile);
+   }, Math.min(startedAtMs ?? now, now), configFile);
    let pass: RecordedPass;
    try {
     pass = await exchange(target, context, request, files, source, opts.onSpawn);
@@ -246,7 +241,7 @@ function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshConte
     await advancePlacement(context.stateRoot, { ...owner, generation: request.generation, repository: request.repository, scopeId: request.scopeId },
      tip, { adoptedJob: request.jobId });
    } : undefined;
-   return { code, deadlineMs, recordAdoption, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   return { code, deadlineMs: request.deadlineMs, recordAdoption, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

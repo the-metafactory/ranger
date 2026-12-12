@@ -108,13 +108,15 @@ function admit(db: Database, request: WorkerRequest, launch: boolean): RecordedP
   if (!launch) return null;
   const expired = request.deadlineMs - Date.now() < 1000;
   const busy = db.query("SELECT 1 FROM passes WHERE state IN ('active','uncertain') LIMIT 1").get();
-  const reason = stale ? "Worker generation is stale" : expired ? "Worker request expired" : busy ? "Worker executor is busy" : null;
+  const refusal: { message: string; code: WorkerRefusal } | null =
+   stale ? { message: "Worker generation is stale", code: "policy" } :
+   expired ? { message: "Worker request expired", code: "expired" } :
+   busy ? { message: "Worker executor is busy", code: "busy" } : null;
   db.query("INSERT INTO passes(job,digest,scope,generation,state) VALUES(?,?,?,?,?)")
-   .run(request.jobId, digest, scope, request.generation, reason ? "refused" : "active");
-  if (!reason) return null;
-  const code = stale ? "policy" : expired ? "expired" : "busy";
-  rememberRefusal(db, request, code);
-  return new WorkerNotLaunched(reason, undefined, code);
+   .run(request.jobId, digest, scope, request.generation, refusal ? "refused" : "active");
+  if (!refusal) return null;
+  rememberRefusal(db, request, refusal.code);
+  return new WorkerNotLaunched(refusal.message, undefined, refusal.code);
  }).immediate();
  if (outcome instanceof WorkerNotLaunched) throw outcome;
  return outcome;

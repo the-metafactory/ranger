@@ -102,8 +102,12 @@ export async function reservePlacement(root: string, input: WorkerRequest, place
  const request = WorkerRequestSchema.parse(input);
  if (request.requiresSharedSlot) return false;
  return write(root, db => {
-  const pool = db.query(`SELECT 1 FROM placement_admissions AS a JOIN placements AS p ON p.request=a.request
-   WHERE p.job IS NOT NULL AND (p.status='pending' OR (p.scope=? AND p.generation=?)) LIMIT 1`).get(request.scopeId, request.generation);
+  const outstanding = db.query(`SELECT 1 FROM pending
+   CROSS JOIN placements AS p ON p.job=pending.job
+   CROSS JOIN placement_admissions AS a ON a.request=p.request LIMIT 1`).get();
+  if (outstanding) return false;
+  const pool = db.query(`SELECT 1 FROM placements AS p JOIN placement_admissions AS a ON a.request=p.request
+   WHERE p.scope=? AND p.generation=? AND p.job IS NOT NULL LIMIT 1`).get(request.scopeId, request.generation);
   return !pool && reserve(db, request, placement) === true;
  });
 }
@@ -334,12 +338,14 @@ export const PlacementSampleSchema = z.object({
 }).strict();
 
 export const PlacementCandidateSchema = z.object({
+ deadlineMs: stamp.optional(),
  executorId: NameSchema, hostId: NameSchema, endpointDigest: Sha256Schema, handle: PlacementHandleSchema, alias: target.shape.alias.unwrap(),
  repository: RepositoryIdSchema, manualOnly: z.boolean(), excluded: z.boolean(), sample: PlacementSampleSchema.optional(),
 }).strict();
 export type PlacementCandidate = z.infer<typeof PlacementCandidateSchema>;
 
 interface AdmissionOptions {
+ saveRequest?: (request: WorkerRequest) => undefined;
  attemptId: string;
  sessionId: string;
  target?: string;
@@ -374,12 +380,10 @@ function ineligible(
  return undefined;
 }
 
-export async function admitPlacement(root: string, input: Omit<WorkerRequest, "executorId">, options: AdmissionOptions): Promise<Admission> {
+function rankCandidates(options: AdmissionOptions) {
  const { prefer, exclude } = options;
- const attemptId = token.parse(options.attemptId);
- const sessionId = token.parse(options.sessionId);
  const requested = PlacementIntentSchema.parse({ target: options.target ?? PlacementHandleSchema.parse(options.defaultTarget), prefer, exclude });
- const mode = options.target === undefined ? "default" : requested.target === "auto" ? "auto" : "named";
+ const mode: PlacementRecord["mode"] = options.target === undefined ? "default" : requested.target === "auto" ? "auto" : "named";
  const candidates = z.array(PlacementCandidateSchema).min(1).max(2).parse(options.candidates);
  for (const key of ["handle", "executorId", "hostId"] as const) {
   if (new Set(candidates.map(item => item[key])).size !== candidates.length) throw Error("Duplicate placement candidate");
@@ -390,6 +394,13 @@ export async function admitPlacement(root: string, input: Omit<WorkerRequest, "e
  };
  const ranked = candidates.filter(item => mode === "auto" || requested.target === item.handle)
   .sort((a, b) => priority(a) - priority(b) || (a.executorId < b.executorId ? -1 : 1));
+ return { mode, requested, candidates, ranked };
+}
+
+export async function admitPlacement(root: string, input: Omit<WorkerRequest, "executorId">, options: AdmissionOptions): Promise<Admission> {
+ const attemptId = token.parse(options.attemptId);
+ const sessionId = token.parse(options.sessionId);
+ const { mode, requested, candidates, ranked } = rankCandidates(options);
  const template = WorkerRequestSchema.parse({ ...input, executorId: candidates[0].executorId });
  const { jobId: requestId, generation, repository, scopeId } = template;
  const intentHash = workerBundleDigest(Buffer.from(JSON.stringify([mode, requested])));
@@ -421,7 +432,8 @@ export async function admitPlacement(root: string, input: Omit<WorkerRequest, "e
   for (const item of ranked) {
    const { executorId, alias, hostId, sample } = item;
    if (prior?.generation === generation && prior.executorId !== executorId) continue;
-   const reason = ineligible(item, template, mode, requested.exclude ?? [], Date.now());
+   const deadlineMs = Math.min(template.deadlineMs, item.deadlineMs ?? Infinity);
+   const reason = ineligible(item, { repository, deadlineMs }, mode, requested.exclude ?? [], Date.now());
    const busy = occupied.length >= 2 || occupied.some(other => !other.host || other.host === hostId || other.executor === executorId);
    if (!sample || reason || busy) {
     rejected.push({ executorId, alias, decision: "refused", reason: reason ?? "busy" });
@@ -429,7 +441,7 @@ export async function admitPlacement(root: string, input: Omit<WorkerRequest, "e
    }
    const { observedAt } = sample;
    const validUntil = Math.min(sample.validUntil, observedAt + PLACEMENT_MAX_AGE_MS);
-   const request = WorkerRequestSchema.parse({ ...template, executorId, requiresSharedSlot: true, capacityObservedAt: observedAt, capacityValidUntil: validUntil });
+   const request = WorkerRequestSchema.parse({ ...template, executorId, deadlineMs, requiresSharedSlot: true, capacityObservedAt: observedAt, capacityValidUntil: validUntil });
    const selected = { executorId, alias, observedAt, validUntil, decision: "selected" } as const;
    const result = reserve(db, request, { attemptId, sessionId, mode, targets: [...rejected, selected] });
    if (!result) return { kind: "conflict" };
@@ -437,6 +449,7 @@ export async function admitPlacement(root: string, input: Omit<WorkerRequest, "e
     rejected.push({ executorId, alias, decision: "refused", reason: result });
     continue;
    }
+   options.saveRequest?.(request);
    remember(item);
    return { kind: "reserved", request, validUntil };
   }

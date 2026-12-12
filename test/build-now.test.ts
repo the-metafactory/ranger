@@ -559,6 +559,12 @@ describe("approved worker placement", () => {
   expect(() => config({ ...workerBackend, kind: "container" })).toThrow("SSH");
  });
 
+ test("ordinary prose mentioning ranger-placement-v1 needs no placement", async () => {
+  const r = rig();
+  const readFrontier = async () => ({ frontier: [{ ...entry("10", "task"), body: "Document ranger-placement-v1." }] });
+  expect((await buildNow("10", r.ctx({ readFrontier }))).nodeId).toBe("10");
+ });
+
  test("a placed brief stays held after approval until the matching start", async () => {
   const r = rig();
   const digest = new Bun.CryptoHasher("sha256").update(JSON.stringify(placement)).digest("hex");

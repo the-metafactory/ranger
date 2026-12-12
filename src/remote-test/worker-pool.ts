@@ -53,8 +53,9 @@ export function endpointDigest({ target, remoteCli, remoteConfig }: WorkerSshTar
  return workerBundleDigest(Buffer.from(JSON.stringify([target, remoteCli, remoteConfig])));
 }
 
-export function poolCandidates(pool: WorkerPool): Promise<PlacementCandidate[]> {
+export function poolCandidates(pool: WorkerPool, startedAt: number): Promise<PlacementCandidate[]> {
  return Promise.all(pool.targets.map(async item => ({
+  deadlineMs: startedAt + item.endpoint.timeoutSeconds * 1000,
   endpointDigest: endpointDigest(item.endpoint), executorId: item.endpoint.executorId, repository: item.endpoint.repository, hostId: item.hostId,
   alias: item.alias, handle: item.handle, manualOnly: item.manualOnly, excluded: pool.exclude.includes(item.handle),
   sample: await capacity(item),
