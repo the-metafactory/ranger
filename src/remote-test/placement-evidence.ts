@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
-import { advancePlacement, placementProgress, type PlacementOwner, type PlacementRecord } from "./placement.ts";
+import { advancePlacement, listPlacementObservations, type PlacementProgress, type PlacementOwner, type PlacementRecord } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
 import { workerBundleDigest, workerRequestDigest } from "./worker-ledger.ts";
 import { WorkerPassReceiptSchema, type WorkerPassReceipt } from "./worker-pass-receipt.ts";
@@ -22,15 +23,21 @@ export function receiptProof(receipt: WorkerPassReceipt) {
  };
 }
 
-export async function placementEvidence(root: string, record: PlacementRecord): Promise<PlacementEvidence> {
- const progress = await placementProgress(root, record);
+export async function placementEvidence(root: string, record: PlacementRecord, progress?: PlacementProgress | null): Promise<PlacementEvidence> {
+ if (progress === undefined) {
+  const batch = await listPlacementObservations(root, [record]);
+  progress = batch?.find(entry => isDeepStrictEqual(entry.record, record))?.progress ?? null;
+ }
  if (record.status === "pending" && progress?.stage === "disconnected") return { receipt: "unknown", disconnected: true };
  if (record.status !== "receipt" || !progress || !record.jobId) return { receipt: "unknown" };
  const invalid = { receipt: "invalid" } as const;
  const path = join(root, record.jobId);
  try {
-  const request = WorkerRequestSchema.safeParse(await readSavedWorkerEvidence(path + ".request.json"));
-  const receipt = WorkerPassReceiptSchema.safeParse(await readSavedWorkerEvidence(path + ".receipt.json"));
+  const [header, reply] = await Promise.all([
+   readSavedWorkerEvidence(path + ".request.json"), readSavedWorkerEvidence(path + ".receipt.json"),
+  ]);
+  const request = WorkerRequestSchema.safeParse(header);
+  const receipt = WorkerPassReceiptSchema.safeParse(reply);
   if (!request.success || !receipt.success) return invalid;
   const job = request.data;
   const pass = receipt.data;

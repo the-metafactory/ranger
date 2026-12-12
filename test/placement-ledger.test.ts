@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listPlacementObservations, listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
+import { listPlacementObservations, listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, markDisconnected, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
 import { openWorkerDatabase, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
 
@@ -179,7 +179,7 @@ test("dashboard reads the latest decision per authorized scope, including a refu
  expect(await listPlacementObservations(root, scopes)).toBeUndefined();
  await recordPlacementRefusal(root, { ...scope, requestId: "declined", mode: "default",
   targets: [{ executorId: "worker", decision: "refused", reason: "policy" }] });
- expect((await listPlacementObservations(root, scopes))?.map(r => r.requestId)).toEqual(["declined"]);
+ expect((await listPlacementObservations(root, scopes))?.map(({ record }) => record.requestId)).toEqual(["declined"]);
  for (let i = 0; i < 129; i++) {
   await recordPlacementRefusal(root, { ...scope, requestId: randomUUID(), mode: "default",
    targets: [{ executorId: "worker", decision: "refused", reason: "policy" }] });
@@ -190,7 +190,7 @@ test("dashboard reads the latest decision per authorized scope, including a refu
   await releasePlacement(root, job, "receipt");
  }
  const read = await listPlacementObservations(root, scopes);
- expect(read?.map(r => r.requestId)).toEqual([jobs[2].jobId]);
+ expect(read?.map(({ record }) => record.requestId)).toEqual([jobs[2].jobId]);
  expect(await listPlacementObservations(root, [{ ...scope, repository: "github:github.com/another/project" }])).toEqual([]);
 });
 
@@ -202,7 +202,7 @@ test("a late refusal cannot hide an unresolved assignment or advance generation 
   ...scope, requestId, generation, mode: "default", targets: [{ executorId: "worker", decision: "refused", reason: "policy" }],
  });
  const read = async (generation?: number) =>
-  (await listPlacementObservations(root, [{ ...scope, generation }]))?.map(r => r.requestId);
+  (await listPlacementObservations(root, [{ ...scope, generation }]))?.map(({ record }) => record.requestId);
  await decide("old", scope.generation - 1);
  expect(await read(scope.generation)).toEqual([job.jobId]);
  expect(await read()).toEqual([]);
@@ -213,4 +213,36 @@ test("a late refusal cannot hide an unresolved assignment or advance generation 
  await decide("newer", scope.generation + 1);
  expect(await read(scope.generation)).toEqual([job.jobId, "current"]);
  expect(await read(scope.generation + 1)).toEqual(["newer"]);
+});
+
+test("a retry without a decision cannot resurrect a generationless refusal superseded by an assignment", async () => {
+ const root = await setup();
+ const { repository, scopeId, generation } = scope;
+ await recordPlacementRefusal(root, { repository, scopeId, requestId: "superseded", mode: "default",
+  targets: [{ executorId: "worker", decision: "refused", reason: "policy" }] });
+ const accepted = request();
+ expect(await reservePlacement(root, accepted, identity)).toBe(true);
+ expect(await releasePlacement(root, accepted, "receipt")).toBe(true);
+ expect(await listPlacementObservations(root, [{ ...scope, generation: generation + 1 }])).toEqual([]);
+ expect(await listPlacementObservations(root, [{ repository, scopeId }])).toEqual([]);
+});
+
+test("the authorized batch carries only matching progress and still reads a ledger predating progress", async () => {
+ const root = await setup();
+ const first = request();
+ const next = { ...request(), scopeId: "sha256:" + "c".repeat(64) };
+ for (const job of [first, next]) {
+  await reservePlacement(root, job);
+  await markDisconnected(root, job);
+ }
+ const batch = () => listPlacementObservations(root, [first, next]);
+ const captured = await batch();
+ expect(captured?.map(row => row.progress?.stage)).toEqual(["disconnected", "disconnected"]);
+ const db = await openWorkerDatabase(root, database);
+ try {
+  db.query("UPDATE placement_progress SET digest=? WHERE job=?").run(first.sourceDigest, first.jobId);
+  expect((await batch())?.map(row => row.progress?.stage)).toEqual([undefined, "disconnected"]);
+  db.run("DROP TABLE placement_progress");
+  expect((await batch())?.map(row => row.progress)).toEqual([null, null]);
+ } finally { db.close(); }
 });

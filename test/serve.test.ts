@@ -1,5 +1,8 @@
+import { loadConfig } from "../src/config.ts";
+import { recordPlacementRefusal } from "../src/remote-test/placement.ts";
+import { workerScopeId } from "../src/remote-test/worker-ledger.ts";
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { FrontierEntry } from "../src/graph.ts";
@@ -261,7 +264,7 @@ describe("#37 — the state the dashboard shows", () => {
   expect(page).toContain('act("merge", n, { sha: merge.headSha })');
  });
 
- test("serve imports no graph write, directly or through another module", () => {
+ test("serve imports no graph write, directly or through another module", async () => {
   const seen = new Set<string>();
   const src = join(import.meta.dir, "..", "src");
   const visit = (file: string) => {
@@ -286,12 +289,26 @@ describe("#37 — the state the dashboard shows", () => {
    "remote-test/worker-pass-receipt.ts",
   ]);
   expect(local.filter(f => !evidenceModules.has(f) && /graph-write|walk|sweep|worker|implement/.test(f))).toEqual([]);
-  const placement = readFileSync(join(src, "serve-placement.ts"), "utf8");
-  expect(placement.match(/^import .*from "\.\/remote-test\/.*";$/gm)).toEqual([
-   'import { listPlacementObservations } from "./remote-test/placement.ts";',
-   'import { placementEvidence } from "./remote-test/placement-evidence.ts";',
-   'import { workerScopeId } from "./remote-test/worker-ledger.ts";',
-  ]);
+  const ts = await import("typescript");
+  const file = join(src, "serve-placement.ts");
+  const placement = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+  const imports = new Set<string>();
+  for (const statement of placement.statements) {
+   if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+   const path = statement.moduleSpecifier.text;
+   if (!path.startsWith("./remote-test/")) continue;
+   const clause = statement.importClause;
+   const bindings = clause?.namedBindings;
+   if (clause?.name || !bindings || !ts.isNamedImports(bindings) || !bindings.elements.length) {
+    throw Error(`Expected named imports from ${path}`);
+   }
+   for (const binding of bindings.elements) imports.add(`${path}#${(binding.propertyName ?? binding.name).text}`);
+  }
+  expect(imports).toEqual(new Set([
+   "./remote-test/placement.ts#listPlacementObservations",
+   "./remote-test/placement-evidence.ts#placementEvidence",
+   "./remote-test/worker-ledger.ts#workerScopeId",
+  ]));
  });
 
  test("an earlier map's implement claim takes the lane for a later map in the same tick", () => {
@@ -696,7 +713,7 @@ describe("#37 — the launch endpoint refuses", () => {
 describe("node #58 — the Build now endpoint", () => {
  const PORT = 7311;
  const TOKEN = "t".repeat(48);
- const setup = (getState: () => ReturnType<typeof assembleState> = () => assembleState(inputs())) => {
+ const setup = (getState: Parameters<typeof createHandler>[0]["getState"] = () => assembleState(inputs())) => {
   const built: { argv: string[]; env: Record<string, string> }[] = [];
   const launched: string[][] = [];
   const handler = createHandler({
@@ -719,15 +736,32 @@ describe("node #58 — the Build now endpoint", () => {
   });
   return { handler, built, launched };
  };
- test("the dashboard HTTP reader carries the placement extension without invoking a launch", async () => {
-  const state = assembleState(inputs());
-  const placement = { version: 1 as const, generatedAt: state.generatedAt, observations: [] };
-  const { handler, launched, built } = setup(() => ({ ...state, placement }));
-  const response = await handler(new Request("http://127.0.0.1:7311/api/state"));
-  expect(response.status).toBe(200);
-  expect(await response.json()).toMatchObject({ placement, current: state.current });
-  expect(launched).toEqual([]);
-  expect(built).toEqual([]);
+ test("the dashboard HTTP reader projects a refusal from the coordinator ledger without launching", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dashboard-http-"));
+  try {
+   const path = join(dir, "fixture.yaml");
+   const journalPath = join(dir, "state.sqlite");
+   const workerBackend = { kind: "ssh", stateRoot: dir, configFile: join(dir, "backend.json") };
+   writeFileSync(path, JSON.stringify({ maps: [{ repo: REPO, root: 1, nodes: ["7"], walk: "full", workerBackend }], state: { journalPath } }));
+   const { config } = loadConfig(path, {});
+   const maps = servedMaps(config);
+   new Journal(journalPath).close();
+   const reader = new ServeReader(config, maps, journalPath);
+   const repository = "github:github.com/" + REPO;
+   await recordPlacementRefusal(dir, {
+    requestId: "example", repository, scopeId: workerScopeId(repository, 1, "7"), mode: "default",
+    targets: [{ executorId: "fixture", decision: "refused", reason: "policy" }],
+   });
+   const { handler, launched, built } = setup(capture => stateFromJournal(config, maps, reader, new Date(), undefined, capture));
+   const response = await handler(new Request("http://127.0.0.1:7311/api/state"));
+   expect(response.status).toBe(200);
+   expect(await response.json()).toMatchObject({
+    liveWorkVersion: 1, current: [],
+    placement: { version: 1, observations: [{ state: "refused", targets: [{ reason: "policy" }] }] },
+   });
+   expect(launched).toEqual([]);
+   expect(built).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
  });
  const post = (body: unknown, headers: Record<string, string> = {}) =>
   new Request(`http://127.0.0.1:${PORT}/api/build-now`, {

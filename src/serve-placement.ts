@@ -65,6 +65,7 @@ function authorizedScopes({ maps, workers, reports, now, frontierMaxAgeMs }: Sou
 }
 
 const timeoutMs = 120;
+const concurrentValidations = 4;
 
 async function observations(input: Source): Promise<PlacementObservation[] | undefined> {
  const deadline = performance.now() + timeoutMs;
@@ -77,19 +78,24 @@ async function observations(input: Source): Promise<PlacementObservation[] | und
   if (!scopes.size || performance.now() >= deadline) return;
   const records = await listPlacementObservations(root, [...scopes.values()]);
   if (!records || records.length + results.length > 128) return;
-  for (const record of records) {
+  for (let i = 0; i < records.length; i += concurrentValidations) {
    if (performance.now() >= deadline) return;
-   const scope = scopes.get(record.scopeId);
-   if (scope?.repository !== record.repository) return;
-   const worker = scope.worker;
-   if (record.generation !== undefined && worker?.generation !== record.generation) continue;
-   const identity = worker && identities?.get(worker);
-   if (record.jobId && (!identity || identity.attemptId !== record.attemptId)) return;
-   const evidence = record.jobId && identity?.sessionId === record.sessionId
-    ? await placementEvidence(root, record) : { receipt: "unknown" as const };
-   const result = projectPlacement({ record, evidence, worker, identity, now: input.now });
-   if (!result) return;
-   results.push(result);
+   const batch = records.slice(i, i + concurrentValidations);
+   const projected = await Promise.all(batch.map(async ({ record, progress }) => {
+    const scope = scopes.get(record.scopeId);
+    if (scope?.repository !== record.repository) return;
+    const worker = scope.worker;
+    if (record.generation !== undefined && worker?.generation !== record.generation) return;
+    const identity = worker && identities?.get(worker);
+    if (record.jobId && (!identity || identity.attemptId !== record.attemptId)) return;
+    const evidence = record.jobId && identity?.sessionId === record.sessionId
+     ? await placementEvidence(root, record, progress) : { receipt: "unknown" as const };
+    return projectPlacement({ record, evidence, worker, identity, now: input.now });
+   }));
+   for (const result of projected) {
+    if (!result) return;
+    results.push(result);
+   }
   }
  }
  return performance.now() < deadline ? results : undefined;

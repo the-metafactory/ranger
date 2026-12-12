@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { privateDirectory } from "./artifacts.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
@@ -231,45 +230,52 @@ export async function lookupJobPlacement(root: string, jobId: string): Promise<P
 type PlacementScope = Pick<PlacementRecord, "repository" | "scopeId" | "generation">;
 export type PlacementOwner = Required<Pick<PlacementRecord, "repository" | "scopeId" | "generation" | "attemptId" | "sessionId">>;
 
-export function listPlacementObservations(root: string, scopes: readonly PlacementScope[]): Promise<PlacementRecord[] | undefined> {
- const pairs = scopes.map(({ repository, scopeId, generation }) =>
-  [RepositoryIdSchema.parse(repository), Sha256Schema.parse(scopeId), stamp.optional().parse(generation)]);
- return readLedger(root, undefined, db => {
-  if (!hasTable(db, "placements")) return undefined;
-  const rows = db.query<StoredPlacement, [string]>(`WITH requested(repository,scope,generation) AS (
-   SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)
-  )
-  SELECT sequence,decision,status FROM placements WHERE sequence IN (
-   SELECT (SELECT max(p.sequence) FROM placements AS p WHERE p.repository=r.repository AND p.scope=r.scope
-    AND (p.generation IS NULL OR p.generation=r.generation)) FROM requested AS r
-   UNION
-   SELECT p.sequence FROM requested AS r JOIN pending AS outstanding ON outstanding.scope=r.scope
-    JOIN placements AS p ON p.job=outstanding.job AND p.scope=r.scope AND p.repository=r.repository
-    AND p.generation=r.generation AND p.status='pending'
-  ) ORDER BY sequence LIMIT 129`).all(JSON.stringify(pairs));
-  if (rows.length > 128) throw Error("Placement observation limit exceeded");
-  return rows.map(parsePlacement);
- }, 0);
-}
-
-interface Progress {
+export interface PlacementProgress {
  stage: "disconnected" | "receipt" | "adopted" | "verified";
  receipt: string | null;
  revision: string | null;
 }
 
-function latest(db: Database, scopeId: string) {
- return history(db, "sequence=(SELECT max(sequence) FROM placements WHERE scope=? AND job IS NOT NULL)", scopeId).at(0);
+interface PlacementObservation {
+ record: PlacementRecord;
+ progress: PlacementProgress | null;
 }
 
-export function placementProgress(root: string, record: PlacementRecord) {
+type ObservationRow = StoredPlacement & Omit<PlacementProgress, "stage"> & { stage: PlacementProgress["stage"] | null };
+
+export function listPlacementObservations(root: string, scopes: readonly PlacementScope[]): Promise<PlacementObservation[] | undefined> {
+ const pairs = scopes.map(({ repository, scopeId, generation }) =>
+  [RepositoryIdSchema.parse(repository), Sha256Schema.parse(scopeId), stamp.optional().parse(generation)]);
  return readLedger(root, undefined, db => {
-  if (!record.jobId || !record.requestDigest || !hasTable(db, "placement_progress")) return undefined;
-  const current = latest(db, record.scopeId);
-  if (!isDeepStrictEqual(current, record)) return undefined;
-  return db.query<Progress, [string, string]>("SELECT stage,receipt,revision FROM placement_progress WHERE job=? AND digest=?")
-   .get(record.jobId, record.requestDigest) ?? undefined;
+  if (!hasTable(db, "placements")) return undefined;
+  const progress = hasTable(db, "placement_progress") ? "placement_progress"
+   : "(SELECT NULL AS job,NULL AS digest,NULL AS stage,NULL AS receipt,NULL AS revision WHERE 0)";
+  const rows = db.query<ObservationRow, [string]>(`WITH requested(repository,scope,generation) AS (
+   SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)
+  )
+  SELECT p.sequence,p.decision,p.status,g.stage,g.receipt,g.revision FROM placements AS p
+  LEFT JOIN ${progress} AS g ON p.job=g.job AND g.digest=json_extract(p.decision,'$.requestDigest')
+   AND p.sequence=(SELECT max(sequence) FROM placements WHERE scope=p.scope AND job IS NOT NULL)
+  WHERE p.sequence IN (
+   SELECT (SELECT max(d.sequence) FROM placements AS d WHERE d.repository=r.repository AND d.scope=r.scope
+    AND (d.generation=r.generation OR (d.generation IS NULL AND NOT EXISTS (
+     SELECT 1 FROM placements AS newer WHERE newer.scope=d.scope AND newer.job IS NOT NULL AND newer.sequence>d.sequence
+    )))) FROM requested AS r
+   UNION
+   SELECT p.sequence FROM requested AS r JOIN pending AS outstanding ON outstanding.scope=r.scope
+    JOIN placements AS p ON p.job=outstanding.job AND p.scope=r.scope AND p.repository=r.repository
+    AND p.generation=r.generation AND p.status='pending'
+  ) ORDER BY p.sequence LIMIT 129`).all(JSON.stringify(pairs));
+  if (rows.length > 128) throw Error("Placement observation limit exceeded");
+  return rows.map(row => ({
+   record: parsePlacement(row),
+   progress: row.stage === null ? null : { stage: row.stage, receipt: row.receipt, revision: row.revision },
+  }));
  }, 0);
+}
+
+function latest(db: Database, scopeId: string) {
+ return history(db, "sequence=(SELECT max(sequence) FROM placements WHERE scope=? AND job IS NOT NULL)", scopeId).at(0);
 }
 
 export function markDisconnected(root: string, request: WorkerRequest) {

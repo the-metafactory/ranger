@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { frontierCacheKey } from "../src/frontier-cache.ts";
 import { Journal } from "../src/journal.ts";
-import { recordPlacementRefusal, releasePlacement, reservePlacement } from "../src/remote-test/placement.ts";
+import * as ledger from "../src/remote-test/placement.ts";
+import * as evidence from "../src/remote-test/placement-evidence.ts";
+import { markDisconnected, recordPlacementRefusal, releasePlacement, reservePlacement } from "../src/remote-test/placement.ts";
 import { openWorkerDatabase, workerScopeId } from "../src/remote-test/worker-ledger.ts";
 import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
 import { ServeReader, servedMaps, stateFromJournal } from "../src/serve.ts";
@@ -14,7 +16,6 @@ import { dashboardWithPlacement } from "../src/serve-placement.ts";
 
 const repo = "example/project";
 const repository = "github:github.com/example/project";
-const scopeId = workerScopeId(repository, 1, "7");
 const disposals: (() => void)[] = [];
 afterEach(() => {
  for (const dispose of disposals.splice(0)) dispose();
@@ -35,10 +36,11 @@ function fixture() {
  const journal = new Journal(journalPath);
  disposals.push(() => { journal.close(); rmSync(root, { recursive: true }); });
  const state = () => dashboardWithPlacement(capture => stateFromJournal(config, maps, reader, new Date(), undefined, capture));
- const start = () => {
-  journal.insertWorker({ repo, nodeId: "7", root: 1, status: "parked" });
-  const generation = journal.reserveWorker(journal.getWorker("7", repo)!)!;
-  const worker = journal.getWorker("7", repo)!;
+ const start = (nodeId = "7") => {
+  const scopeId = workerScopeId(repository, 1, nodeId);
+  journal.insertWorker({ repo, nodeId, root: 1, status: "parked" });
+  const generation = journal.reserveWorker(journal.getWorker(nodeId, repo)!)!;
+  const worker = journal.getWorker(nodeId, repo)!;
   const { attemptId, sessionId } = journal.liveWorkFactsFor([worker])!.get(worker)!;
   const request: WorkerRequest = {
    version: 1, jobId: randomUUID(), generation, scopeId, repository, executorId: "fixture",
@@ -165,4 +167,37 @@ test("a later stale refusal cannot displace the authorized current assignment", 
  const result = await state();
  expect(result.placement?.observations).toHaveLength(1);
  expect(result.placement?.observations[0]).toMatchObject(identity);
+});
+
+test("a full placement reading passes batched progress to at most four concurrent validators", async () => {
+ const { config, root, start, state } = fixture();
+ const nodes = Array.from({ length: 128 }, (_, i) => String(100 + i));
+ config.maps[0].nodes = nodes;
+ const attempts: string[] = [];
+ for (const nodeId of nodes) {
+  const { request, identity } = start(nodeId);
+  expect(await reservePlacement(root, request, identity)).toBe(true);
+  if (attempts.length < 4) expect(await markDisconnected(root, request)).toBe(true);
+  attempts.push(identity.attemptId);
+ }
+ const reads = spyOn(ledger, "listPlacementObservations");
+ const validate = evidence.placementEvidence;
+ let active = 0;
+ let peak = 0;
+ const calls = spyOn(evidence, "placementEvidence").mockImplementation(async (...args) => {
+  peak = Math.max(peak, ++active);
+  try {
+   return await validate(...args);
+  } finally { active--; }
+ });
+ try {
+  const result = await state();
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(4);
+  expect(calls).toHaveBeenCalledTimes(128);
+  expect(calls.mock.calls.every(args => args[2] !== undefined)).toBe(true);
+  expect(result.placement?.observations.filter(o => o.state === "disconnected")).toHaveLength(4);
+  expect(result.placement?.observations.map(o => o.attemptId)).toEqual(attempts);
+ } finally { calls.mockRestore(); reads.mockRestore(); }
 });
