@@ -1,0 +1,93 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { acquireCapacity } from "../src/remote-test/capacity.ts";
+import { place, type Report } from "./placement-reservation.ts";
+
+let root: string, a: Report, b: Report;
+beforeEach(async () => {
+ root = await realpath(await mkdtemp(join(tmpdir(), "placement-")));
+ const machine = async (id: string) => ({ id, directory: await mkdtemp(join(root, id)), freshUntil: 30 });
+ [a, b] = await Promise.all([machine("a"), machine("b")]);
+});
+afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+test("a named and an automatic request race for a single slot and the loser sees busy", async () => {
+ const outcomes = await Promise.all([
+  place(root, [a], { attempt: "named", target: "a" }),
+  place(root, [a], { attempt: "automatic", target: "auto" }),
+ ]);
+ const winner = outcomes.find(result => result.kind === "reserved");
+ if (!winner) throw Error("missing winner");
+ expect(winner.id).toBe("a");
+ expect(outcomes.find(result => result.kind === "refused")).toEqual({ kind: "refused", reasons: ["a: busy"] });
+ await winner.release();
+ expect((await place(root, [a], { attempt: "next", target: "a" })).kind).toBe("reserved");
+});
+
+test("two automatic callers with the same preferred candidate split across two slots", async () => {
+ const results = await Promise.all(["left", "right"].map(attempt => place(root, [a, b], { attempt, target: "auto", prefer: "b" })));
+ expect(results.map(r => r.kind === "reserved" && r.id).sort()).toEqual(["a", "b"]);
+ const named = await place(root, [a, b], { attempt: "named", target: "b" });
+ expect(named).toEqual({ kind: "refused", reasons: ["b: busy"] });
+});
+
+test("expired observation and expired request cannot launch or displace an active owner", async () => {
+ const request = { attempt: "one", target: "a" };
+ const winner = await place(root, [a], request, () => 9, 10);
+ if (winner.kind !== "reserved") throw Error("missing winner");
+ expect(await place(root, [a, b], { ...request, attempt: "late" }, () => 10, 10)).toEqual({ kind: "refused", reasons: ["expired"] });
+ expect(await place(root, [a, b], { ...request, attempt: "other" }, () => 11)).toEqual({ kind: "refused", reasons: ["a: busy"] });
+ await winner.release();
+ expect(await place(root, [a, b], { ...request, attempt: "stale" }, () => 30)).toEqual({ kind: "refused", reasons: ["a: stale"] });
+});
+
+test("exclusions win and a manual target requires an explicit request", async () => {
+ const manual = { ...b, manual: true };
+ const auto = { attempt: "auto", target: "auto", exclude: ["a"], prefer: "b" };
+ expect(await place(root, [a, manual], auto)).toEqual({ kind: "refused", reasons: ["b: manual", "a: excluded"] });
+ expect(await place(root, [a, manual], { ...auto, target: "a" })).toEqual({ kind: "refused", reasons: ["a: excluded"] });
+ expect((await place(root, [a, manual], { ...auto, target: "b" })).kind).toBe("reserved");
+});
+
+test("executor-only slots cannot detect duplicate deliveries to different machines", async () => {
+ const slots = await Promise.all([a, b].map(report => acquireCapacity(report.directory)));
+ expect(slots.filter(Boolean)).toHaveLength(2);
+ await Promise.all(slots.map(slot => slot!.release()));
+});
+
+test("one durable binding makes cross-machine duplicates lookup-only even after release", async () => {
+ const request = { attempt: "same-generation", target: "auto" };
+ const results = await Promise.all([a, b].map(report => place(root, [report], request)));
+ const winner = results.find(result => result.kind === "reserved");
+ if (!winner) throw Error("missing winner");
+ const replay = { kind: "lookup", id: winner.id } as const;
+ expect(results.find(r => r.kind === "lookup")).toEqual(replay);
+ await winner.release();
+ expect(await place(root, [a, b], request)).toEqual(replay);
+ expect(await place(root, [a, b], { ...request, target: "b" })).toEqual({ kind: "refused", reasons: ["identity conflict"] });
+ for (const report of [a, b]) {
+  const available = await acquireCapacity(report.directory);
+  expect(available).not.toBeNull();
+  await available!.release();
+ }
+});
+
+test("a deadline crossed during reservation releases the unused slot without binding", async () => {
+ let tick = 9;
+ const result = await place(root, [a], { attempt: "boundary", target: "a" }, () => tick++, 10);
+ expect(result).toEqual({ kind: "refused", reasons: ["expired"] });
+ expect((await place(root, [a], { attempt: "next", target: "a" })).kind).toBe("reserved");
+});
+
+test("automatic selection breaks ties by ID and can prefer a different machine", async () => {
+ const preferred = await place(root, [a, b], { attempt: "preferred", target: "auto", prefer: "b" });
+ if (preferred.kind !== "reserved") throw Error("missing winner");
+ expect(preferred.id).toBe("b");
+ await preferred.release();
+ const stable = await place(root, [b, a], { attempt: "stable", target: "auto" });
+ if (stable.kind !== "reserved") throw Error("missing winner");
+ expect(stable.id).toBe("a");
+ await stable.release();
+});
