@@ -2,21 +2,12 @@ import { z } from "zod";
 import type { RangerConfig } from "../config.ts";
 import { codexModelArgs } from "../substrate.ts";
 import { bridgeModelBaseUrl } from "./worker-egress.ts";
-import { OpenAIProjectIdSchema } from "./worker-contract.ts";
+import { CodexProjectBudgetSchema, OpenAIProjectIdSchema } from "./project-budget.ts";
+
+export { CodexProjectBudgetSchema, type CodexProjectBudget } from "./project-budget.ts";
 
 export const CODEX_BRIDGE_ENV_KEY = "RANGER_CODEX_BRIDGE_KEY";
 export const CODEX_BRIDGE_PLACEHOLDER = "ranger-bridge-placeholder";
-
-export const CodexProjectBudgetSchema = z.object({
- projectId: OpenAIProjectIdSchema,
- hardLimitEnforced: z.boolean(),
- limitUsd: z.number().finite().nonnegative(),
- spentUsd: z.number().finite().nonnegative(),
- readAt: z.number().int().nonnegative().safe(),
- periodStart: z.number().int().nonnegative().safe(),
- resetsAt: z.number().int().nonnegative().safe(),
-}).strict();
-export type CodexProjectBudget = z.infer<typeof CodexProjectBudgetSchema>;
 
 export type CodexContainerEligibility =
  | { kind: "eligible"; projectId: string; remainingUsd: number; resetsAt: number }

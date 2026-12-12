@@ -278,7 +278,20 @@ describe("#37 — the state the dashboard shows", () => {
   // Node #54: the "Needs you" actions are walked too, and import no write either.
   expect(local).toContain("serve-parked.ts");
   // worker-log.ts only names a log file's path (ranger issue #229: the session prompt cites it); it reaches no graph.
-  expect(local.filter((f) => f !== "worker-log.ts" && /graph-write|walk|sweep|worker|implement/.test(f))).toEqual([]);
+  const evidenceModules = new Set([
+   "worker-log.ts",
+   "remote-test/worker-request.ts",
+   "remote-test/worker-contract.ts",
+   "remote-test/worker-ledger.ts",
+   "remote-test/worker-pass-receipt.ts",
+  ]);
+  expect(local.filter(f => !evidenceModules.has(f) && /graph-write|walk|sweep|worker|implement/.test(f))).toEqual([]);
+  const placement = readFileSync(join(src, "serve-placement.ts"), "utf8");
+  expect(placement.match(/^import .*from "\.\/remote-test\/.*";$/gm)).toEqual([
+   'import { listPlacementObservations } from "./remote-test/placement.ts";',
+   'import { placementEvidence } from "./remote-test/placement-evidence.ts";',
+   'import { workerScopeId } from "./remote-test/worker-ledger.ts";',
+  ]);
  });
 
  test("an earlier map's implement claim takes the lane for a later map in the same tick", () => {
@@ -706,6 +719,16 @@ describe("node #58 — the Build now endpoint", () => {
   });
   return { handler, built, launched };
  };
+ test("the dashboard HTTP reader carries the placement extension without invoking a launch", async () => {
+  const state = assembleState(inputs());
+  const placement = { version: 1 as const, generatedAt: state.generatedAt, observations: [] };
+  const { handler, launched, built } = setup(() => ({ ...state, placement }));
+  const response = await handler(new Request("http://127.0.0.1:7311/api/state"));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ placement, current: state.current });
+  expect(launched).toEqual([]);
+  expect(built).toEqual([]);
+ });
  const post = (body: unknown, headers: Record<string, string> = {}) =>
   new Request(`http://127.0.0.1:${PORT}/api/build-now`, {
    method: "POST",

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
+import { listPlacementObservations, listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
 import { openWorkerDatabase, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
 
@@ -171,4 +171,46 @@ test("older pages remain reachable through both exclusive sequence cursors", asy
   expect(older.map(record => record.sequence)).toEqual([1]);
   expect(await page(older[0].sequence)).toEqual([]);
  }
+});
+
+test("dashboard reads the latest decision per authorized scope, including a refusal without an attempt", async () => {
+ const root = await setup();
+ const scopes = [scope];
+ expect(await listPlacementObservations(root, scopes)).toBeUndefined();
+ await recordPlacementRefusal(root, { ...scope, requestId: "declined", mode: "default",
+  targets: [{ executorId: "worker", decision: "refused", reason: "policy" }] });
+ expect((await listPlacementObservations(root, scopes))?.map(r => r.requestId)).toEqual(["declined"]);
+ for (let i = 0; i < 129; i++) {
+  await recordPlacementRefusal(root, { ...scope, requestId: randomUUID(), mode: "default",
+   targets: [{ executorId: "worker", decision: "refused", reason: "policy" }] });
+ }
+ const jobs = [request(), request(), request()];
+ for (const job of jobs) {
+  await reservePlacement(root, job, job === jobs[2] ? { ...identity, sessionId: "another" } : identity);
+  await releasePlacement(root, job, "receipt");
+ }
+ const read = await listPlacementObservations(root, scopes);
+ expect(read?.map(r => r.requestId)).toEqual([jobs[2].jobId]);
+ expect(await listPlacementObservations(root, [{ ...scope, repository: "github:github.com/another/project" }])).toEqual([]);
+});
+
+test("a late refusal cannot hide an unresolved assignment or advance generation authority", async () => {
+ const root = await setup();
+ const job = request();
+ await reservePlacement(root, job, identity);
+ const decide = (requestId: string, generation?: number) => recordPlacementRefusal(root, {
+  ...scope, requestId, generation, mode: "default", targets: [{ executorId: "worker", decision: "refused", reason: "policy" }],
+ });
+ const read = async (generation?: number) =>
+  (await listPlacementObservations(root, [{ ...scope, generation }]))?.map(r => r.requestId);
+ await decide("old", scope.generation - 1);
+ expect(await read(scope.generation)).toEqual([job.jobId]);
+ expect(await read()).toEqual([]);
+ await decide("before-attempt");
+ expect(await read()).toEqual(["before-attempt"]);
+ expect(await read(scope.generation)).toEqual([job.jobId, "before-attempt"]);
+ await decide("current", scope.generation);
+ await decide("newer", scope.generation + 1);
+ expect(await read(scope.generation)).toEqual([job.jobId, "current"]);
+ expect(await read(scope.generation + 1)).toEqual(["newer"]);
 });

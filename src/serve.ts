@@ -1,3 +1,4 @@
+import { dashboardWithPlacement, type PlacementCapture, type PlacementSnapshot } from "./serve-placement.ts";
 import { withLiveWork, type LiveWorkFields } from "./serve-live-work.ts";
 import { activeRecovery, nodeRecoveryScope } from "./recovery.ts";
 import { decodeForgeKey, isGithubRepo, nodeKey } from "./forge-ref.ts";
@@ -341,6 +342,7 @@ export interface DashboardMap {
 
 export interface DashboardState {
  liveWorkVersion?: 1;
+ placement?: PlacementSnapshot;
  generatedAt: string;
  refreshing: boolean;
  refreshError: string | null;
@@ -810,7 +812,7 @@ function spawnLaunch(argv: string[], env: Record<string, string>): void {
 export interface HandlerContext {
  port: number;
  token: string;
- getState: () => DashboardState;
+ getState: (capture?: PlacementCapture) => DashboardState;
  onForeignMigration?: (error: ForeignMigrationError) => void;
  refresh: () => void;
  launch: (argv: string[], env: Record<string, string>) => void;
@@ -909,7 +911,7 @@ export function createHandler(ctx: HandlerContext): (req: Request) => Promise<Re
    });
   }
   if (req.method === "GET" && url.pathname === "/api/state") {
-   return json(200, ctx.getState());
+   return json(200, await dashboardWithPlacement(ctx.getState));
   }
   if (req.method !== "POST") return refuse(404, "not found");
 
@@ -2059,6 +2061,7 @@ export function stateFromJournal(
  reader: ServeReader,
  now = new Date(),
  hostLoad: HostLoad = realHostLoad,
+ capture?: PlacementCapture,
 ): DashboardState {
  const journal = Journal.openReadOnly(expandHome(config.state.journalPath), config.maps, config.workers.laneSlots, config.workers.jobSlots);
  try {
@@ -2196,7 +2199,11 @@ export function stateFromJournal(
   reader.want(
    state.current.filter((j) => j.title === null).map((j) => nodeKey(j.repo, j.nodeId)),
   );
-  return withLiveWork(state, journal, workers, config.maps, recovery);
+  const snapshot = withLiveWork(state, journal, workers, config.maps, recovery);
+  if (journal && state.refreshError === null && config.maps.some(map => map.workerBackend?.kind === "ssh")) {
+   capture?.({ maps: config.maps, workers, journal, reports, now: now.getTime(), frontierMaxAgeMs: config.budget.frontierMaxAgeMin * 60_000 });
+  }
+  return snapshot;
  } finally {
   journal?.close();
  }
@@ -2340,8 +2347,8 @@ export function startServe(opts: {
  const handler = createHandler({
   port,
   token,
-  getState: () => {
-   const state = stateFromJournal(opts.config, maps, reader);
+  getState: capture => {
+   const state = stateFromJournal(opts.config, maps, reader, new Date(), realHostLoad, capture);
    // A row that newly needs the principal gets its PR and labels read now,
    // not on the next timer.
    if (reader.hasUnreadDetails()) void reader.refreshDetails();
