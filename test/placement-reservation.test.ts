@@ -65,11 +65,28 @@ test("executor-only slots cannot detect duplicate deliveries to different machin
 
 test("one durable binding makes cross-machine duplicates lookup-only even after release", async () => {
  const request = { attempt: "same-generation", target: "auto" };
- const results = await Promise.all([a, b].map(report => place(root, [report], request)));
+ const bothHeld = Promise.withResolvers<boolean>();
+ const held = new Set<string>();
+ const acquire: typeof acquireCapacity = async directory => {
+  if (!directory) throw Error("Missing executor directory");
+  const slot = await acquireCapacity(directory);
+  if (!slot) throw Error("Independent executor already occupied");
+  held.add(directory);
+  if (held.size === 2) bothHeld.resolve(true);
+  await bothHeld.promise;
+  return slot;
+ };
+ const results = await Promise.all([a, b].map(report => place(root, [report], request, { acquire })));
+ expect(held).toEqual(new Set([a.directory, b.directory]));
  const winner = results.find(result => result.kind === "reserved");
  assertReserved(winner);
  const replay = { kind: "lookup", id: winner.id } as const;
  expect(results.find(r => r.kind === "lookup")).toEqual(replay);
+ const [owner, loser] = winner.id === a.id ? [a, b] : [b, a];
+ expect(await acquireCapacity(owner.directory)).toBeNull();
+ const released = await acquireCapacity(loser.directory);
+ expect(released).not.toBeNull();
+ await released!.release();
  await winner.release();
  expect(await place(root, [a, b], request)).toEqual(replay);
  expect(await place(root, [a, b], { ...request, target: "b" })).toEqual({ kind: "refused", reasons: ["identity conflict"] });
