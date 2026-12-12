@@ -9,6 +9,8 @@ import * as gitOps from "../src/git-ops.ts";
 import { GitSafetyError } from "../src/git-ops.ts";
 import { workerRunFor } from "../src/implement.ts";
 import type { SshRunner } from "../src/remote-test/ssh-client.ts";
+import { WorkerRequestSchema, type WorkerRequest } from "../src/remote-test/worker-request.ts";
+import { openWorkerDatabase, workerRequestDigest, validateRecordedPass, workerBundleDigest, type RecordedPass } from "../src/remote-test/worker-ledger.ts";
 import { serveWorker } from "../src/remote-test/worker-receiver.ts";
 import { createSshWorkerTransport, lookupSshWorkerPass } from "../src/remote-test/worker-ssh.ts";
 import { bundlePrerequisites, containerWorkerRun, createSourceBundle, verifyReturnBundle, type ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
@@ -195,7 +197,7 @@ describe("source bundle cache", () => {
 });
 
 describe("container worker run", () => {
- const transport = (work: (c: string) => void, code = 0): ContainerWorkerTransport & { saw: string[] } => {
+ const transport = (work: (c: string) => void | Promise<void>, code = 0): ContainerWorkerTransport & { saw: string[] } => {
   const saw: string[] = [];
   return {
    saw,
@@ -203,7 +205,7 @@ describe("container worker run", () => {
     const root = tmp();
     const c = container(root, sourceBundle);
     saw.push(git(c, ["ls-remote", sourceBundle]));
-    work(c);
+    await work(c);
     const workerHead = git(c, ["rev-parse", "HEAD"]);
     if (code === 0 && workerHead !== recordedBase) bundle(c, returnBundle, `${recordedBase}..HEAD`);
     return { code, stdout: code === 0 ? "ok" : "failed", stderr: "", workerHead };
@@ -226,7 +228,7 @@ describe("container worker run", () => {
    target: "worker@box", remoteCli: "/opt/ranger", remoteConfig: "/private/receiver.json",
   };
 
-  function peer(work: (cwd: string) => void, blockedReport?: string) {
+  function peer(work: (cwd: string) => void | Promise<void>, blockedReport?: string) {
    const s = scene();
    const config = { executorId: target.executorId, repository: target.repository, stateRoot: tmp(), configFile: "/private/worker.json" };
    const local = transport(work);
@@ -398,6 +400,174 @@ describe("container worker run", () => {
    expectCleanAt(f.s, f.s.recorded);
   });
 
+  function savedRequest(root: string) {
+   const files = readdirSync(root).filter(name => name.endsWith(".request.json"));
+   expect(files).toHaveLength(1);
+   return WorkerRequestSchema.parse(JSON.parse(readFileSync(join(root, files[0]), "utf8")));
+  }
+
+  function disconnected() {
+   const admitted = Promise.withResolvers<boolean>();
+   const resume = Promise.withResolvers<boolean>();
+   const f = peer(async c => {
+    admitted.resolve(true);
+    await resume.promise;
+    commit(c, "recovered");
+   });
+   const wire: Uint8Array[] = [];
+   const replay = () => f.serve((async function* () { yield* wire; })());
+   let terminal: ReturnType<typeof replay> | undefined;
+   const drop: SshRunner = async ({ input }) => {
+    for await (const chunk of input) wire.push(chunk);
+    terminal = replay();
+    await Promise.race([admitted.promise, terminal]);
+    return { code: 255, stdout: "" };
+   };
+   const disconnect = async () => {
+    await expect(f.run({ runner: drop })).rejects.toThrow("No verified worker result");
+    const request = savedRequest(f.context.stateRoot);
+    expect(request.sourceDigest).toBe(workerBundleDigest(Buffer.concat(wire.slice(1))));
+    return request;
+   };
+   const finish = async () => {
+    resume.resolve(true);
+    return terminal;
+   };
+   return { ...f, disconnect, replay, finish };
+  }
+
+  async function pending(root: string, scope: string) {
+   const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
+   try { return db.query("SELECT job, digest FROM pending WHERE scope=?").get(scope); }
+   finally { db.close(); }
+  }
+
+  function adoptRecovered(f: ReturnType<typeof peer>, journal: Journal, request: WorkerRequest, recovered: RecordedPass) {
+   const { receipt, bundle } = validateRecordedPass(request, recovered);
+   if (!bundle || receipt.code !== 0 || !receipt.workerHead) throw Error("Expected a successful changed pass");
+   const { s } = f;
+   const { generation, deadlineMs } = request;
+   expect(request).toMatchObject({
+    repository: target.repository, executorId: target.executorId, scopeId: f.context.scopeId,
+    base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+   });
+   return containerWorkerRun({
+    worktree: s.worktree, base: "main", recordedBase: s.recorded, fetchedBaseTip: s.a, author: bot,
+    guard: {
+     fence: action => journal.assertGeneration("7", "example/project", generation, action),
+     adopt: apply => journal.withGeneration("7", "example/project", generation, "apply recovered commits", apply),
+    },
+    transport: { async run({ returnBundle }) {
+     writeFileSync(returnBundle, bundle, { mode: 0o600, flag: "wx" });
+     return { code: receipt.code, workerHead: receipt.workerHead ?? undefined, deadlineMs, stdout: "", stderr: "" };
+    } },
+   })(request.prompt, { timeoutMs: 30000 });
+  }
+
+  test("ambiguous send with no delivery keeps the original scope reserved", async () => {
+   const f = peer(() => {});
+   const drop: SshRunner = async () => ({ code: 255, stdout: "" });
+   await expect(f.run({ runner: drop })).rejects.toThrow("No verified worker result");
+   const { jobId } = savedRequest(f.context.stateRoot);
+   await expect(lookupSshWorkerPass(target, f.context, jobId)).rejects.toThrow("unavailable");
+   await expect(f.run({ generation: 2 })).rejects.toThrow("unresolved submission");
+   expect(f.launches()).toBe(0);
+   expectCleanAt(f.s, f.s.recorded);
+  });
+
+  describe("disconnect before acknowledgement", () => {
+   test("only matching evidence releases the pending scope and duplicate delivery replays one result", async () => {
+    const f = disconnected();
+    try {
+     const request = await f.disconnect();
+     const lookup = () => lookupSshWorkerPass(target, f.context, request.jobId);
+     await expect(lookup()).rejects.toThrow("unavailable");
+     await expect(f.replay()).rejects.toThrow("active");
+     await expect(f.run({ generation: request.generation + 1 })).rejects.toThrow("unresolved submission");
+     expect(f.launches()).toBe(1);
+     const original = await f.finish();
+     if (!original?.receipt || !original.bundle) throw Error("Expected a terminal bundle");
+     await expect(lookupSshWorkerPass({ ...target, executorId: "elsewhere" }, f.context, request.jobId)).rejects.toThrow("identity mismatch");
+     const forged: SshRunner = async () => ({ code: 0, stdout: JSON.stringify({
+      ...original, receipt: { ...original.receipt, sourceDigest: "sha256:" + "0".repeat(64) },
+     }) });
+     await expect(lookupSshWorkerPass(target, { ...f.context, runner: forged }, request.jobId)).rejects.toThrow("mismatch: sourceDigest");
+     await expect(f.run()).rejects.toThrow("unresolved submission");
+     expect(await pending(f.context.stateRoot, request.scopeId)).toEqual({ job: request.jobId, digest: workerRequestDigest(request) });
+     const recovered = await lookup();
+     expect(await pending(f.context.stateRoot, request.scopeId)).toBeNull();
+     expect(recovered.receipt).toEqual(original.receipt);
+     expect(recovered.bundle?.toString("base64")).toBe(original.bundle);
+     expect(await f.replay()).toEqual(original);
+     expect(await lookup()).toEqual(recovered);
+     expectCleanAt(f.s, f.s.recorded);
+     expect(f.launches()).toBe(1);
+    } finally { await f.finish(); }
+   });
+
+   const repo = "example/project";
+   async function recoveredPass(cancelWhileActive = false) {
+    const f = disconnected();
+    const journal = new Journal(join(f.s.root, "recovery.sqlite"));
+    try {
+     journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
+     const generation = journal.beginGeneration("7", repo);
+     const request = await f.disconnect();
+     expect(request.generation).toBe(generation);
+     if (cancelWhileActive) expect(journal.requestStop("7", repo, generation, "cancel", new Date())).toBe(true);
+     await f.finish();
+     const recovered = await lookupSshWorkerPass(target, f.context, request.jobId);
+     const apply = () => adoptRecovered(f, journal, request, recovered);
+     return { ...f, journal, generation, request, recovered, apply };
+    } catch (error) {
+     journal.close();
+     await f.finish();
+     throw error;
+    }
+   }
+
+   test("a current recovered pass advances HEAD once", async () => {
+    const f = await recoveredPass();
+    try {
+     expect((await f.apply()).code).toBe(0);
+     expectCleanAt(f.s, f.recovered.receipt.workerHead!);
+     expect((await f.apply()).code).toBe(1);
+     expect(git(f.s.worktree, ["rev-list", "--count", f.s.recorded + "..HEAD"])).toBe("1");
+     expect(f.launches()).toBe(1);
+    } finally { f.journal.close(); }
+   });
+
+   test("a cancelled pass stays fenced after replacement", async () => {
+    const f = await recoveredPass(true);
+    try {
+     const result = await f.apply();
+     expect(result.code).toBe(1);
+     expect(result.stderr).toContain("superseded");
+     expectCleanAt(f.s, f.s.recorded);
+     expect(f.journal.beginGeneration("7", repo)).toBe(f.generation + 1);
+     f.journal.upsertWorker({ nodeId: "7", repo, root: 1, status: "running" });
+     expect((await f.apply()).stderr).toContain("superseded by 2");
+     expectCleanAt(f.s, f.s.recorded);
+     expect(f.launches()).toBe(1);
+    } finally { f.journal.close(); }
+   });
+
+   test("recovery preserves the original deadline", async () => {
+    const f = await recoveredPass();
+    const clock = spyOn(Date, "now").mockReturnValue(f.request.deadlineMs + 1);
+    try {
+     const late = await f.apply();
+     expect(late.code).toBe(1);
+     expect(late.stderr).toContain("deadline expired before adoption");
+     expectCleanAt(f.s, f.s.recorded);
+     expect(f.launches()).toBe(1);
+    } finally {
+     clock.mockRestore();
+     f.journal.close();
+    }
+   });
+  });
+
   test("a dropped reply and duplicate submission recover the original result with one launch", async () => {
    const f = peer(c => { commit(c, "changed"); });
    const wire: Uint8Array[] = [];
@@ -412,9 +582,7 @@ describe("container worker run", () => {
    if (!original?.receipt || !original.bundle) throw Error("Expected a changed worker result");
    await expect(f.run()).rejects.toThrow("unresolved submission");
    expect(await replay()).toEqual(original);
-   const pending = readdirSync(f.context.stateRoot).filter(name => name.endsWith(".request.json"));
-   expect(pending).toHaveLength(1);
-   const jobId = pending[0].slice(0, -".request.json".length);
+   const { jobId } = savedRequest(f.context.stateRoot);
    const recovered = await lookupSshWorkerPass(target, f.context, jobId);
    expect(recovered.receipt).toEqual(original.receipt);
    expect(recovered.bundle?.toString("base64")).toEqual(original.bundle);
