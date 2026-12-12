@@ -1,3 +1,4 @@
+import { seedLegacyPending } from "./legacy-pending.ts";
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
@@ -118,11 +119,7 @@ test("an older unresolved scope blocks submission and can still be released with
   expect(await matchesPlacementLookup(root, { ...job, scopeId: "sha256:" + "d".repeat(64) })).toBe(false);
   expect(await matchesPlacementLookup(root, { ...job, jobId: randomUUID() })).toBe(false);
  };
- const db = await openWorkerDatabase(root, database);
- try {
-  db.run("CREATE TABLE pending (scope TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL) STRICT");
-  db.query("INSERT INTO pending VALUES (?,?,?)").run(job.scopeId, job.jobId, workerRequestDigest(job));
- } finally { db.close(); }
+ await seedLegacyPending(root, job);
  await verify();
  expect(await lookupPlacement(root, job.jobId)).toBeNull();
  expect(await reservePlacement(root, request(), identity)).toBe(false);

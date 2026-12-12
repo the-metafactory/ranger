@@ -1,9 +1,10 @@
+import { seedLegacyPending } from "./legacy-pending.ts";
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openWorkerDatabase, workerBundleDigest, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
+import { workerBundleDigest, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import { WorkerRequestSchema } from "../src/remote-test/worker-request.ts";
 
 const roots: string[] = [];
@@ -31,13 +32,7 @@ async function fixture({ code = 0, acceptsBlockedReport = false, pending = true 
   measurements: { startMs: 1, cloneMs: 2, dependencyMs: 3, workerMs: 4, returnMs: 5, peakMemoryBytes: 6 },
   egress: { upstreamHost: "private-model.example.com", requests: 1, bytes: 42, refused: 0 },
  };
- if (pending) {
-  const db = await openWorkerDatabase(root, "worker-submissions.sqlite");
-  try {
-   db.run("CREATE TABLE pending (scope TEXT PRIMARY KEY, job TEXT NOT NULL, digest TEXT NOT NULL) STRICT");
-   db.query("INSERT INTO pending VALUES (?,?,?)").run(request.scopeId, jobId, receipt.requestDigest);
-  } finally { db.close(); }
- }
+ if (pending) await seedLegacyPending(root, request);
  const config = join(root, "private-target.json");
  const requestPath = join(root, jobId + ".request.json");
  const receiptPath = join(root, jobId + ".receipt.json");

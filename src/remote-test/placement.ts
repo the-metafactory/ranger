@@ -65,6 +65,7 @@ function initialize(db: Database) {
    attempt TEXT AS (json_extract(decision,'$.attemptId')),
    repository TEXT AS (json_extract(decision,'$.repository')) NOT NULL
   ) STRICT;
+  CREATE INDEX IF NOT EXISTS pending_job ON pending(job);
   CREATE INDEX IF NOT EXISTS placement_generation ON placements(scope,generation) WHERE job IS NOT NULL;
   CREATE INDEX IF NOT EXISTS placement_attempt ON placements(attempt);
   CREATE INDEX IF NOT EXISTS placement_scope ON placements(repository,scope);`);
