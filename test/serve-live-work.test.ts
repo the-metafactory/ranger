@@ -153,6 +153,8 @@ test("a held head with no delivered merge card is not evidence of an automated w
  reader.labels.set(repo + "#8", []);
  expect(state().liveWorkVersion).toBeUndefined();
  for (const view of [
+  { ...checking, mergeable: false },
+  { ...checking, mergeable: null },
   { ...checking, ci: "green" as const },
   { ...checking, headSha: "c".repeat(40) },
   { ...checking, readAt: at.toISOString() },

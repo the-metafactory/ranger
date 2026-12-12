@@ -2110,6 +2110,15 @@ export function stateFromJournal(
    return o ?? { workers: 0, workerSlots: 1, jobs: 0, jobSlots: 1 };
   };
   const laneOccupancy = { visual: occupancy("visual"), headless: occupancy("headless") };
+  const recoveries = new Map<string, ReturnType<typeof activeRecovery>>();
+  const recovery = (repo: string, nodeId: string) => {
+   const key = nodeRecoveryScope(repo, nodeId);
+   const cached = recoveries.get(key);
+   if (cached !== undefined) return cached;
+   const value = journal === null ? null : activeRecovery(journal, key);
+   recoveries.set(key, value);
+   return value;
+  };
   const entryInputs: Parameters<typeof needsYouEntries>[0] = {
    resumeQueue,
    laneHolders,
@@ -2127,7 +2136,7 @@ export function stateFromJournal(
     }
     return reader.titles.get(nodeKey(repo, nodeId)) ?? null;
    },
-   recovery: (repo, nodeId) => journal == null ? null : activeRecovery(journal, nodeRecoveryScope(repo, nodeId)),
+   recovery,
    reviewRounds: config.workers.reviewRounds,
    exists: existsSync,
   };
@@ -2187,7 +2196,7 @@ export function stateFromJournal(
   reader.want(
    state.current.filter((j) => j.title === null).map((j) => nodeKey(j.repo, j.nodeId)),
   );
-  return withLiveWork(state, journal, workers, config.maps);
+  return withLiveWork(state, journal, workers, config.maps, recovery);
  } finally {
   journal?.close();
  }

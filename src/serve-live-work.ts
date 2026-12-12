@@ -3,7 +3,7 @@ import { nodeKey } from "./forge-ref.ts";
 import type { Journal, WorkerRow } from "./journal.ts";
 import type { LiveWorkFacts } from "./live-work-journal.ts";
 import { journalOutcome, NEEDS_EYE_CI_RECOVERED_OUTCOME } from "./outcomes.ts";
-import { activeRecovery, nodeRecoveryScope, recoveryReason } from "./recovery.ts";
+import { type RecoveryState, recoveryReason } from "./recovery.ts";
 import type { DashboardState } from "./serve.ts";
 import type { NeedsYouEntry } from "./serve-parked.ts";
 
@@ -11,14 +11,16 @@ export interface LiveWorkFields extends Partial<LiveWorkFacts> {
  waitingOn?: "principal" | "other";
 }
 
-function unresolvedRecovery(journal: Journal, worker: WorkerRow) {
- const recovery = activeRecovery(journal, nodeRecoveryScope(worker.repo, worker.nodeId));
+type ReadRecovery = (repo: string, nodeId: string) => RecoveryState | null;
+
+function unresolvedRecovery(read: ReadRecovery, worker: WorkerRow) {
+ const recovery = read(worker.repo, worker.nodeId);
  return recovery?.status === "complete" ? null : recovery;
 }
 
-function principalWait(journal: Journal, worker: WorkerRow, card: NeedsYouEntry): boolean {
+function principalWait(read: ReadRecovery, worker: WorkerRow, card: NeedsYouEntry): boolean {
  if (card.queued !== null) return false;
- const recovery = unresolvedRecovery(journal, worker);
+ const recovery = unresolvedRecovery(read, worker);
  if (recovery) {
   if (card.status === "awaiting-merge") return false;
   return recovery.kind === "human" && recovery.status === "exhausted" && worker.outcome === journalOutcome(recoveryReason(recovery));
@@ -31,7 +33,7 @@ function pendingChecks(worker: WorkerRow, merge: NeedsYouEntry, now: number): bo
  const pr = merge.pr;
  if (pr?.error !== null || pr.number !== worker.prNumber || worker.mergeMessageId !== null) return false;
  const view = pr.view;
- if (view?.number !== pr.number || view.state !== "open" || view.merged || view.draft ||
+ if (view?.number !== pr.number || view.state !== "open" || view.merged || view.draft || view.mergeable !== true ||
      view.ci !== "pending" || view.ciSource !== "checks" || view.headSha !== worker.verdictSha) return false;
  const readAt = Date.parse(view.readAt);
  return worker.startedAt !== null && readAt >= Date.parse(worker.startedAt) && readAt <= now && now - readAt < 5 * 60_000;
@@ -45,7 +47,7 @@ function validTimes({ lastEvidenceAt }: LiveWorkFacts, worker: WorkerRow, now: n
 }
 
 export function withLiveWork(
- state: DashboardState, journal: Journal | null, workers: WorkerRow[], maps: RangerConfig["maps"],
+ state: DashboardState, journal: Journal | null, workers: WorkerRow[], maps: RangerConfig["maps"], read: ReadRecovery,
 ): DashboardState {
  if (!journal || state.refreshError !== null || state.needsYouUnchecked.length > 0) return state;
  const subject = ({ repo, nodeId }: Pick<WorkerRow, "repo" | "nodeId">) => nodeKey(repo, nodeId);
@@ -70,12 +72,12 @@ export function withLiveWork(
   attempts.add(facts.attemptId);
   const card = cards.get(key);
   if (card) {
-   if (!principalWait(journal, worker, card)) return state;
+   if (!principalWait(read, worker, card)) return state;
    fields.set(key, { ...facts, waitingOn: "principal" });
   } else if (worker.status === "awaiting-merge") {
    const map = maps.find(m => m.repo === worker.repo && m.root === worker.root);
    const merge = merges.get(key);
-   if (!map?.autoMerge || merge?.queued !== null || unresolvedRecovery(journal, worker) || !pendingChecks(worker, merge, now)) return state;
+   if (!map?.autoMerge || merge?.queued !== null || unresolvedRecovery(read, worker) || !pendingChecks(worker, merge, now)) return state;
    fields.set(key, { ...facts, waitingOn: "other" });
   } else {
    fields.set(key, facts);
