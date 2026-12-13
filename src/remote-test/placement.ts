@@ -370,7 +370,10 @@ function ineligible(
  if (item.repository !== request.repository) return "policy";
  if (item.manualOnly && mode !== "named") return "manual";
  if (request.deadlineMs <= now) return "expired";
- const { sample } = item;
+ return sampleRefusal(item.sample, now);
+}
+
+export function sampleRefusal(sample: PlacementCandidate["sample"], now: number): z.infer<typeof refused>["reason"] | undefined {
  if (!sample) return "unavailable";
  if (sample.observedAt > now || now >= sample.validUntil || now - sample.observedAt >= PLACEMENT_MAX_AGE_MS) return "stale";
  if (!sample.isolated) return "policy";

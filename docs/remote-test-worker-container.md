@@ -1,5 +1,7 @@
 # Container worker backend and the verified return bundle
 
+For the separately gated Apple silicon isolation experiment, see [Apple container probe](remote-test-worker-apple.md).
+
 A map can opt in to running its worker passes in the reviewed worker container instead of on the host. `src/remote-test/worker-container.ts` launches that container and `src/remote-test/worker-bundle.ts` moves the source and the returned commits between it and the worktree. Local stays the default: a map without `workerBackend` runs the worker exactly as before.
 
 ```yaml

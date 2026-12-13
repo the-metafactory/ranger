@@ -1,5 +1,7 @@
+import { renameSync } from "node:fs";
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { appleBridgeProgram, startAppleRelay } from "../src/remote-test/worker-apple-relay.ts";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateRemoteTestReceipt, type RemoteTestJob } from "../src/remote-test/contract.ts";
@@ -49,9 +51,12 @@ async function start(input: Record<string, unknown>): Promise<WorkerEgress> {
  return started;
 }
 
-async function withBridge<T>(run: (port: number) => Promise<T>): Promise<T> {
+async function withBridge<T>(run: (port: number) => Promise<T>, apple = false): Promise<T> {
+ const publication = join(dir, "published.sock");
+ const program = apple ? appleBridgeProgram(0, publication) : bridgeProgram({ socketPath: socket(), port: 0 });
+ const relay = apple ? startAppleRelay(publication, socket()) : undefined;
  const child = Bun.spawn({
-  cmd: [process.execPath, "-e", bridgeProgram({ socketPath: socket(), port: 0 })],
+  cmd: [process.execPath, "-e", program],
   stdout: "pipe",
   stderr: "pipe",
   env: { HOME: "/tmp" },
@@ -60,6 +65,7 @@ async function withBridge<T>(run: (port: number) => Promise<T>): Promise<T> {
   return await run(await bridgePort(child.stdout));
  } finally {
   child.kill();
+  await relay?.close();
  }
 }
 
@@ -261,7 +267,54 @@ describe("worker egress proxy", () => {
   expect(statSync(egress.socketPath).mode & 0o666).toBe(0o666);
  });
 
- test("bridges loopback to the socket without ever holding the model credential", async () => {
+ test("Apple relay rejects an unsafe publication and can stop before the guest appears", async () => {
+  await start({});
+  expect(() => startAppleRelay(socket(), socket())).toThrow();
+  expect(() => startAppleRelay("relative", socket())).toThrow();
+  expect(() => appleBridgeProgram(65536)).toThrow();
+  const relay = startAppleRelay(join(dir, "absent.sock"), socket());
+  await relay.close();
+  const path = join(dir, "replaced.sock");
+  const replaced = startAppleRelay(path, socket());
+  symlinkSync(socket(), path);
+  await Bun.sleep(125);
+  await expect(replaced.close()).rejects.toThrow("publication");
+  expect(seen).toHaveLength(0);
+ });
+
+ test("Apple relay refuses a replacement socket owned by the same account", async () => {
+  await start({});
+  const path = join(dir, "guest.sock");
+  const relay = startAppleRelay(path, socket());
+  const first = Bun.serve({ unix: path, fetch: () => new Response() });
+  const other = join(dir, "other.sock");
+  const second = Bun.serve({ unix: other, fetch: () => new Response() });
+  try {
+   await Bun.sleep(140);
+   renameSync(other, path);
+   await Bun.sleep(150);
+   await expect(relay.close()).rejects.toThrow("publication");
+  } finally {
+   await first.stop(true);
+   await second.stop(true);
+  }
+ });
+
+ test("Apple socket publication carries concurrent requests to the fixed proxy", async () => {
+  const proxy = await start({ agent: "codex", projectId: "proj_fixture" });
+  await withBridge(async port => {
+   await Promise.all(["one", "two", "three"].map(async body => {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+     method: "POST", body, signal: AbortSignal.timeout(3500),
+    });
+    expect(await response.json()).toEqual({ model: "fake-model", choices: [] });
+   }));
+   expect(seen.map(item => item.body).sort()).toEqual(["one", "three", "two"]);
+   expect(proxy.accounting()).toMatchObject({ requests: 3, refused: 0 });
+  }, true);
+ });
+
+ test.each([false, true])("bridges loopback to the proxy without model credentials (Apple=%j)", async apple => {
   await start({});
   await withBridge(async (port) => {
    const accepted = await fetch(`http://127.0.0.1:${port}/api/v1/chat/completions`, {
@@ -273,7 +326,7 @@ describe("worker egress proxy", () => {
    const refused = await fetch(`http://127.0.0.1:${port}/soma/admin`);
    expect(refused.status).toBe(403);
    expect(await refused.json()).toEqual({ error: "ranger_egress_refused", reason: "path" });
-  });
+  }, apple);
  });
 
  test("a one-token model request through the socket succeeds, and the probe stays ready only when every other check fails", async () => {

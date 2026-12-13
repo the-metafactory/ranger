@@ -14,6 +14,9 @@ import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { REMOTE_TEST_LIMITS } from "./profiles.ts";
 import { OpenAIProjectIdSchema, WORKER_USER, WorkerTimeoutSchema } from "./worker-contract.ts";
+import { appleWorker } from "./worker-apple.ts";
+import { appleBridgeProgram, startAppleRelay } from "./worker-apple-relay.ts";
+import { PLACEMENT_MAX_AGE_MS } from "./worker-request.ts";
 import { WorkerPassMeasurementsSchema } from "./worker-pass-receipt.ts";
 import { CODEX_BRIDGE_PLACEHOLDER, containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
 import { bridgeModelBaseUrl, bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
@@ -32,6 +35,7 @@ const privatePath = z.string().min(1).max(4096).regex(PRIVATE_ARGV).refine(isAbs
 
 export const ContainerWorkerConfigSchema = z.object({
  version: z.literal(1),
+ runtime: z.enum(["podman", "apple"]).optional(),
  imageReference: z.string().regex(DIGEST_PINNED_IMAGE, "imageReference must be pinned by sha256 digest"),
  projectId: OpenAIProjectIdSchema,
  credentialFile: privatePath,
@@ -48,6 +52,7 @@ export type ContainerWorkerSelection = NonNullable<RangerMapConfig["workerBacken
 export interface ContainerWorkerOptions {
  config: Pick<RangerConfig, "substrates">;
  launcher?: ExecutorLauncher;
+ appleLauncher?: ExecutorLauncher;
  startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
  deadlineMs?: number;
  capacityValidUntil?: number;
@@ -295,6 +300,13 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
   async run({ prompt, sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, opts }) {
    const now = options.now ?? Date.now;
    const config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile));
+   const apple = config.runtime === "apple";
+   const launcher = apple ? options.appleLauncher : options.launcher ?? podmanLauncher;
+   const validUntil = options.capacityValidUntil ?? 0;
+   if (!launcher || (!apple && options.appleLauncher) || (apple && (!options.startEgress ||
+    !Number.isSafeInteger(options.deadlineMs) || !Number.isSafeInteger(options.capacityValidUntil) || validUntil > now() + PLACEMENT_MAX_AGE_MS))) {
+    return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Apple container requires the isolated synthetic probe" };
+   }
    if (options.capacityValidUntil !== undefined && !config.capacityDirectory) {
     return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Worker requires shared capacity" };
    }
@@ -302,6 +314,24 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const remaining = () => options.deadlineMs === undefined ? Infinity : options.deadlineMs - now();
    const seconds = Math.min(Math.floor(remaining() / 1000), Math.max(60, Math.min(config.timeoutSeconds, requested)));
    if (seconds < 1) return { notLaunched: true, code: 1, stdout: "", stderr: "Worker deadline expired" };
+   const uid = options.uid ?? WORKER_USER.uid;
+   const gid = options.gid ?? WORKER_USER.gid;
+   const launch = (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void) =>
+    launcher(apple ? argv : ["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
+   const runEngine = async (argv: string[], timeoutMs: number): Promise<string> => {
+    const result = await launch(argv, timeoutMs);
+    if (result.code !== 0) throw Error(`container engine ${argv[0] ?? "command"} exited ${result.code}`);
+    return result.stdout;
+   };
+   const workDir = dirname(returnBundle);
+   const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
+   const publication = socketPath + ".vm";
+   const vm = apple ? appleWorker(args => runEngine(args, ENGINE_TIMEOUT_MS), config.imageReference, workDir, publication) : undefined;
+   if (vm) {
+    if (now() >= validUntil) return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
+    try { await vm.preflight(); }
+    catch (error) { return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: `Apple runtime unavailable: ${message(error)}` }; }
+   }
    const prepared = await prepareContainerCodexWorker({
     config: options.config,
     projectId: config.projectId,
@@ -311,12 +341,10 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     now,
    });
    if (prepared.kind !== "ready") return { notLaunched: true, code: 1, stdout: "", stderr: `container worker refused: codex project budget ${prepared.reason}` };
-   const workDir = dirname(returnBundle);
    const sourceFile = basename(sourceBundle);
    const returnFile = basename(returnBundle);
    await writeFile(join(workDir, "prompt.txt"), prompt, { mode: 0o600 });
-   await writeFile(join(workDir, "bridge.ts"), bridgeProgram({ socketPath: CONTAINER_EGRESS_SOCKET, port: WORKER_BRIDGE_PORT }), { mode: 0o600 });
-   const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
+   await writeFile(join(workDir, "bridge.ts"), vm ? appleBridgeProgram(WORKER_BRIDGE_PORT) : bridgeProgram({ socketPath: CONTAINER_EGRESS_SOCKET, port: WORKER_BRIDGE_PORT }), { mode: 0o600 });
    await mkdir(config.socketDirectory, { recursive: true, mode: 0o700 });
    const capacity = await acquireCapacity(config.capacityDirectory);
    if (!capacity) return { notLaunched: true, refusal: "busy", code: 1, stdout: "", stderr: "container worker refused: shared capacity busy" };
@@ -324,21 +352,39 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await capacity.release();
     return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
    }
-   const credential = await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
+   const credential = vm ? CODEX_BRIDGE_PLACEHOLDER : await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
     await capacity.release();
     throw error;
    });
-   const egress = await (options.startEgress ?? startWorkerEgress)({ agent: "codex", socketPath, credential, projectId: config.projectId });
-   const launcher = options.launcher ?? podmanLauncher;
-   const uid = options.uid ?? WORKER_USER.uid;
-   const gid = options.gid ?? WORKER_USER.gid;
-   const launch = (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void) =>
-    launcher(["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
-   const runEngine = async (argv: string[], timeoutMs: number): Promise<string> => {
-    const result = await launch(argv, timeoutMs);
-    if (result.code !== 0) throw Error(`container engine ${argv[0] ?? "command"} exited ${result.code}`);
-    return result.stdout;
+   let egress: Awaited<ReturnType<typeof startWorkerEgress>>;
+   try {
+    egress = await (options.startEgress ?? startWorkerEgress)({ agent: "codex", socketPath, credential, projectId: config.projectId });
+   } catch (error) {
+    if (!vm) throw error;
+    return { code: 1, stdout: "", stderr: "Apple proxy startup interrupted, cleanup unconfirmed", cleanupFailed: true };
+   }
+   const createPodman = async (program: string) => {
+    const cidfile = join(workDir, "container-id");
+    const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
+    const identity = (await runEngine([
+     "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
+     ...isolatedContainerFlags(budget, seconds, uid, gid, "worker"),
+     "--mount", `type=bind,source=${workDir},destination=/work,rw`,
+     "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
+     "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,
+    ], ENGINE_TIMEOUT_MS)).trim();
+    if (!/^[a-f0-9]{64}$/.test(identity)) throw Error("Invalid container identity");
+    return identity;
    };
+   const verifyPodman = async (id: string) => {
+    const created = JSON.parse(await runEngine(["inspect", id], ENGINE_TIMEOUT_MS)) as { Mounts?: { Type?: unknown; Source?: unknown; Destination?: unknown }[] }[];
+    const mounts = created[0]?.Mounts ?? [];
+    const binds = mounts.filter(mount => mount.Type === "bind");
+    if (binds.filter(mount => mount.Source === workDir && mount.Destination === "/work").length !== 1 ||
+     binds.filter(mount => mount.Source === socketPath && mount.Destination === CONTAINER_EGRESS_SOCKET).length !== 1 ||
+     binds.length !== 2) throw Error("Unexpected container worker mount policy");
+   };
+   let relay: ReturnType<typeof startAppleRelay> | undefined;
    let container: string | null = null;
    let creating = false;
    let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
@@ -349,8 +395,10 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    };
    try {
     const startedAt = now();
-    const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
-    if (!Array.isArray(inspected) || inspected.length !== 1 || inspected[0]?.Digest !== config.imageReference.split("@")[1]) throw Error("Pinned worker image is unavailable");
+    if (!vm) {
+     const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
+     if (!Array.isArray(inspected) || inspected.length !== 1 || inspected[0]?.Digest !== config.imageReference.split("@")[1]) throw Error("Pinned worker image is unavailable");
+    }
     const program = workerContainerProgram({
      startedAt,
      sourceFile,
@@ -362,32 +410,19 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      env: commitEnv(author),
      model: options.config.substrates.codex.model,
     });
-    const cidfile = join(workDir, "container-id");
-    const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
     creating = true;
-    const identity = (await runEngine([
-     "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
-     ...isolatedContainerFlags(budget, seconds, uid, gid, "worker"),
-     "--mount", `type=bind,source=${workDir},destination=/work,rw`,
-     "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
-     "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,
-    ], ENGINE_TIMEOUT_MS)).trim();
-    if (!/^[a-f0-9]{64}$/.test(identity)) throw Error("Invalid container identity");
-    container = identity;
+    container = vm ? await vm.create(program) : await createPodman(program);
     creating = false;
-    const created = JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { Mounts?: { Type?: unknown; Source?: unknown; Destination?: unknown }[] }[];
-    const mounts = created[0]?.Mounts ?? [];
-    const binds = mounts.filter(mount => mount.Type === "bind");
-    if (binds.filter(mount => mount.Source === workDir && mount.Destination === "/work").length !== 1 ||
-     binds.filter(mount => mount.Source === socketPath && mount.Destination === CONTAINER_EGRESS_SOCKET).length !== 1 ||
-     binds.length !== 2) throw Error("Unexpected container worker mount policy");
+    if (vm) await vm.verify(program);
+    else await verifyPodman(container);
     const chunks: Uint8Array[] = [];
     let logBytes = 0;
-    const attachMs = Math.min(remaining(), seconds * 1000 + ENGINE_TIMEOUT_MS);
+    const attachMs = Math.min(remaining(), seconds * 1000 + (vm ? 0 : ENGINE_TIMEOUT_MS));
     if (options.capacityValidUntil !== undefined && now() >= options.capacityValidUntil) {
      outcome = { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired before launch" };
     } else {
      if (attachMs <= 0) throw Error("Worker deadline expired before launch");
+     if (vm) relay = startAppleRelay(publication, socketPath);
      const attached = await launch(["start", "--attach", container], attachMs, (chunk) => {
       if (logBytes >= LOG_LIMIT_BYTES) return;
       chunks.push(chunk);
@@ -396,7 +431,8 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
      const report = workerReport(attached.stdout);
      if (report.kind === "reported" && report.outcome.measurements) outcome.measurements = report.outcome.measurements;
-     const state = attached.code !== 0 ? undefined :
+     if (vm && attached.code === 0) await vm.verify(program);
+     const state = attached.code !== 0 ? undefined : vm ? { Status: "stopped", ExitCode: attached.code } :
       (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
      if (report.kind === "reported" && report.outcome.blockedReport !== undefined) {
       try { await lstat(returnBundle); throw Error("Blocked worker also returned a bundle"); }
@@ -409,7 +445,8 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    } finally {
     if (creating && config.capacityDirectory !== undefined) cleanupFailures.push("unconfirmed container creation");
     const id = container;
-    if (id !== null) await cleanup("container removal", () => runEngine(["rm", "--force", "--volumes", id], ENGINE_TIMEOUT_MS));
+    if (relay) await cleanup("relay shutdown", async () => relay?.close());
+    if (id !== null) await cleanup("container removal", vm ? () => vm.remove() : () => runEngine(["rm", "--force", "--volumes", id], ENGINE_TIMEOUT_MS));
     await cleanup("proxy shutdown", () => egress.close());
     await cleanup("socket removal", () => rm(socketPath, { force: true }));
     if (!cleanupFailures.length) await cleanup("capacity release", () => capacity.release());
