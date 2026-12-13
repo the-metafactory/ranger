@@ -172,8 +172,13 @@ export async function bundlePrerequisites(bundlePath: string): Promise<string[]>
  if (signature !== "# v2 git bundle" && signature !== "# v3 git bundle") throw new InvalidWorkerReturn("header", "return bundle is not a git bundle");
  const prerequisites: string[] = [];
  const references = new Set<string>();
- for (const line of lines) {
-  if (signature === "# v3 git bundle" && line.startsWith("@") && !prerequisites.length && !references.size) continue;
+ for (const [index, line] of lines.entries()) {
+  if (line.startsWith("@")) {
+   if (signature !== "# v3 git bundle" || index !== 0 || line !== "@object-format=sha1") {
+    throw new InvalidWorkerReturn("header", "return bundle declares an unsupported capability");
+   }
+   continue;
+  }
   if (line.startsWith("-")) {
    const sha = line.slice(1, 41);
    if (references.size || !SHA.test(sha) || (line.length > 41 && line[41] !== " ")) throw new InvalidWorkerReturn("header", "return bundle names a malformed prerequisite");

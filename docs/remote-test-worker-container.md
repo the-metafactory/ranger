@@ -36,6 +36,8 @@ The container clones that bundle into `/work/repo`, checks out the recorded base
 
 ## What the host verifies before any existing gate
 
+The worker returns an unfiltered SHA-1 Git bundle. Ranger accepts v2 or v3 headers with a single `HEAD` and unique, valid reference names. The only supported optional v3 capability is a leading `@object-format=sha1`. A malformed reference or unsupported capability is a definitive rejection. An inconclusive Git command leaves the placement unverified.
+
 `verifyReturnBundle` runs before `assertGitUntouched`, `vettedPush` and the tests, and a bundle that fails any check is refused and fails the pass:
 
 1. Its header is a git bundle v2/v3 whose prerequisites parse as commit hashes.

@@ -83,6 +83,10 @@ describe("return bundle verification", () => {
   const sha = "b".repeat(40);
   const header = `# v3 git bundle\n@object-format=sha1\n-${sha} base\n`;
   const head = `${sha} HEAD`;
+  for (const cap of ["@object-format=", "@object-format=sha256", "@unknown", "@object-format=sha1\n@object-format=sha1"]) {
+   writeFileSync(path, `# v3 git bundle\n${cap}\n-${sha} base\n${head}\n\nPACK`);
+   await expect(bundlePrerequisites(path)).rejects.toMatchObject({ code: "header" });
+  }
   for (const refs of [`${sha} refs/heads/topic`, `${head}\n${head}`, `${head}\n${sha} refs/heads/bad..name`, `${sha}HEAD`]) {
    writeFileSync(path, header + refs + "\n\nPACK");
    await expect(bundlePrerequisites(path)).rejects.toMatchObject({ code: "header" });
@@ -311,6 +315,7 @@ describe("container worker run", () => {
   const faults = {
    malformed: "failed",
    "bad reference": "failed",
+   "bad capability": "failed",
    "wrong tip": "failed",
    divergent: "failed",
    "moved base": "awaiting-verification",
@@ -337,6 +342,7 @@ describe("container worker run", () => {
     const pass = await synthetic.run(work);
     if (outcome === "malformed") writeFileSync(work.returnBundle, "private invalid bundle");
     if (outcome === "bad reference") writeFileSync(work.returnBundle, `# v2 git bundle\n-${s.recorded} base\ninvalid HEAD\n\nPACK`);
+    if (outcome === "bad capability") writeFileSync(work.returnBundle, `# v3 git bundle\n@object-format=\n-${s.recorded} base\n${tip} HEAD\n\nPACK`);
     if (outcome === "wrong tip") return { ...pass, workerHead: "f".repeat(40) };
     if (outcome === "moved base") expectedHead = commit(s.worktree, "local");
     if (outcome === "infrastructure") writeFileSync(join(s.worktree, ".git", "index.lock"), "");
