@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile, readFile, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { withProbeSockets } from "./probes/apple-sockets.ts";
 import { appleProbeCapacity } from "./probes/apple-capacity.ts";
 import { checkGuestLimits } from "./probes/apple-guest.ts";
 import { expect, test } from "bun:test";
@@ -24,6 +27,23 @@ test("Apple probe requires a fresh reading for the shared slot with VM overhead 
  for (const change of [{ healthy: false }, { isolated: false }, { testsIdle: false }, { cleanupConfirmed: false },
   { freeCores: 1 }, { available: false }, { validUntil: 6000 }, { observedAt: 6001 }, { freeMemoryBytes: sample.freeMemoryBytes - 1 }]) {
   expect(() => appleProbeCapacity({ ...input, sample: { ...sample, ...change } }, 6000)).toThrow();
+ }
+});
+
+test("probe teardown preserves a foreign socket replacement outside the disposable checkout", async () => {
+ const parent = await mkdtemp(join(tmpdir(), "probe-test-"));
+ try {
+  const foreign = join(parent, "sockets", "foreign");
+  await expect(withProbeSockets(join(parent, "sockets"), async () => {
+   await writeFile(foreign, "foreign");
+   throw Error("cleanup uncertain");
+  })).rejects.toThrow("reconcile");
+  expect(await readFile(foreign, "utf8")).toBe("foreign");
+  const empty = join(parent, "empty");
+  await withProbeSockets(empty, async () => {});
+  await expect(stat(empty)).rejects.toMatchObject({ code: "ENOENT" });
+ } finally {
+  await rm(parent, { recursive: true, force: true });
  }
 });
 

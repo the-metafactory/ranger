@@ -1,3 +1,4 @@
+import { withProbeSockets } from "./apple-sockets.ts";
 import { appleProbeCapacity } from "./apple-capacity.ts";
 import { readPrivateJson } from "../../src/remote-test/private-io.ts";
 import assert from "node:assert/strict";
@@ -71,7 +72,7 @@ checkGuestLimits(path => readFileSync(path, "utf8"), ${JSON.stringify(limits)});
  const budget = { projectId, hardLimitEnforced: true, limitUsd: 1, spentUsd: 0, readAt: now, periodStart: now, resetsAt: now + 120_000 };
  if (!apple) await writeFile(credentialFile, "synthetic-proxy-only-key", { mode: 0o600 });
  await writeFile(configFile, JSON.stringify({
-  version: 1, imageReference, credentialFile, projectId, socketDirectory: root, timeoutSeconds: 60,
+  version: 1, imageReference, credentialFile, projectId, socketDirectory: apple ? root + ".sockets" : root, timeoutSeconds: 60,
   ...(capacity && { runtime: "apple", capacityDirectory: capacity.capacityDirectory }),
   budgetCommand: [process.execPath, "-e", `console.log(JSON.stringify(${JSON.stringify(budget)}))`],
  }), { mode: 0o600 });
@@ -81,7 +82,8 @@ checkGuestLimits(path => readFileSync(path, "utf8"), ${JSON.stringify(limits)});
   startEgress: options => startWorkerEgress({ ...options, dial: `http://127.0.0.1:${upstream.port}` }),
  });
  const run = containerWorkerRun({ worktree, base: "main", recordedBase, fetchedBaseTip: null, author, transport });
- const result = await run("Create and commit smoke.txt with the requested marker.", {});
+ const smoke = () => run("Create and commit smoke.txt with the requested marker.", {});
+ const result = await (apple ? withProbeSockets(root + ".sockets", smoke) : smoke());
  assert.equal(result.code, 0, result.stderr);
  if (apple) assert.equal("cleanupConfirmed" in result && result.cleanupConfirmed, true);
  assert.deepEqual(calls, ["ping", "commit", "finish"]);

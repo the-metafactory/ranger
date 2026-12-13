@@ -363,6 +363,27 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     if (!vm) throw error;
     return { code: 1, stdout: "", stderr: "Apple proxy startup interrupted, cleanup unconfirmed", cleanupFailed: true };
    }
+   const createPodman = async (program: string) => {
+    const cidfile = join(workDir, "container-id");
+    const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
+    const identity = (await runEngine([
+     "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
+     ...isolatedContainerFlags(budget, seconds, uid, gid, "worker"),
+     "--mount", `type=bind,source=${workDir},destination=/work,rw`,
+     "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
+     "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,
+    ], ENGINE_TIMEOUT_MS)).trim();
+    if (!/^[a-f0-9]{64}$/.test(identity)) throw Error("Invalid container identity");
+    return identity;
+   };
+   const verifyPodman = async (id: string) => {
+    const created = JSON.parse(await runEngine(["inspect", id], ENGINE_TIMEOUT_MS)) as { Mounts?: { Type?: unknown; Source?: unknown; Destination?: unknown }[] }[];
+    const mounts = created[0]?.Mounts ?? [];
+    const binds = mounts.filter(mount => mount.Type === "bind");
+    if (binds.filter(mount => mount.Source === workDir && mount.Destination === "/work").length !== 1 ||
+     binds.filter(mount => mount.Source === socketPath && mount.Destination === CONTAINER_EGRESS_SOCKET).length !== 1 ||
+     binds.length !== 2) throw Error("Unexpected container worker mount policy");
+   };
    let relay: ReturnType<typeof startAppleRelay> | undefined;
    let container: string | null = null;
    let creating = false;
@@ -390,30 +411,10 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      model: options.config.substrates.codex.model,
     });
     creating = true;
-    if (vm) {
-     container = await vm.create(program);
-     creating = false;
-     await vm.verify(program);
-    } else {
-     const cidfile = join(workDir, "container-id");
-     const budget = { cpuCores: REMOTE_TEST_LIMITS.cpuCores, memoryBytes: REMOTE_TEST_LIMITS.memoryBytes, pids: REMOTE_TEST_LIMITS.pids };
-     const identity = (await runEngine([
-      "create", "--cidfile", cidfile, `--name=ranger-worker-${randomUUID()}`, "--pull=never", "--network=none",
-      ...isolatedContainerFlags(budget, seconds, uid, gid, "worker"),
-      "--mount", `type=bind,source=${workDir},destination=/work,rw`,
-      "--mount", `type=bind,source=${socketPath},destination=${CONTAINER_EGRESS_SOCKET},rw`,
-      "--entrypoint=bun", config.imageReference, ...CONTAINER_BOOTSTRAP_FLAGS, "-e", program,
-     ], ENGINE_TIMEOUT_MS)).trim();
-     if (!/^[a-f0-9]{64}$/.test(identity)) throw Error("Invalid container identity");
-     container = identity;
-     creating = false;
-     const created = JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { Mounts?: { Type?: unknown; Source?: unknown; Destination?: unknown }[] }[];
-     const mounts = created[0]?.Mounts ?? [];
-     const binds = mounts.filter(mount => mount.Type === "bind");
-     if (binds.filter(mount => mount.Source === workDir && mount.Destination === "/work").length !== 1 ||
-      binds.filter(mount => mount.Source === socketPath && mount.Destination === CONTAINER_EGRESS_SOCKET).length !== 1 ||
-      binds.length !== 2) throw Error("Unexpected container worker mount policy");
-    }
+    container = vm ? await vm.create(program) : await createPodman(program);
+    creating = false;
+    if (vm) await vm.verify(program);
+    else await verifyPodman(container);
     const chunks: Uint8Array[] = [];
     let logBytes = 0;
     const attachMs = Math.min(remaining(), seconds * 1000 + (vm ? 0 : ENGINE_TIMEOUT_MS));

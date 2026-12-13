@@ -67,7 +67,10 @@ export function startAppleRelay(publication: string, proxy: string) {
   if (!entry.isSocket() || entry.uid !== owner) throw Error("Unexpected guest socket");
   if (published && (entry.dev !== published.dev || entry.ino !== published.ino)) throw Error("Guest socket changed");
   published = entry;
-  if (sockets.size >= 8) return;
+  const vacant = 8 - sockets.size;
+  for (let i = 0; i < vacant; i++) openPeer();
+ }
+ function openPeer() {
   const guest = track(connect(publication));
   guest.once("data", (first: Buffer) => {
    if (stopped) return;
