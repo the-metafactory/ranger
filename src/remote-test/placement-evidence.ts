@@ -50,7 +50,7 @@ export async function placementEvidence(root: string, record: PlacementRecord, p
     jobId: job.jobId, executorId: job.executorId, generation: job.generation, requestDigest: pass.requestDigest,
     slot: "released", cleanup: "confirmed", observedAt: pass.cleanupAt, validUntil: pass.cleanupAt + PLACEMENT_MAX_AGE_MS,
    } }),
-   ...(pass.code === 0 ? {} : { failed: true }),
+   ...((pass.code !== 0 || progress.stage === "rejected") && { failed: true }),
    ...(proof.revision ? { revision: proof.revision } : {}),
    ...(progress.stage === "adopted" || progress.stage === "verified" ? { adopted: true } : {}),
    ...(progress.stage === "verified" ? { verified: true } : {}),
@@ -61,7 +61,7 @@ export async function placementEvidence(root: string, record: PlacementRecord, p
  }
 }
 
-export async function observePlacement<T>(stage: "adoption" | "verification" | "disconnection", write: () => Promise<T>) {
+export async function observePlacement<T>(stage: "adoption" | "rejection" | "verification" | "disconnection", write: () => Promise<T>) {
  try {
   return await write();
  } catch {

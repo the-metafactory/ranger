@@ -295,14 +295,32 @@ describe("container worker run", () => {
    await exercisePoolClaim(refusedPlacement, "refused");
   });
 
-  async function exercisePoolClaim(placement: PlacementIntent, outcome: "verified" | "refused") {
+  const faults = ["malformed", "wrong tip", "divergent", "moved base", "infrastructure"] as const;
+  for (const fault of faults) {
+   test(`the dashboard distinguishes a definitive Git refusal from local failure (${fault})`, async () => {
+    await exercisePoolClaim({ target: "second" }, fault);
+   });
+  }
+
+  async function exercisePoolClaim(placement: PlacementIntent, outcome: "verified" | "refused" | (typeof faults)[number]) {
    const s = scene();
    const nodeId = "7";
    const repo = "example/project";
    let local = 0, sends = 0;
    let tip = "";
-   const synthetic = transport(cwd => { tip = commit(cwd, "reviewed"); });
-   const pool = await workerPool(realpathSync(tmp()), target.repository, work => synthetic.run(work));
+   const synthetic = transport(cwd => {
+    if (outcome === "divergent") git(cwd, ["checkout", "-q", "--detach", s.a]);
+    tip = commit(cwd, "reviewed");
+   });
+   let expectedHead = s.recorded;
+   const pool = await workerPool(realpathSync(tmp()), target.repository, async work => {
+    const pass = await synthetic.run(work);
+    if (outcome === "malformed") writeFileSync(work.returnBundle, "private invalid bundle");
+    if (outcome === "wrong tip") return { ...pass, workerHead: "f".repeat(40) };
+    if (outcome === "moved base") expectedHead = commit(s.worktree, "local");
+    if (outcome === "infrastructure") writeFileSync(join(s.worktree, ".git", "index.lock"), "");
+    return pass;
+   });
    if (outcome === "refused") {
     await pool.sample(0, { observedAt: Date.now() - 60_000, validUntil: Date.now() - 30_000 });
     await pool.sample(1, { testsIdle: false });
@@ -350,6 +368,22 @@ describe("container worker run", () => {
     const reader = new ServeReader(config, maps, journalPath);
     const dashboard = () => dashboardWithPlacement(capture => stateFromJournal(config, maps, reader, new Date(), undefined, capture));
     expect(local).toBe(0);
+    if (outcome !== "verified" && outcome !== "refused") {
+     expect(result.code).toBe(1);
+     expect(sends).toBe(1);
+     expect(pool.launches).toEqual(["second"]);
+     expectCleanAt(s, expectedHead);
+     const observation = (await dashboard()).placement?.observations[0];
+     const definitive = outcome === "malformed" || outcome === "wrong tip" || outcome === "divergent";
+     expect(observation).toMatchObject({
+      attemptId, sessionId, generation, receipt: "validated", state: definitive ? "failed" : "awaiting-verification",
+      cleanup: "confirmed", slot: "released",
+     });
+     expect(observation?.adopted).not.toBe(true);
+     expect(observation?.verified).not.toBe(true);
+     expect(JSON.stringify(observation)).not.toMatch(/private invalid bundle|executor-1|return bundle refused/);
+     return;
+    }
     if (outcome === "verified") {
      expect(sends).toBe(1);
      expect(result.code).toBe(0);
@@ -436,6 +470,21 @@ describe("container worker run", () => {
     expectCleanAt(f.s, extra ? f.s.recorded : head);
    });
   }
+
+  test("an inconclusive ancestry check leaves the receipt awaiting verification", async () => {
+   const f = peer(c => { commit(c, "changed"); });
+   const original = gitOps.safeGit;
+   const commands = spyOn(gitOps, "safeGit").mockImplementation(async (args, options) => {
+    if (args.includes("--is-ancestor")) return { code: -1, timedOut: true, stderr: "", stdout: "" };
+    return original(args, options);
+   });
+   try {
+    expect((await selected(f).run()).code).toBe(1);
+    expectCleanAt(f.s, f.s.recorded);
+    const [record] = await listPlacements(f.context.stateRoot, identity.attemptId);
+    expect(await observedEvidence(f.context.stateRoot, record)).toEqual({ receipt: "validated", revision: expect.any(String) });
+   } finally { commands.mockRestore(); }
+  });
 
   test("an elapsed deadline after fast-forward still allows adoption readback", async () => {
    let head = "";

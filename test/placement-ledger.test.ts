@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listPlacementObservations, listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, markDisconnected, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
+import { advancePlacement, listPlacementObservations, listPlacements, listScopePlacements, lookupJobPlacement, lookupPlacement, markDisconnected, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement, type PlacementIntent } from "../src/remote-test/placement.ts";
 import { openWorkerDatabase, workerRequestDigest } from "../src/remote-test/worker-ledger.ts";
 import type { WorkerRequest } from "../src/remote-test/worker-request.ts";
 
@@ -245,4 +245,41 @@ test("the authorized batch carries only matching progress and still reads a ledg
   db.run("DROP TABLE placement_progress");
   expect((await batch())?.map(row => row.progress)).toEqual([null, null]);
  } finally { db.close(); }
+});
+
+test("only the current owner can reject an exact unadopted receipt, including on an older ledger", async () => {
+ const root = await setup();
+ const owner = { ...scope, ...identity };
+ const revision = "d".repeat(40);
+ const receipt = "sha256:" + "e".repeat(64);
+ const complete = async () => {
+  const job = request();
+  expect(await reservePlacement(root, job, identity)).toBe(true);
+  expect(await releasePlacement(root, job, "receipt", { revision, receipt })).toBe(true);
+  return { rejectedJob: job.jobId, requestDigest: workerRequestDigest(job), receipt };
+ };
+ const first = await complete();
+ const db = await openWorkerDatabase(root, database);
+ try { db.run("DROP TABLE IF EXISTS placement_rejections"); } finally { db.close(); }
+ const stage = async () => (await listPlacementObservations(root, [scope]))?.[0].progress?.stage;
+ expect(await stage()).toBe("receipt");
+ for (const change of [{ attemptId: "wrong" }, { sessionId: "wrong" }, { generation: 4 }]) {
+  expect(await advancePlacement(root, { ...owner, ...change }, revision, first)).toBe(false);
+ }
+ for (const change of [{ requestDigest: scope.scopeId }, { receipt: scope.scopeId }, { rejectedJob: randomUUID() }]) {
+  expect(await advancePlacement(root, owner, revision, { ...first, ...change })).toBe(false);
+ }
+ expect(await advancePlacement(root, owner, "f".repeat(40), first)).toBe(false);
+ expect(await advancePlacement(root, owner, revision, first)).toBe(true);
+ expect(await advancePlacement(root, owner, revision, first)).toBe(false);
+ expect(await advancePlacement(root, owner, revision, { adoptedJob: first.rejectedJob })).toBe(false);
+ expect(await stage()).toBe("rejected");
+ const next = await complete();
+ expect(await advancePlacement(root, owner, revision, first)).toBe(false);
+ expect(await stage()).toBe("receipt");
+ expect(await advancePlacement(root, owner, revision, { adoptedJob: next.rejectedJob })).toBe(true);
+ expect(await advancePlacement(root, owner, revision, next)).toBe(false);
+ expect(await advancePlacement(root, owner, revision, "verified")).toBe(true);
+ expect(await advancePlacement(root, owner, revision, next)).toBe(false);
+ expect(await stage()).toBe("verified");
 });

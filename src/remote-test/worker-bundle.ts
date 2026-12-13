@@ -23,9 +23,12 @@ export class ReturnBundleRefusal extends Error {
  }
 }
 
+class InvalidWorkerReturn extends ReturnBundleRefusal {}
+
 export interface ContainerWorkerTransportResult extends RunResult {
  deadlineMs?: number;
  recordAdoption?: (tip: string) => Promise<void>;
+ recordRejection?: (digest: string) => Promise<void>;
  workerHead?: string;
  cleanupFailed?: boolean;
  cleanupConfirmed?: true;
@@ -61,8 +64,10 @@ async function revParse(worktree: string, rev: string, deadline?: number): Promi
  return r.code === 0 && SHA.test(sha) ? sha : null;
 }
 
-async function isAncestor(worktree: string, ancestor: string, descendant: string, deadline?: number): Promise<boolean> {
- return (await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant], deadline)).code === 0;
+async function isAncestor(worktree: string, ancestor: string, descendant: string, check: "prerequisite" | "base", deadline?: number) {
+ const result = await git(worktree, ["merge-base", "--is-ancestor", ancestor, descendant], deadline);
+ if (result.code !== 0 && result.code !== 1) throw new ReturnBundleRefusal(check, "return bundle ancestry could not be checked");
+ return result.code === 0;
 }
 
 export async function hasReturnBundle(path: string): Promise<boolean> {
@@ -161,14 +166,14 @@ export async function bundlePrerequisites(bundlePath: string): Promise<string[]>
   await file.close();
  }
  const end = text.indexOf("\n\n");
- if (end < 0) throw new ReturnBundleRefusal("header", "return bundle header is unterminated or too large");
+ if (end < 0) throw new InvalidWorkerReturn("header", "return bundle header is unterminated or too large");
  const [signature, ...lines] = text.slice(0, end).split("\n");
- if (signature !== "# v2 git bundle" && signature !== "# v3 git bundle") throw new ReturnBundleRefusal("header", "return bundle is not a git bundle");
+ if (signature !== "# v2 git bundle" && signature !== "# v3 git bundle") throw new InvalidWorkerReturn("header", "return bundle is not a git bundle");
  const prerequisites: string[] = [];
  for (const line of lines) {
   if (!line.startsWith("-")) continue;
   const sha = line.slice(1, 41);
-  if (!SHA.test(sha)) throw new ReturnBundleRefusal("header", "return bundle names a malformed prerequisite");
+  if (!SHA.test(sha)) throw new InvalidWorkerReturn("header", "return bundle names a malformed prerequisite");
   prerequisites.push(sha);
  }
  return prerequisites;
@@ -187,11 +192,11 @@ export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ t
  const { worktree, bundlePath, recordedBase, fetchedBaseTip, author } = input;
  const known = [recordedBase, ...(fetchedBaseTip === null ? [] : [fetchedBaseTip])];
  const prerequisites = await bundlePrerequisites(bundlePath);
- if (prerequisites.length === 0) throw new ReturnBundleRefusal("prerequisite", "return bundle declares no prerequisite: it is not a range above the recorded base");
+ if (prerequisites.length === 0) throw new InvalidWorkerReturn("prerequisite", "return bundle declares no prerequisite: it is not a range above the recorded base");
  for (const prerequisite of prerequisites) {
   let allowed = known.includes(prerequisite);
-  for (const tip of known) allowed = allowed || await isAncestor(worktree, prerequisite, tip, input.deadline);
-  if (!allowed) throw new ReturnBundleRefusal("prerequisite", `return bundle prerequisite ${prerequisite.slice(0, 12)} is neither the recorded base, the fetched base tip nor an ancestor of one`);
+  for (const tip of known) allowed = allowed || await isAncestor(worktree, prerequisite, tip, "prerequisite", input.deadline);
+  if (!allowed) throw new InvalidWorkerReturn("prerequisite", `return bundle prerequisite ${prerequisite.slice(0, 12)} is neither the recorded base, the fetched base tip nor an ancestor of one`);
  }
  const verified = await git(worktree, ["bundle", "verify", bundlePath], input.deadline);
  if (verified.code !== 0) throw new ReturnBundleRefusal("verify", `git bundle verify failed: ${verified.stderr.trim().slice(0, 300)}`);
@@ -208,13 +213,13 @@ export async function verifyReturnBundle(input: VerifyReturnBundle): Promise<{ t
   if (fetched.code !== 0) throw new ReturnBundleRefusal("fetch", `return bundle fetch failed: ${fetched.stderr.trim().slice(0, 300)}`);
   const tip = await revParse(worktree, quarantine, input.deadline);
   if (tip === null) throw new ReturnBundleRefusal("fetch", "return bundle fetched no commit");
-  if (!await isAncestor(worktree, recordedBase, tip, input.deadline)) throw new ReturnBundleRefusal("base", "return bundle does not descend from the recorded base");
+  if (!await isAncestor(worktree, recordedBase, tip, "base", input.deadline)) throw new InvalidWorkerReturn("base", "return bundle does not descend from the recorded base");
   const range = await git(worktree, ["log", `--format=%H${FIELD}%an${FIELD}%ae${FIELD}%cn${FIELD}%ce`, tip, ...known.map(sha => `^${sha}`)], input.deadline);
   if (range.code !== 0) throw new ReturnBundleRefusal("author", "return bundle commit range could not be read");
   for (const line of range.stdout.split("\n").filter(Boolean)) {
    const [sha = "", an, ae, cn, ce] = line.split(FIELD);
    if (an !== author.name || ae !== author.email || cn !== author.name || ce !== author.email) {
-    throw new ReturnBundleRefusal("author", `commit ${sha.slice(0, 12)} is not authored and committed by the machine identity`);
+    throw new InvalidWorkerReturn("author", `commit ${sha.slice(0, 12)} is not authored and committed by the machine identity`);
    }
   }
   return { tip };
@@ -283,8 +288,8 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
    const failed = (detail: string): RunResult => ({ ...result, code: 1, stderr: `${result.stderr}\n${detail}`.trim() });
    if (result.code !== 0) return result;
    const refused = (error: unknown): RunResult => failed(`return bundle refused: ${error instanceof Error ? error.message : "unknown"}`);
+   const until = pass.guard ? Math.min(deadline, result.deadlineMs ?? Infinity) : Infinity;
    try {
-    const until = pass.guard ? Math.min(deadline, result.deadlineMs ?? Infinity) : Infinity;
     if (Date.now() >= until) throw new WorkerDeadline("worker deadline expired before adoption");
     await assertUnmoved(pass, until);
     if (!await hasReturnBundle(returnBundle)) {
@@ -293,7 +298,7 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     }
     if (!result.workerHead || result.workerHead === pass.recordedBase) throw new ReturnBundleRefusal("apply", "a return bundle requires a changed worker head");
     const { tip } = await verifyReturnBundle({ deadline: until, worktree: pass.worktree, bundlePath: returnBundle, recordedBase: pass.recordedBase, fetchedBaseTip: pass.fetchedBaseTip, author: pass.author });
-    if (tip !== result.workerHead) throw new ReturnBundleRefusal("apply", "verified bundle tip does not match the reported worker head");
+    if (tip !== result.workerHead) throw new InvalidWorkerReturn("apply", "verified bundle tip does not match the reported worker head");
     if (pass.guard?.lane === "research") {
      const { assertResearchReturn } = await import("./worker-research.ts");
      await assertResearchReturn(pass.worktree, pass.recordedBase, tip, until);
@@ -301,6 +306,14 @@ export function containerWorkerRun(pass: ContainerWorkerPass): (prompt: string, 
     await adoptVerifiedTip(pass, tip, until, result.recordAdoption);
     return result;
    } catch (error) {
+    const reject = result.recordRejection;
+    if (pass.guard && reject && error instanceof InvalidWorkerReturn && Date.now() < until) {
+     await observePlacement("rejection", async () => {
+      const digest = "sha256:" + await sha256File(returnBundle);
+      await assertUnmoved(pass, until);
+      if (Date.now() < until) await reject(digest);
+     });
+    }
     return refused(error);
    }
   } finally {

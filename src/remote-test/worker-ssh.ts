@@ -236,12 +236,19 @@ function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshConte
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });
    const { code, workerHead, measurements, egress } = pass.receipt;
-   const owner = context.liveWork;
-   const recordAdoption = owner && pass.bundle ? async (tip: string) => {
-    await advancePlacement(context.stateRoot, { ...owner, generation: request.generation, repository: request.repository, scopeId: request.scopeId },
-     tip, { adoptedJob: request.jobId });
+   const owner = context.liveWork && pass.bundle ? {
+    ...context.liveWork, generation: request.generation, repository: request.repository, scopeId: request.scopeId,
    } : undefined;
-   return { code, deadlineMs: request.deadlineMs, recordAdoption, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   const recordAdoption = owner ? async (tip: string) => {
+    await advancePlacement(context.stateRoot, owner, tip, { adoptedJob: request.jobId });
+   } : undefined;
+   const recordRejection = owner && workerHead ? async (digest: string) => {
+    if (digest !== pass.receipt.returnDigest) return;
+    await advancePlacement(context.stateRoot, owner, workerHead, {
+     rejectedJob: request.jobId, requestDigest: pass.receipt.requestDigest, receipt: receiptProof(pass.receipt).receipt,
+    });
+   } : undefined;
+   return { code, deadlineMs: request.deadlineMs, recordAdoption, recordRejection, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

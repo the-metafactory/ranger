@@ -71,6 +71,7 @@ function initialize(db: Database) {
   CREATE TABLE IF NOT EXISTS placement_admissions (
    request TEXT PRIMARY KEY, host TEXT, endpoint TEXT, fingerprint TEXT NOT NULL, intent TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS placement_rejections (job TEXT PRIMARY KEY, receipt TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS placement_progress (
    job TEXT PRIMARY KEY, digest TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('disconnected','receipt','adopted','verified')),
    receipt TEXT, revision TEXT
@@ -264,7 +265,7 @@ type PlacementScope = Pick<PlacementRecord, "repository" | "scopeId" | "generati
 export type PlacementOwner = Required<Pick<PlacementRecord, "repository" | "scopeId" | "generation" | "attemptId" | "sessionId">>;
 
 export interface PlacementProgress {
- stage: "disconnected" | "receipt" | "adopted" | "verified";
+ stage: "disconnected" | "receipt" | "rejected" | "adopted" | "verified";
  receipt: string | null;
  revision: string | null;
 }
@@ -283,10 +284,13 @@ export function listPlacementObservations(root: string, scopes: readonly Placeme
   if (!hasTable(db, "placements")) return undefined;
   const progress = hasTable(db, "placement_progress") ? "placement_progress"
    : "(SELECT NULL AS job,NULL AS digest,NULL AS stage,NULL AS receipt,NULL AS revision WHERE 0)";
+  const stage = hasTable(db, "placement_rejections") ? `CASE WHEN g.stage='receipt' AND EXISTS (
+   SELECT 1 FROM placement_rejections AS r WHERE r.job=g.job AND r.receipt=g.receipt
+  ) THEN 'rejected' ELSE g.stage END` : "g.stage";
   const rows = db.query<ObservationRow, [string]>(`WITH requested(repository,scope,generation) AS (
    SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)
   )
-  SELECT p.sequence,p.decision,p.status,g.stage,g.receipt,g.revision FROM placements AS p
+  SELECT p.sequence,p.decision,p.status,${stage} AS stage,g.receipt,g.revision FROM placements AS p
   LEFT JOIN ${progress} AS g ON p.job=g.job AND g.digest=json_extract(p.decision,'$.requestDigest')
    AND p.sequence=(SELECT max(sequence) FROM placements WHERE scope=p.scope AND job IS NOT NULL)
   WHERE p.sequence IN (
@@ -318,14 +322,23 @@ export function markDisconnected(root: string, request: WorkerRequest) {
   .run(request.scopeId, request.jobId, digest).changes === 1);
 }
 
-export function advancePlacement(root: string, owner: PlacementOwner, revision: string, event: { adoptedJob: string } | "verified") {
+type PlacementEvent = { adoptedJob: string } | "verified" | { rejectedJob: string; requestDigest: string; receipt: string };
+
+export function advancePlacement(root: string, owner: PlacementOwner, revision: string, event: PlacementEvent) {
  return write(root, db => {
   const row = latest(db, owner.scopeId);
   if (row?.status !== "receipt" || !row.jobId || !row.requestDigest ||
    row.generation !== owner.generation || row.repository !== owner.repository ||
    row.attemptId !== owner.attemptId || row.sessionId !== owner.sessionId) return false;
+  if (event !== "verified" && "rejectedJob" in event) {
+   if (row.jobId !== event.rejectedJob || row.requestDigest !== event.requestDigest) return false;
+   return db.query(`INSERT OR IGNORE INTO placement_rejections(job,receipt)
+    SELECT job,receipt FROM placement_progress WHERE job=? AND digest=? AND receipt=? AND revision=? AND stage='receipt'`)
+    .run(row.jobId, row.requestDigest, event.receipt, revision).changes === 1;
+  }
   if (event !== "verified" && row.jobId !== event.adoptedJob) return false;
-  return db.query("UPDATE placement_progress SET stage=? WHERE job=? AND digest=? AND revision=? AND stage=?")
+  return db.query(`UPDATE placement_progress SET stage=? WHERE job=? AND digest=? AND revision=? AND stage=?
+   AND NOT EXISTS (SELECT 1 FROM placement_rejections AS r WHERE r.job=placement_progress.job AND r.receipt=placement_progress.receipt)`)
    .run(event === "verified" ? "verified" : "adopted", row.jobId, row.requestDigest, revision,
     event === "verified" ? "adopted" : "receipt").changes === 1;
  });

@@ -12,7 +12,7 @@ Each observation carries a digest of the scoped request, a selection mode, targe
 | refused | Admission refused the request or the coordinator confirmed it did not send the job. A refusal before an attempt has no attempt or session identity. |
 | disconnected | The exchange ended ambiguously. The assignment stays on the original executor. |
 | awaiting-verification | The saved receipt matches its request. Adoption and independent verification are separate observations. |
-| failed | A validated receipt records a nonzero exit. |
+| failed | A validated receipt records a nonzero exit, or the supervisor definitively rejects the matching Git return before adoption. Cleanup evidence remains independent. |
 | cancelled | Ranger recorded a stop request. Remote cleanup remains unknown without separate confirmation. |
 | verified | The supervisor adopted the returned revision and recorded passing tests on that revision under the same ownership. |
 | unknown | The facts cannot establish the current outcome. |
