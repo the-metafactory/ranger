@@ -26,6 +26,14 @@ export class GraphError extends OperationFailure {
 }
 
 /**
+ * Whether a graph read or forge read failed because the forge has no such
+ * issue. Soma and gh surface only text, so this is the one place that reads it.
+ */
+export function forgeNotFound(failure: string): boolean {
+ return /\bHTTP (?:404|410)\b|\bNot Found\b/.test(failure);
+}
+
+/**
  * A graph read the forge refused for rate limiting — GitHub's hourly
  * allowance or a secondary (burst/concurrency) limit, or a GitLab 429.
  * Distinct from GraphError so callers can defer instead of failing

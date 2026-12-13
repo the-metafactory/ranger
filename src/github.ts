@@ -360,6 +360,19 @@ export async function issueLabels(
  );
 }
 
+/** Where an issue lives now: GitHub answers a transferred issue's old URL with its new home. */
+export async function issueHome(
+ repo: string,
+ number: number,
+ token: string,
+): Promise<{ repo: string; number: number }> {
+ const raw = await ghApi(token, [`repos/${repo}/issues/${number}`], `issue #${number}`) as { html_url?: unknown } | null;
+ const url = typeof raw?.html_url === "string" ? /^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)$/.exec(raw.html_url) : null;
+ if (url === null) throw new GitHubError(`issue #${number} on ${repo} has no valid html_url`);
+ const [, home, issue] = url;
+ return { repo: home, number: Number(issue) };
+}
+
 export async function issueCreatedAt(
  repo: string,
  number: number,
