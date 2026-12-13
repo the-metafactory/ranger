@@ -235,7 +235,8 @@ function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshConte
     throw new WorkerSubmissionPending(`No verified worker result. Look up saved job ${request.jobId} before resubmission`, { cause: error });
    }
    if (pass.bundle) await writeFile(returnBundle, pass.bundle, { flag: "wx", mode: 0o600 });
-   const { code, workerHead, measurements, egress } = pass.receipt;
+   const { receipt } = pass;
+   const { code, workerHead, measurements, egress } = receipt;
    const owner = context.liveWork && pass.bundle ? {
     ...context.liveWork, generation: request.generation, repository: request.repository, scopeId: request.scopeId,
    } : undefined;
@@ -243,12 +244,12 @@ function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshConte
     await advancePlacement(context.stateRoot, owner, tip, { adoptedJob: request.jobId });
    } : undefined;
    const recordRejection = owner && workerHead ? async (digest: string) => {
-    if (digest !== pass.receipt.returnDigest) return;
+    if (digest !== receipt.returnDigest) return;
     await advancePlacement(context.stateRoot, owner, workerHead, {
-     rejectedJob: request.jobId, requestDigest: pass.receipt.requestDigest, receipt: receiptProof(pass.receipt).receipt,
+     rejectedJob: request.jobId, requestDigest: receipt.requestDigest, receipt: receiptProof(receipt).receipt,
     });
    } : undefined;
-   return { code, deadlineMs: request.deadlineMs, recordAdoption, recordRejection, workerHead: workerHead ?? undefined, blockedReport: pass.receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
+   return { code, deadlineMs: request.deadlineMs, recordAdoption, recordRejection, workerHead: workerHead ?? undefined, blockedReport: receipt.blockedReport, measurements, egress, stdout: "", stderr: code ? `Worker pass exited ${code}` : "" };
   },
  };
 }

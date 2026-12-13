@@ -437,9 +437,11 @@ function configRecords(
  */
 export function isTrackedHead(ref: string): boolean {
  const prefix = "refs/heads/";
- if (!ref.startsWith(prefix)) return false;
- const name = ref.slice(prefix.length);
- if (name === "" || name.startsWith("-") || name.endsWith(".")) return false;
+ return ref.startsWith(prefix) && ref[prefix.length] !== "-" && isGitReference(ref);
+}
+
+export function isGitReference(name: string): boolean {
+ if (!name.startsWith("refs/") || name.endsWith(".")) return false;
  if (name.includes("..") || name.includes("@{") || /[\x00-\x20\x7f~^:?*[\\]/.test(name)) return false;
  return name.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
 }

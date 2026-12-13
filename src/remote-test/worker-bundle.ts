@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isGitReference } from "../git-ops.ts";
 import { observePlacement } from "./placement-evidence.ts";
 import { workerGit as git, WorkerDeadline } from "./worker-git.ts";
 import type { WorkerRefusal } from "./worker-request.ts";
@@ -170,12 +171,23 @@ export async function bundlePrerequisites(bundlePath: string): Promise<string[]>
  const [signature, ...lines] = text.slice(0, end).split("\n");
  if (signature !== "# v2 git bundle" && signature !== "# v3 git bundle") throw new InvalidWorkerReturn("header", "return bundle is not a git bundle");
  const prerequisites: string[] = [];
+ const references = new Set<string>();
  for (const line of lines) {
-  if (!line.startsWith("-")) continue;
-  const sha = line.slice(1, 41);
-  if (!SHA.test(sha)) throw new InvalidWorkerReturn("header", "return bundle names a malformed prerequisite");
-  prerequisites.push(sha);
+  if (signature === "# v3 git bundle" && line.startsWith("@") && !prerequisites.length && !references.size) continue;
+  if (line.startsWith("-")) {
+   const sha = line.slice(1, 41);
+   if (references.size || !SHA.test(sha) || (line.length > 41 && line[41] !== " ")) throw new InvalidWorkerReturn("header", "return bundle names a malformed prerequisite");
+   prerequisites.push(sha);
+   continue;
+  }
+  const ref = line.slice(41);
+  if (!SHA.test(line.slice(0, 40)) || line[40] !== " " || references.has(ref) ||
+      (ref !== "HEAD" && !isGitReference(ref))) {
+   throw new InvalidWorkerReturn("header", "return bundle names a malformed reference");
+  }
+  references.add(ref);
  }
+ if (!references.has("HEAD")) throw new InvalidWorkerReturn("header", "return bundle lacks HEAD");
  return prerequisites;
 }
 

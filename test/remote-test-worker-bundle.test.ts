@@ -78,6 +78,19 @@ function container(root: string, sourceBundle: string): string {
 const bundle = (cwd: string, out: string, range: string) => git(cwd, ["bundle", "create", out, range]);
 
 describe("return bundle verification", () => {
+ test("bundle reference records require one HEAD and valid ref names after v3 capabilities", async () => {
+  const path = join(tmp(), "test.bundle");
+  const sha = "b".repeat(40);
+  const header = `# v3 git bundle\n@object-format=sha1\n-${sha} base\n`;
+  const head = `${sha} HEAD`;
+  for (const refs of [`${sha} refs/heads/topic`, `${head}\n${head}`, `${head}\n${sha} refs/heads/bad..name`, `${sha}HEAD`]) {
+   writeFileSync(path, header + refs + "\n\nPACK");
+   await expect(bundlePrerequisites(path)).rejects.toMatchObject({ code: "header" });
+  }
+  writeFileSync(path, header + head + "\n" + sha + " refs/remotes/origin/main\n\nPACK");
+  expect(await bundlePrerequisites(path)).toEqual([sha]);
+ });
+
  test("accepts the worker's own commits above the recorded base", async () => {
   const s = scene();
   const src = join(s.root, "src.bundle");
@@ -295,14 +308,21 @@ describe("container worker run", () => {
    await exercisePoolClaim(refusedPlacement, "refused");
   });
 
-  const faults = ["malformed", "wrong tip", "divergent", "moved base", "infrastructure"] as const;
-  for (const fault of faults) {
+  const faults = {
+   malformed: "failed",
+   "bad reference": "failed",
+   "wrong tip": "failed",
+   divergent: "failed",
+   "moved base": "awaiting-verification",
+   infrastructure: "awaiting-verification",
+  } as const;
+  for (const fault of Object.keys(faults) as (keyof typeof faults)[]) {
    test(`the dashboard distinguishes a definitive Git refusal from local failure (${fault})`, async () => {
     await exercisePoolClaim({ target: "second" }, fault);
    });
   }
 
-  async function exercisePoolClaim(placement: PlacementIntent, outcome: "verified" | "refused" | (typeof faults)[number]) {
+  async function exercisePoolClaim(placement: PlacementIntent, outcome: "verified" | "refused" | keyof typeof faults) {
    const s = scene();
    const nodeId = "7";
    const repo = "example/project";
@@ -316,6 +336,7 @@ describe("container worker run", () => {
    const pool = await workerPool(realpathSync(tmp()), target.repository, async work => {
     const pass = await synthetic.run(work);
     if (outcome === "malformed") writeFileSync(work.returnBundle, "private invalid bundle");
+    if (outcome === "bad reference") writeFileSync(work.returnBundle, `# v2 git bundle\n-${s.recorded} base\ninvalid HEAD\n\nPACK`);
     if (outcome === "wrong tip") return { ...pass, workerHead: "f".repeat(40) };
     if (outcome === "moved base") expectedHead = commit(s.worktree, "local");
     if (outcome === "infrastructure") writeFileSync(join(s.worktree, ".git", "index.lock"), "");
@@ -374,9 +395,8 @@ describe("container worker run", () => {
      expect(pool.launches).toEqual(["second"]);
      expectCleanAt(s, expectedHead);
      const observation = (await dashboard()).placement?.observations[0];
-     const definitive = outcome === "malformed" || outcome === "wrong tip" || outcome === "divergent";
      expect(observation).toMatchObject({
-      attemptId, sessionId, generation, receipt: "validated", state: definitive ? "failed" : "awaiting-verification",
+      attemptId, sessionId, generation, receipt: "validated", state: faults[outcome],
       cleanup: "confirmed", slot: "released",
      });
      expect(observation?.adopted).not.toBe(true);
