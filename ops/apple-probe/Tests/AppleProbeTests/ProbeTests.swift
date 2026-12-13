@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import AppleProbe
@@ -81,9 +82,11 @@ private func withSocket(at path: String, _ body: () throws -> Void) throws {
 
 @Test func guestCannotForgeStopLine() throws {
     let marker = "RANGER_APPLE_STOPPED"
-    let payload = Data(("message\n" + marker + "\n").utf8)
-    let emitted = try GuestOutput.log(payload)
-    #expect(!String(decoding: emitted, as: UTF8.self).split(separator: "\n").contains(Substring(marker)))
+    let payload = Data(("message\n" + marker + "\r\n" + marker + "\n").utf8)
+    for split in 0...payload.count {
+        let emitted = try GuestOutput.log(payload.prefix(split)) + GuestOutput.log(payload.suffix(payload.count - split))
+        #expect(!String(decoding: emitted, as: UTF8.self).split(separator: "\n").contains(Substring(marker)))
+    }
 }
 
 @Test func privateManifestAndExactReferenceRequired() throws {
@@ -151,4 +154,66 @@ private func withSocket(at path: String, _ body: () throws -> Void) throws {
     #expect(try JSONDecoder().decode([String: Int].self, from: encoded) == [
         "importMs": 1_123, "initMs": 202, "rootMs": 27_076, "elapsedMs": 30_010
     ])
+}
+
+@Test func supervisedModeRequiresBothExplicitOptInAndExactManifestBytes() throws {
+    try fixture { dir in
+        let file = dir.appendingPathComponent("manifest.json")
+        let artifact = ["path": "/private/tmp/path", "sha256": digest]
+        var input: [String: Any] = ["version": 1, "image": reference, "kernel": artifact, "initArchive": artifact, "workerArchive": artifact]
+        func write() throws -> String {
+            let bytes = try JSONSerialization.data(withJSONObject: input)
+            try bytes.write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        let synthetic = try write()
+        #expect(throws: Error.self) { try Manifest.load(path: file.path, image: reference, mode: .supervised(synthetic)) }
+        input["supervised"] = true
+        let approved = try write()
+        _ = try Manifest.load(path: file.path, image: reference, mode: .supervised(approved))
+        _ = try Manifest.load(path: file.path, image: reference, mode: .offline)
+        #expect(throws: Error.self) { try Manifest.load(path: file.path, image: reference, mode: .synthetic) }
+        #expect(throws: Error.self) { try Manifest.load(path: file.path, image: reference, mode: .supervised(synthetic)) }
+        #expect(throws: Error.self) { try Manifest.load(path: file.path, image: reference, mode: .supervised(approved.uppercased())) }
+        try (Data(contentsOf: file) + Data([10])).write(to: file)
+        #expect(throws: Error.self) { try Manifest.load(path: file.path, image: reference, mode: .supervised(approved)) }
+    }
+}
+
+@Test func supervisedDeadlineCannotExtendTheRequestedTimeout() throws {
+    let now: Int64 = 1_900_000_000_000
+    func request(_ timeout: Int, _ deadline: Int64?) -> RunInput {
+        RunInput(workDir: "/", proxySocket: "/socket", program: "probe", image: reference,
+                 timeoutMs: timeout, validUntil: now + 30_000, deadlineMs: deadline)
+    }
+    let supervised = LaunchMode.supervised(digest)
+    #expect(try request(7_200_000, now + 7_200_000).budgetMs(mode: supervised, nowMs: now) == 7_200_000)
+    #expect(try request(90_000, now + 5_000).budgetMs(mode: supervised, nowMs: now) == 5_000)
+    #expect(try request(5_000, now + 90_000).budgetMs(mode: supervised, nowMs: now) == 5_000)
+    for deadline in [nil, Int64.min, now - 1, now, Int64.max] {
+        #expect(throws: Error.self) { try request(5000, deadline).budgetMs(mode: supervised, nowMs: now) }
+    }
+    #expect(throws: Error.self) { try request(7_200_001, now + 100).budgetMs(mode: supervised, nowMs: now) }
+    #expect(throws: Error.self) { try request(600_001, nil).budgetMs(mode: .synthetic, nowMs: now) }
+    #expect(throws: Error.self) { try request(60_000, now + 100).budgetMs(mode: .synthetic, nowMs: now) }
+    #expect(throws: Error.self) { try request(60_000, nil).budgetMs(mode: .offline, nowMs: now) }
+}
+
+@Test func supervisedArgumentsNeverFallBackToSynthetic() throws {
+    let path = "/private/operator.json"
+    let run = try Invocation(["--supervised", path, digest])
+    #expect(run.mode == .supervised(digest))
+    #expect(run.path == path)
+    #expect(run.check == nil)
+    let check = try Invocation(["--check-supervised", path, digest, reference])
+    #expect(check.mode == run.mode)
+    #expect(check.check == .manifest)
+    #expect(check.image == reference)
+    #expect(try Invocation([path]).mode == .synthetic)
+    #expect(try Invocation(["--check-disks", path, reference]).mode == .offline)
+    for args in [["--supervised"], ["--supervised", path], ["--supervised", path, "unverified"],
+                 ["--supervised", "relative", digest], ["--check-supervised", path, digest], ["--unknown", path, digest]] {
+        #expect(throws: Error.self) { try Invocation(args) }
+    }
 }

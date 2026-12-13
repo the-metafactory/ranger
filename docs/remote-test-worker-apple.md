@@ -1,8 +1,46 @@
-# Apple worker isolation probe
+# Apple worker isolation and supervised admission
 
 [Ranger's hardware check](https://github.com/the-metafactory/ranger/issues/668) found that a process rlimit alone left the guest's cgroup process and swap limits unlimited. The [Apple container 1.7.1 CLI](https://github.com/apple/container/blob/1.7.1/docs/command-reference.md) lacks the required controls. The synthetic probe uses [Apple Containerization 0.54.0](https://github.com/apple/containerization/tree/0.54.0) directly. The older CLI adapter and its publication relay remain covered by fixtures. There is no automatic fallback to either the CLI or Podman.
 
-Production refuses `runtime: "apple"` before reading a model credential or starting an engine. Podman remains the default container engine. Only the isolated synthetic probe supplies a Swift helper and loopback model double.
+Podman remains the default. Setting `runtime: "apple"` alone refuses execution. The [SSH worker receiver](remote-worker-ssh.md) requires separate operator configuration, a pinned helper and manifest, and a placed request with fresh evidence. The synthetic probe uses its own manifest and a loopback model double.
+
+## Supervised receiver, disabled by default
+
+The [activation checkpoint](https://github.com/the-metafactory/ranger/issues/674) requires independent review and an explicit operator decision. Preparing a configuration does not authorize installing a service, accessing a project key, spending or dispatching work. The [physical prototype](https://github.com/the-metafactory/ranger/issues/668) tested synthetic data. Verify the installed test lane separately before enabling placement.
+
+Keep the initiating laptop excluded on the coordinator. Use one dedicated non-admin account on an approved Apple silicon executor. Restrict SSH to the reviewed receiver command and trusted coordinator. Protect configuration outside checkouts in canonical operator-owned directories with mode `0700`, single-link files with mode `0600` and a signed release helper with mode `0500`. Use a short socket directory for Darwin's Unix socket limit. Keep the operator's credential, configuration and ledger out of the guest.
+
+1. Follow the build and disk checks below. Use a separate copy of the manifest with the additional top-level field `"supervised": true`. Pin its exact bytes and the signed helper using lowercase SHA-256 hex. Recheck signatures, dependency revisions, image descriptor and all three artifact hashes after every change. The synthetic launch rejects a supervised manifest.
+2. In the private SSH container file set `"runtime": "apple"` and `capacityDirectory`. Keep the existing image digest, project, budget reader, timeout and restricted proxy settings. The test executor configuration must specify the same physical slot directory and executor ID. Its path must identify the configuration actually used by the test service.
+3. Add the following optional field to the private receiver file only after authorization. Substitute the two actual loopback endpoints for the application and its contract. Remove the field to disable new Apple launches.
+
+```json
+{
+  "apple": {
+    "enabled": true,
+    "helper": "/private/ranger/bin/ranger-apple-probe",
+    "helperSha256": "<signed helper sha256>",
+    "manifest": "/private/ranger/images/supervised.json",
+    "manifestSha256": "<manifest sha256>",
+    "testConfigFile": "/private/ranger/test-executor.json",
+    "healthUrls": ["http://127.0.0.1:8080/", "http://127.0.0.1:8080/contract"]
+  }
+}
+```
+
+The receiver checks the test configuration, local slot and two distinct loopback HTTP responses. Both must return HTTP 200 within two seconds with complete bodies of at most 64 KiB. Run the receiver without HTTP, HTTPS or ALL proxy environment variables.
+
+The receiver uses free 16 KiB pages from `vm_stat` and deducts rounded-up one-minute load from available CPU parallelism. After reserving one extra CPU and 128 MiB for the VM, two cores and 2.5 GiB must remain. The earlier of local and coordinator expiry applies. Budget admission, atomic slot acquisition and guest isolation checks still apply. The model credential stays on the host. No request can supply a helper, health URL or engine override. The supervisor verifies the returned Git bundle before adoption.
+
+## Verification and rollback
+
+Run `bun test test/apple-receiver.test.ts test/apple-admission.test.ts` for offline refusal, replay, interruption and test executor contention. The receiver tests substitute the local capacity sample and guest process. They cannot prove which configuration an installed service uses.
+
+Before the trial, under separate operator authorization, keep real submissions disabled. Check the installed test lane against the intended slot in both directions with bounded synthetic work. Require a busy refusal before the second engine starts. Confirm application health, no duplicate generation on reconnect, verified Git return, and release only after teardown. Stop if anything is uncertain.
+
+To roll back, stop new coordinator admissions, drain the current pass and remove the receiver's `apple` field while keeping the Apple runtime selected. Confirm a fresh submission is refused and exact receipt lookup still works. Preserve the ledger and restore the previously reviewed settings only after inspection. Never redirect a pending job to another engine or the laptop.
+
+An interrupted or unacknowledged guest can leave an uncertain ledger entry, a held slot and a private payload. Keep admission disabled. Independently verify account processes, VM teardown, open disk and workspace handles, socket closure and both health checks. Match the reservation to the original attempt and verify its identity has not changed. Quarantine the payload and reconcile that exact owner and ledger under operator control. Never clear a reservation on elapsed time alone.
 
 ## Verification before running a VM
 

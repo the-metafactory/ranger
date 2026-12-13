@@ -17,7 +17,7 @@ export type EgressRefusalReason = "host" | "path" | "requests" | "bytes";
 export interface EgressRefusal { status: 403 | 413 | 429; reason: EgressRefusalReason }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
-const PRINTABLE = /^[!-~]+$/;
+export const WorkerCredentialSchema = z.string().min(1).max(4096).regex(/^[!-~]+$/);
 
 const SocketPathSchema = z.string().min(1).max(4096)
  .refine((path) => isAbsolute(path) && !path.includes("\0") && !/[\n\r]/.test(path));
@@ -32,7 +32,7 @@ function refusedDial(value: string): boolean {
 
 const CommonOptionsSchema = z.object({
  socketPath: SocketPathSchema,
- credential: z.string().min(1).max(4096).regex(PRINTABLE),
+ credential: WorkerCredentialSchema,
  maxRequests: z.number().int().positive().safe().default(EGRESS_CEILINGS.requests),
  maxBytes: z.number().int().positive().safe().default(EGRESS_CEILINGS.bytes),
  dial: z.string().max(512).refine((value) => !refusedDial(value), { message: "Expected http://host[:port] or https://host[:port]" }).optional(),

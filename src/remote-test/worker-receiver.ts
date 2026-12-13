@@ -3,6 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { SubstratesSchema } from "../config.ts";
 import { hookStopReason } from "../substrate.ts";
+import { AppleReceiverSchema, type AppleReceiverDeps } from "./apple-receiver.ts";
 import { NameSchema, RepositoryIdSchema } from "./contract.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { readBundleSnapshot } from "./ssh-client.ts";
@@ -18,6 +19,7 @@ const ReceiverSchema = z.object({
  repository: RepositoryIdSchema,
  stateRoot: absolute,
  configFile: absolute,
+ apple: AppleReceiverSchema.optional(),
  substrates: SubstratesSchema.default({}),
 }).strict();
 
@@ -54,8 +56,8 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
  }
 }
 
-export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unknown, transport?: ContainerWorkerTransport) {
- const { executorId, repository, stateRoot, configFile, substrates } = ReceiverSchema.parse(config);
+export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unknown, transport?: ContainerWorkerTransport, deps?: AppleReceiverDeps) {
+ const { executorId, repository, stateRoot, configFile, substrates, apple } = ReceiverSchema.parse(config);
  const { iterator, header, rest } = await readSshHeader(input);
  const request = WorkerRequestSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(header)));
  if (request.executorId !== executorId || request.repository !== repository) throw Error("Worker target mismatch");
@@ -80,7 +82,10 @@ export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unkn
   if (!source) pass = await lookupRecordedPass(stateRoot, request);
   else {
    if (count !== request.sourceBytes || workerBundleDigest(source) !== request.sourceDigest) throw Error("Invalid worker source");
-   const runner = transport ?? createContainerWorkerTransport({ kind: "container", configFile, stateRoot }, { config: { substrates }, deadlineMs: request.deadlineMs, capacityValidUntil: request.capacityValidUntil });
+   const runner = transport ?? createContainerWorkerTransport({ kind: "container", configFile, stateRoot }, {
+    config: { substrates }, deadlineMs: request.deadlineMs, capacityValidUntil: request.capacityValidUntil,
+    ...(apple && { appleReceiver: { policy: apple, executorId, deps } }),
+   });
    pass = await runRecordedPass(stateRoot, request, () => execute(stateRoot, request, source, runner));
   }
   if (!pass) throw Error("Worker result unavailable");

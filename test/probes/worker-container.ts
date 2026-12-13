@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { appleFrameworkProbe } from "./apple-framework.ts";
+import { appleFrameworkProbe } from "../../src/remote-test/apple-framework.ts";
 import { SubstratesSchema } from "../../src/config.ts";
 import { containerWorkerRun } from "../../src/remote-test/worker-bundle.ts";
 import { createContainerWorkerTransport } from "../../src/remote-test/worker-container.ts";
