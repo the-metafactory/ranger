@@ -65,6 +65,10 @@ const ClaudeSessionSchema = z.object({
 export type ClaudeSession = z.infer<typeof ClaudeSessionSchema>;
 
 const MapSchema = z.object({
+ planning: z.object({
+  file: z.string().refine(p => isAbsolute(p)),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+ }).strict().optional(),
  reachable: z.string().url().optional(),
  /** Bare GitHub or forge-qualified ref — the repo whose issues hold the work graph. */
  repo: RepoSchema,
@@ -187,6 +191,9 @@ const MapSchema = z.object({
  localCheckout: z.string().optional(),
  claudeSession: ClaudeSessionSchema.optional(),
 }).transform(({ repo, ...map }) => ({ ...map, ...repo })).superRefine((map, ctx) => {
+ if (map.forgeRef.forge !== "github" && map.planning) {
+  ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["planning"], message: "planning requires GitHub work identities" });
+ }
  if (map.forgeRef.forge !== "github" && map.advisoryChecks.length > 0) {
   ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["advisoryChecks"], message: "advisoryChecks is GitHub-only; remove it from this map" });
  }

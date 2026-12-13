@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { fixture, at } from "./planning-fixture.ts";
+import { digest } from "../src/planning.ts";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { planningGate } from "../src/planning-gate.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -565,8 +568,8 @@ describe("approved worker placement", () => {
   expect((await buildNow("10", r.ctx({ readFrontier }))).nodeId).toBe("10");
  });
 
- test("a placed brief stays held after approval until the matching start", async () => {
-  const r = rig();
+ test.each([false, true])("a placed brief stays held after approval until the matching start (planning %s)", async enabled => {
+  const r = enabled ? planned() : rig();
   const digest = new Bun.CryptoHasher("sha256").update(JSON.stringify(placement)).digest("hex");
   const marker = `<!-- ranger-placement-v1: ${digest} -->`;
   const context = (body: string, choice?: { target: string }, autonomy = "propose") => r.ctx({
@@ -579,6 +582,7 @@ describe("approved worker placement", () => {
    untouched(r, "10");
   }
   expect(await buildNow("10", context(marker, placement))).toMatchObject({ placementDigest: digest });
+  if (enabled) expect(r.journal.lastEventDetail("planning", REPO, "10")).toContain("reserved");
  });
 
  test("a malformed or conflicting choice never claims work", async () => {
@@ -623,6 +627,117 @@ describe("approved worker placement", () => {
    const result = Bun.spawnSync([process.execPath, "src/cli.ts", "build-now", "10", "-m", REPO, "-c", "/nonexistent/fixture", ...flags]);
    expect(result.exitCode).not.toBe(0);
    expect(result.stderr.toString()).toContain("Invalid placement");
+  }
+ });
+});
+
+function planned(input = fixture(), mode = 0o600) {
+ const r = rig();
+ const file = r.ctx().configPath + ".private";
+ const raw = JSON.stringify(input);
+ writeFileSync(file, raw, { mode });
+ const sha256 = digest(raw);
+ r.config.maps[0].planning = { file, sha256 };
+ return { ...r, file, sha256 };
+}
+
+describe("fresh claims with an explicitly pinned planning snapshot", () => {
+ test("rank reads one reservation per pass and claim checks still read fresh state", async () => {
+  const r = planned();
+  const gate = await planningGate(r.config.maps[0], r.journal, () => new Date(at));
+  const reads = spyOn(r.journal, "getHealth");
+  try {
+   const nodes = ["10", "11", "12"].map(id => ({ id }));
+   expect(gate!.order(nodes)).toEqual([nodes[1], nodes[0]]);
+   expect(reads).toHaveBeenCalledTimes(1);
+   expect(gate!.refusal("11", true)).toBeNull();
+   expect(gate!.order(nodes)).toEqual([]);
+   expect(gate!.refusal("10", false)).toContain("already-reserved");
+   expect(reads).toHaveBeenCalledTimes(4);
+  } finally { reads.mockRestore(); }
+ });
+
+ test("a changed digest cannot reuse the former approval on the same map", async () => {
+  const r = planned();
+  const pin = r.config.maps[0].planning!;
+  const check = () => planningGate(r.config.maps[0], r.journal, () => new Date(at));
+  expect((await check())!.refusal("10", false)).toBeNull();
+  const changed = fixture();
+  changed.estimates[0].estimated.costMinor = 50;
+  const bytes = JSON.stringify(changed);
+  writeFileSync(r.file, bytes);
+  pin.sha256 = digest(bytes);
+  expect((await check())!.refusal("10", false)).toContain("costMinor:hard");
+ });
+
+ test("one reservation per observation even across distinct nodes", async () => {
+  const r = planned();
+  expect(await buildNow("10", r.ctx())).toMatchObject({ pid: 4242 });
+  expect(JSON.parse(r.journal.lastEventDetail("planning", REPO, "10")!)).toEqual({
+   phase: "reserved", snapshot: r.sha256, weight: -1, reasons: ["costMinor:soft", "humanMinutes:below-target"],
+  });
+  expect(await refusal(buildNow("11", r.ctx()))).toContain("already-reserved");
+  expect(r.claimed).toEqual(["10"]);
+  expect(r.spawned).toHaveLength(1);
+ });
+
+ test("veto still wins and leaves planning authority untouched", async () => {
+  const r = planned();
+  r.journal.recordVeto({ repo: REPO, nodeId: "10", commentId: "c1" });
+  expect(await refusal(buildNow("10", r.ctx()))).toContain("vetoed");
+  untouched(r, "10");
+ });
+
+ test("expired while announcing makes no claim", async () => {
+  const r = planned();
+  let time = at;
+  const why = await refusal(buildNow("10", r.ctx({
+   now: () => new Date(time),
+   announce: async () => { time += 60_000; return { messageId: "announced" }; },
+  })));
+  expect(why).toContain("outside-window");
+  expect(r.claimed).toEqual([]);
+  expect(r.spawned).toEqual([]);
+  expect(r.journal.getWorker("10", REPO)).toBeNull();
+ });
+
+ test("zero-demand relief requires the pinned estimates and leaves a receipt", async () => {
+  const input = fixture();
+  input.handoff.entries[0].preview.protectedTime = true;
+  input.handoff.entries[0].preview.budgets.attentionMinutes.used = 100;
+  const changed = planned(input);
+  input.estimates[0].estimated.humanMinutes = input.estimates[0].estimated.attentionMinutes = 0;
+  writeFileSync(changed.file, JSON.stringify(input));
+  expect(await refusal(buildNow("10", changed.ctx()))).toContain("unavailable");
+  expect(changed.spawned).toEqual([]);
+  const approved = planned(input);
+  expect(await buildNow("10", approved.ctx())).toMatchObject({ pid: 4242 });
+  expect(approved.journal.lastEventDetail("planning", REPO, "10")).toContain("zero-human-and-attention");
+ });
+
+ test("withdrawing the pin file during announcement prevents reservation", async () => {
+  const r = planned();
+  expect(await refusal(buildNow("10", r.ctx({
+   announce: async () => { writeFileSync(r.file, "{}"); return { messageId: "announced" }; },
+  })))).toContain("unavailable");
+  expect(r.claimed).toEqual([]);
+  expect(r.spawned).toEqual([]);
+ });
+
+ test("unknown, untrusted, changed or over-budget input cannot be forced", async () => {
+  const over = fixture();
+  over.estimates[0].estimated.costMinor = 50;
+  const changed = planned();
+  writeFileSync(changed.file, JSON.stringify(over));
+  const missing = planned();
+  missing.config.maps[0].planning!.file += "-missing";
+  for (const r of [changed, missing, planned(fixture(), 0o644), planned(over)]) {
+   expect(await refusal(buildNow("10", r.ctx({ force: true })))).toContain("planning held");
+   expect(r.announced).toEqual([]);
+   expect(r.claimed).toEqual([]);
+   expect(r.spawned).toEqual([]);
+   expect(r.journal.getWorker("10", REPO)).toBeNull();
+   expect(r.journal.lastEventDetail("planning", REPO, "10")).not.toContain(r.file);
   }
  });
 });

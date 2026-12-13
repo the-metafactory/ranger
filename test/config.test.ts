@@ -400,3 +400,15 @@ describe("hostBusy and workers.busyLoad (O2)", () => {
     }
   });
 });
+
+test("fresh planning is optional, GitHub-only and requires an absolute file with an exact pin", () => {
+  const repo = "acme/widgets";
+  const planning = { file: "/private/evidence", sha256: "a".repeat(64) };
+  const config = (repo: string, planning?: object) => JSON.stringify({ maps: [{ repo, root: 1, planning }] });
+  withConfig(config(repo), path => expect(loadConfig(path, {}).config.maps[0].planning).toBeUndefined());
+  withConfig(config(repo, planning), path => expect(loadConfig(path, {}).config.maps[0].planning).toEqual(planning));
+  for (const raw of [
+    config(repo, { ...planning, file: "relative" }), config(repo, { ...planning, sha256: "x" }),
+    config(repo, { ...planning, bypass: true }), config("gitlab:gitlab.example.org/team/widgets", planning),
+  ]) withConfig(raw, path => expect(() => loadConfig(path, {})).toThrow(ConfigError));
+});

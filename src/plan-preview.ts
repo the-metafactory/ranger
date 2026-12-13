@@ -3,18 +3,14 @@ import { z } from "zod";
 import { readRequest } from "./request-stdin.ts";
 
 const quantity = z.number().int().min(0).max(Math.floor(Number.MAX_SAFE_INTEGER / 2));
-const budget = z.object({
- used: quantity.nullable(),
- estimated: quantity.nullable(),
- soft: quantity,
- hard: quantity,
-}).strict().refine(b => b.soft <= b.hard);
-const dimensions = {
- humanMinutes: budget,
- agentMinutes: budget,
- costMinor: budget,
- attentionMinutes: budget,
-};
+const limit = { used: quantity.nullable(), soft: quantity, hard: quantity };
+const ordered = (b: { soft: number; hard: number }) => b.soft <= b.hard;
+const budget = z.object({ ...limit, estimated: quantity.nullable() }).strict().refine(ordered);
+function fields<T extends z.ZodTypeAny>(schema: T) {
+ return { humanMinutes: schema, agentMinutes: schema, costMinor: schema, attentionMinutes: schema };
+}
+const dimensions = fields(budget);
+const measure = z.object({ ...dimensions, outcomes: quantity }).keyof();
 type Dimension = keyof typeof dimensions;
 const share = z.number().int().min(0).max(10_000).nullable();
 const identifier = z.string().regex(/^[A-Za-z0-9._-]{1,128}$/u);
@@ -29,6 +25,16 @@ const request = z.object({
  actualBps: share,
  budgets: z.object(dimensions).strict(),
 }).strict();
+
+export const handoffPreview = request.omit({ urgent: true }).extend({
+ measure, targetBps: share.unwrap(),
+ budgets: z.object(fields(z.object(limit).strict().refine(ordered))).strict(),
+}).refine(row => {
+ if (row.measure === "outcomes" || row.actualBps === null) return true;
+ const used = row.budgets[row.measure].used;
+ return used !== null && (used > 0 || row.actualBps === 0);
+});
+export const estimates = z.object(fields(quantity.nullable())).strict();
 
 type LimitState = "within" | "soft" | "hard" | "unknown";
 function isHumanDimension(dimension: Dimension): boolean {
@@ -47,14 +53,14 @@ function assess(dimension: Dimension, values: z.infer<typeof budget>) {
  return { dimension, ...values, projected, state, noDemand };
 }
 
-function recommendation(states: LimitState[], drift: number | null, protectedDemand: boolean, urgent: boolean) {
+function recommendation(states: LimitState[], drift: number | null, protectedDemand: boolean, urgent: boolean): "raise-priority" | "lower-priority" | "maintain" | "review" | "defer" | "seek-approval" {
  if (protectedDemand || states.includes("hard")) return urgent ? "seek-approval" : "defer";
  if (states.includes("unknown") || drift === null) return "review";
  if (states.includes("soft") || drift > 0) return "lower-priority";
  return drift < 0 ? "raise-priority" : "maintain";
 }
 
-export function previewPlan(input: unknown) {
+export function previewPlan(input: unknown, shareMeasure?: z.infer<typeof measure>) {
  const { budgets, actualBps, targetBps, protectedTime, urgent, ...identity } = request.parse(input);
  const driftBps = actualBps === null || targetBps === null ? null : actualBps - targetBps;
  const assessments = (Object.keys(dimensions) as Dimension[]).map(key => assess(key, budgets[key]));
@@ -67,8 +73,8 @@ export function previewPlan(input: unknown) {
   if (state !== "within") reasons.push(`${dimension}:${state}`);
  }
  if (protectedDemand) reasons.push("protected-time");
- if (driftBps === null) reasons.push("unknown-share");
- else reasons.push(driftBps > 0 ? "above-target" : driftBps < 0 ? "below-target" : "on-target");
+ const relation = driftBps === null ? "unknown-share" : driftBps > 0 ? "above-target" : driftBps < 0 ? "below-target" : "on-target";
+ reasons.push(shareMeasure ? `${shareMeasure}:${relation}` : relation);
  return {
   ...identity, kind: "preview" as const, actualBps, targetBps, driftBps, protectedTime, urgent, assessments,
   recommendation: recommendation(states, driftBps, protectedDemand, urgent), reasons,
@@ -80,7 +86,7 @@ function wholeNumbers(_key: string, value: unknown, context?: { source?: string 
  return value;
 }
 
-function parsePlan(text: string): unknown {
+export function parsePlan(text: string): unknown {
  const input: unknown = JSON.parse(text, wholeNumbers);
  const document = parseDocument(text, { schema: "json", uniqueKeys: true, prettyErrors: false });
  if (document.errors.length) throw new Error("Expected unique JSON object keys");
