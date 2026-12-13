@@ -107,6 +107,11 @@ static void execute(int fd, char *receiver, char *config) {
     _exit(1);
 }
 
+static int reap(int active) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) active--;
+    return active;
+}
+
 static int serve(int fd, struct sockaddr_un *addr, uid_t uid, char *receiver, char *config) {
     const char *path = addr->sun_path;
     if (!trusted(path, geteuid(), false) || !pin(receiver, true) || !pin(config, false)) return 1;
@@ -121,13 +126,14 @@ static int serve(int fd, struct sockaddr_un *addr, uid_t uid, char *receiver, ch
     struct pollfd listener = { .fd = fd, .events = POLLIN };
     if (!fcntl(fd, F_SETFL, O_NONBLOCK) && !listen(fd, 8) && !chmod(path, 0666)) {
         while (!stopping) {
-            while (waitpid(-1, NULL, WNOHANG) > 0) active--;
+            active = reap(active);
             int ready = poll(&listener, 1, 250);
             if (!ready || (ready < 0 && errno == EINTR)) continue;
             if (ready < 0 || !(listener.revents & POLLIN)) break;
             int client = accept(fd, NULL, NULL);
             if (client < 0 && (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (client < 0) break;
+            active = reap(active);
             if (!stopping && active < 4 && peer(client, uid)) {
                 pid_t child = fork();
                 if (child == 0) {

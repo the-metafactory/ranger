@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { compileWorkerSocket, socketTestRoot, socketTestUid, withWorkerSocket } from "./worker-socket-fixture.ts";
 
@@ -113,4 +113,63 @@ printf complete > "$3.finished"
  });
  expect(readFileSync(config+".accepted")).toEqual(payload);
  expect(readFileSync(config+".finished","utf8")).toBe("complete");
+});
+
+test("a listener with the wrong kernel UID receives no bytes even in a trusted directory", async () => {
+ const prefix = join(root,"directory-owner.h");
+ const client = join(root,"trusted-dir");
+ const path = join(root,"peer-check");
+ writeFileSync(path,"fixture",{mode:0o600});
+ writeFileSync(prefix,`#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include <sys/stat.h>
+#include <unistd.h>
+static int directory_stat(const char *path, struct stat *info) {
+    int result = lstat(path, info);
+    if (!result && S_ISDIR(info->st_mode) && info->st_uid == geteuid()) info->st_uid++;
+    return result;
+}
+#define lstat directory_stat
+`);
+ compileWorkerSocket(client,false,prefix);
+ await withWorkerSocket(receiver,path,async ({socket}) => {
+  const reply = invoke(client,"connect",socket,wrong);
+  expect(reply.exitCode).toBe(1);
+  expect(reply.stdout.length).toBe(0);
+ });
+ expect(readFileSync(path+".input").length).toBe(0);
+});
+
+test("the first connection after four completed receivers is admitted immediately", async () => {
+ const hold = join(root,"hold");
+ const path = join(root,"concurrency");
+ writeFileSync(path,"fixture",{mode:0o600});
+ writeFileSync(hold,`#!/bin/sh
+set -eu
+cat >/dev/null
+printf ready > "$3.$$"
+i=0
+while test ! -f "$3.open"; do
+ i=$((i+1))
+ test "$i" -lt 100
+ sleep 0.05
+done
+printf done
+`,{mode:0o500});
+ await withWorkerSocket(hold,path,async ({binary: client,socket}) => {
+  const children = Array.from({length:4},() => Bun.spawn([client,"connect",socket,uid],{
+   stdin:payload, stdout:"pipe", stderr:"pipe",
+  }));
+  try {
+   const until = Date.now()+3000;
+   const ready = () => readdirSync(root).filter(name => name.startsWith("concurrency.")).length;
+   while (ready() < 4 && Date.now()<until) await Bun.sleep(10);
+   expect(ready()).toBe(4);
+   expect(invoke(client,"connect",socket,uid).exitCode).toBe(1);
+  } finally {
+   writeFileSync(path+".open","release");
+  }
+  expect(await Promise.all(children.map(child => child.exited))).toEqual([0,0,0,0]);
+  expect(invoke(client,"connect",socket,uid).stdout.toString()).toBe("done");
+ });
 });

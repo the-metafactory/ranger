@@ -4,10 +4,10 @@ import { join } from "node:path";
 export const socketTestRoot = () => realpathSync(mkdtempSync("/tmp/rws-"));
 export const socketTestUid = process.geteuid!();
 
-export function compileWorkerSocket(output: string, sameUid = false) {
+export function compileWorkerSocket(output: string, sameUid = false, prefix?: string) {
  const source = join(import.meta.dir, "../ops/worker-socket.c");
  const result = Bun.spawnSync(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-  ...(sameUid ? ["-DRANGER_SOCKET_TEST_SAME_UID"] : []), source, "-o", output]);
+  ...(sameUid ? ["-DRANGER_SOCKET_TEST_SAME_UID"] : []), ...(prefix ? ["-include",prefix] : []), source, "-o", output]);
  if (result.exitCode !== 0) throw Error(result.stderr.toString());
 }
 
