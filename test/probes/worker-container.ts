@@ -6,25 +6,23 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { REMOTE_TEST_LIMITS } from "../../src/remote-test/profiles.ts";
-import { WORKER_USER } from "../../src/remote-test/worker-contract.ts";
-import { appleLauncher } from "../../src/remote-test/executor.ts";
+import { appleFrameworkProbe } from "./apple-framework.ts";
 import { SubstratesSchema } from "../../src/config.ts";
 import { containerWorkerRun } from "../../src/remote-test/worker-bundle.ts";
 import { createContainerWorkerTransport } from "../../src/remote-test/worker-container.ts";
 import { startWorkerEgress } from "../../src/remote-test/worker-egress.ts";
 import { codexResponse, reportedCommit } from "./codex-response.ts";
 
-const [imageReference, engine, reading] = process.argv.slice(2);
+const [imageReference, engine, reading, helper, manifest] = process.argv.slice(2);
 const apple = engine === "--apple";
-if (!imageReference || (process.argv.length !== 3 && !(apple && process.argv.length === 5 && isAbsolute(reading)))) {
- throw Error("Usage: worker-container.ts <digest-pinned image> [--apple <absolute private capacity reading file>]");
+if (!imageReference || (process.argv.length !== 3 && !(apple && process.argv.length === 7 && [reading, helper, manifest].every(path => isAbsolute(path))))) {
+ throw Error("Usage: worker-container.ts <digest-pinned image> [--apple <absolute private capacity reading file> <absolute helper> <absolute manifest>]");
 }
 if (apple && (process.platform !== "darwin" || process.arch !== "arm64")) throw Error("Apple probe requires Apple silicon");
 const capacity = apple ? appleProbeCapacity(await readPrivateJson(reading), Date.now()) : undefined;
 const model = "gpt-5.4-mini";
 const projectId = "proj_probe";
-const command = (apple ? "bun verify-isolation.ts && " : "") + "echo RANGER_PROBE > smoke.txt && git add smoke.txt && git commit -qm smoke && echo COMMIT_CONFIRMED";
+const command = "echo RANGER_PROBE > smoke.txt && git add smoke.txt && git commit -qm smoke && echo COMMIT_CONFIRMED";
 const calls: string[] = [];
 const upstream = Bun.serve({
  hostname: "127.0.0.1", port: 0,
@@ -54,16 +52,6 @@ try {
  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, ...args],
   { cwd: worktree, encoding: "utf8", env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
  git("init", "-q", "-b", "main");
- if (apple) {
-  const source = await Bun.file(join(import.meta.dir, "apple-guest.ts")).text();
-  const limits = { ...REMOTE_TEST_LIMITS, ...WORKER_USER };
-  await writeFile(join(worktree, "verify-isolation.ts"), source +
-   `
-import { readFileSync } from "node:fs";
-checkGuestLimits(path => readFileSync(path, "utf8"), ${JSON.stringify(limits)});
-`);
-  git("add", "verify-isolation.ts");
- }
  git("commit", "-qm", "base", "--allow-empty");
  const recordedBase = git("rev-parse", "HEAD");
  const credentialFile = join(root, "credential");
@@ -78,7 +66,7 @@ checkGuestLimits(path => readFileSync(path, "utf8"), ${JSON.stringify(limits)});
  }), { mode: 0o600 });
  const transport = createContainerWorkerTransport({ kind: "container", configFile, stateRoot: root }, {
   config: { substrates: SubstratesSchema.parse({ codex: { model } }) },
-  ...(capacity && { appleLauncher, deadlineMs: now + 60_000, capacityValidUntil: capacity.capacityValidUntil }),
+  ...(capacity && { appleFramework: appleFrameworkProbe(helper, manifest), deadlineMs: now + 60_000, capacityValidUntil: capacity.capacityValidUntil }),
   startEgress: options => startWorkerEgress({ ...options, dial: `http://127.0.0.1:${upstream.port}` }),
  });
  const run = containerWorkerRun({ worktree, base: "main", recordedBase, fetchedBaseTip: null, author, transport });

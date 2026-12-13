@@ -49,10 +49,19 @@ export type ContainerWorkerConfig = z.infer<typeof ContainerWorkerConfigSchema>;
 
 export type ContainerWorkerSelection = NonNullable<RangerMapConfig["workerBackend"]>;
 
+export interface AppleFrameworkProbe {
+ preflight(image: string, timeoutMs: number): Promise<void>;
+ run(input: {
+  image: string; workDir: string; sourceFile: string; returnFile: string; proxySocket: string; program: string;
+  timeoutMs: number; validUntil: number; onLog: (chunk: Uint8Array) => void;
+ }): Promise<{ code: number; stdout: string }>;
+}
+
 export interface ContainerWorkerOptions {
  config: Pick<RangerConfig, "substrates">;
  launcher?: ExecutorLauncher;
  appleLauncher?: ExecutorLauncher;
+ appleFramework?: AppleFrameworkProbe;
  startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
  deadlineMs?: number;
  capacityValidUntil?: number;
@@ -301,9 +310,10 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const now = options.now ?? Date.now;
    const config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile));
    const apple = config.runtime === "apple";
+   const framework = options.appleFramework;
    const launcher = apple ? options.appleLauncher : options.launcher ?? podmanLauncher;
    const validUntil = options.capacityValidUntil ?? 0;
-   if (!launcher || (!apple && options.appleLauncher) || (apple && (!options.startEgress ||
+   if ((!launcher && !framework) || (framework && (!apple || options.appleLauncher)) || (!apple && options.appleLauncher) || (apple && (!options.startEgress ||
     !Number.isSafeInteger(options.deadlineMs) || !Number.isSafeInteger(options.capacityValidUntil) || validUntil > now() + PLACEMENT_MAX_AGE_MS))) {
     return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Apple container requires the isolated synthetic probe" };
    }
@@ -316,8 +326,10 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    if (seconds < 1) return { notLaunched: true, code: 1, stdout: "", stderr: "Worker deadline expired" };
    const uid = options.uid ?? WORKER_USER.uid;
    const gid = options.gid ?? WORKER_USER.gid;
-   const launch = (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void) =>
-    launcher(apple ? argv : ["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
+   const launch = (argv: string[], timeoutMs: number, onLog?: (chunk: Uint8Array) => void) => {
+    if (!launcher) throw Error("No engine configured for framework probe");
+    return launcher(apple ? argv : ["--remote=false", ...argv], { signal: AbortSignal.timeout(timeoutMs), timeoutMs, ...(onLog === undefined ? {} : { onLog }) });
+   };
    const runEngine = async (argv: string[], timeoutMs: number): Promise<string> => {
     const result = await launch(argv, timeoutMs);
     if (result.code !== 0) throw Error(`container engine ${argv[0] ?? "command"} exited ${result.code}`);
@@ -326,10 +338,13 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    const workDir = dirname(returnBundle);
    const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
    const publication = socketPath + ".vm";
-   const vm = apple ? appleWorker(args => runEngine(args, ENGINE_TIMEOUT_MS), config.imageReference, workDir, publication) : undefined;
-   if (vm) {
+   const vm = apple && !framework ? appleWorker(args => runEngine(args, ENGINE_TIMEOUT_MS), config.imageReference, workDir, publication) : undefined;
+   if (apple) {
     if (now() >= validUntil) return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
-    try { await vm.preflight(); }
+    try {
+     if (framework) await framework.preflight(config.imageReference, Math.min(remaining(), validUntil - now()));
+     else await vm?.preflight();
+    }
     catch (error) { return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: `Apple runtime unavailable: ${message(error)}` }; }
    }
    const prepared = await prepareContainerCodexWorker({
@@ -352,7 +367,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await capacity.release();
     return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
    }
-   const credential = vm ? CODEX_BRIDGE_PLACEHOLDER : await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
+   const credential = apple ? CODEX_BRIDGE_PLACEHOLDER : await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
     await capacity.release();
     throw error;
    });
@@ -360,7 +375,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    try {
     egress = await (options.startEgress ?? startWorkerEgress)({ agent: "codex", socketPath, credential, projectId: config.projectId });
    } catch (error) {
-    if (!vm) throw error;
+    if (!apple) throw error;
     return { code: 1, stdout: "", stderr: "Apple proxy startup interrupted, cleanup unconfirmed", cleanupFailed: true };
    }
    const createPodman = async (program: string) => {
@@ -386,6 +401,10 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    };
    let relay: ReturnType<typeof startAppleRelay> | undefined;
    let container: string | null = null;
+   const engineId = () => {
+    if (container === null) throw Error("Missing container identity");
+    return container;
+   };
    let creating = false;
    let outcome: ContainerWorkerTransportResult = { code: 1, stdout: "", stderr: "container worker did not report an outcome" };
    const cleanupFailures: string[] = [];
@@ -395,7 +414,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
    };
    try {
     const startedAt = now();
-    if (!vm) {
+    if (!apple) {
      const inspected = JSON.parse(await runEngine(["image", "inspect", "--", config.imageReference], ENGINE_TIMEOUT_MS)) as { Digest?: unknown }[];
      if (!Array.isArray(inspected) || inspected.length !== 1 || inspected[0]?.Digest !== config.imageReference.split("@")[1]) throw Error("Pinned worker image is unavailable");
     }
@@ -410,30 +429,37 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      env: commitEnv(author),
      model: options.config.substrates.codex.model,
     });
-    creating = true;
-    container = vm ? await vm.create(program) : await createPodman(program);
-    creating = false;
-    if (vm) await vm.verify(program);
-    else await verifyPodman(container);
+    if (!framework) {
+     creating = true;
+     container = vm ? await vm.create(program) : await createPodman(program);
+     creating = false;
+     if (vm) await vm.verify(program);
+     else await verifyPodman(container);
+    }
     const chunks: Uint8Array[] = [];
     let logBytes = 0;
-    const attachMs = Math.min(remaining(), seconds * 1000 + (vm ? 0 : ENGINE_TIMEOUT_MS));
+    const attachMs = Math.min(remaining(), seconds * 1000 + (apple ? 0 : ENGINE_TIMEOUT_MS));
     if (options.capacityValidUntil !== undefined && now() >= options.capacityValidUntil) {
      outcome = { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired before launch" };
     } else {
      if (attachMs <= 0) throw Error("Worker deadline expired before launch");
      if (vm) relay = startAppleRelay(publication, socketPath);
-     const attached = await launch(["start", "--attach", container], attachMs, (chunk) => {
+     const onLog = (chunk: Uint8Array) => {
       if (logBytes >= LOG_LIMIT_BYTES) return;
       chunks.push(chunk);
       logBytes += chunk.byteLength;
-     });
+     };
+     creating = !!framework;
+     const attached = framework ? await framework.run({
+      image: config.imageReference, workDir, sourceFile, returnFile, proxySocket: socketPath, program, timeoutMs: attachMs, validUntil, onLog,
+     }) : await launch(["start", "--attach", engineId()], attachMs, onLog);
+     creating = false;
      const stderr = Buffer.concat(chunks).toString().slice(0, LOG_LIMIT_BYTES);
      const report = workerReport(attached.stdout);
      if (report.kind === "reported" && report.outcome.measurements) outcome.measurements = report.outcome.measurements;
      if (vm && attached.code === 0) await vm.verify(program);
-     const state = attached.code !== 0 ? undefined : vm ? { Status: "stopped", ExitCode: attached.code } :
-      (JSON.parse(await runEngine(["inspect", container], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
+     const state = attached.code !== 0 ? undefined : apple ? { Status: "stopped", ExitCode: attached.code } :
+      (JSON.parse(await runEngine(["inspect", engineId()], ENGINE_TIMEOUT_MS)) as { State?: EngineState }[])[0]?.State;
      if (report.kind === "reported" && report.outcome.blockedReport !== undefined) {
       try { await lstat(returnBundle); throw Error("Blocked worker also returned a bundle"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

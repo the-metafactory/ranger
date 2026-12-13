@@ -42,7 +42,7 @@ interface Rig {
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: (options?: Pick<ContainerWorkerOptions, "launcher" | "appleLauncher" | "startEgress" | "deadlineMs" | "capacityValidUntil" | "now">) => Promise<ContainerWorkerTransportResult>;
+ run: (options?: Pick<ContainerWorkerOptions, "launcher" | "appleLauncher" | "appleFramework" | "startEgress" | "deadlineMs" | "capacityValidUntil" | "now">) => Promise<ContainerWorkerTransportResult>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -181,6 +181,38 @@ function appleRig(fault?: "image" | "proxy" | "dns" | "publication" | "network" 
    : input => startWorkerEgress({ ...input, dial: "http://127.0.0.1:1" }) });
  return { f, run, value, calls, slot: join(capacityDirectory, "ranger-active") };
 }
+
+test.each(["normal", "unconfirmed", "stale", "preflight"] as const)("framework probe handles %s without an engine fallback", async fault => {
+ const { f, slot } = appleRig();
+ let called = false;
+ let time = NOW;
+ const result = await f.run({
+  now: () => time, capacityValidUntil: NOW + 30_000, deadlineMs: NOW + 60_000,
+  startEgress: input => startWorkerEgress({ ...input, dial: "http://127.0.0.1:1" }),
+  appleFramework: {
+   async preflight(image) {
+    expect(image).toBe(IMAGE);
+    if (fault === "preflight") throw Error("missing kernel");
+    if (fault === "stale") time += 30_000;
+   },
+   async run(input) {
+    called = true;
+    expect(existsSync(slot)).toBe(true);
+    expect(input.timeoutMs).toBe(60_000);
+    expect(input.program).not.toContain("do the node");
+    expect(input.workDir).toEqual(f.work);
+    if (fault === "unconfirmed") throw Error("interrupted");
+    return { code: 0, stdout: WORKER_RESULT_MARKER + " " + JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe() }) };
+   },
+  },
+ });
+ expect(f.calls).toEqual([]);
+ expect(called).toBe(fault === "normal" || fault === "unconfirmed");
+ expect(existsSync(slot)).toBe(fault === "unconfirmed");
+ if (fault === "unconfirmed") expect(result.cleanupFailed).toBe(true);
+ if (fault === "normal") expect(result).toMatchObject({ code: 0, cleanupConfirmed: true, workerHead: RECORDED_BASE });
+ else expect(result.code).toBe(1);
+});
 
 describe("Apple worker isolation", () => {
  test("a synthetic worker runs only after verification and releases capacity after confirmed deletion", async () => {
