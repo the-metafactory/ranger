@@ -9,9 +9,9 @@ function evaluate(input: ReturnType<typeof fixture>, id = "11", time = at) {
 
 const candidates = ["10", "11", "12"];
 const trail = [
- { id: "10", before: 0, after: 1, weight: -1, reasons: ["costMinor:soft", "below-target"] },
- { id: "11", before: 1, after: 0, weight: 1, reasons: ["below-target"] },
- { id: "12", before: 2, after: null, weight: -2, reasons: ["costMinor:hard", "below-target"] },
+ { id: "10", before: 0, after: 1, weight: -1, reasons: ["costMinor:soft", "humanMinutes:below-target"] },
+ { id: "11", before: 1, after: 0, weight: 1, reasons: ["humanMinutes:below-target"] },
+ { id: "12", before: 2, after: null, weight: -2, reasons: ["costMinor:hard", "humanMinutes:below-target"] },
 ];
 
 test("rank is stable, reversible and preserves source order when targets tie", () => {
@@ -54,7 +54,7 @@ test("protected exception is per-work, urgent, and cannot clear cost limits", ()
  input.estimates[1].urgent = true;
  expect(evaluate(input).weight).toBe(-2);
  input.estimates[1].protectedExceptionId = "91111111-2222-4333-8444-555555555555";
- expect(evaluate(input)).toEqual({ weight: 1, reasons: ["below-target", "protected-exception"] });
+ expect(evaluate(input)).toEqual({ weight: 1, reasons: ["humanMinutes:below-target", "protected-exception"] });
  expect(evaluate(input, "10").weight).toBe(-2);
  input.estimates[1].estimated.costMinor = 50;
  expect(evaluate(input).weight).toBe(-2);
@@ -118,4 +118,44 @@ test("synthetic dry run without operator settings or provider executables", asyn
  expect(await run(fixture())).toEqual({ version: 1, code: 0, kind: "preview", ordered: ["11", "10"], trail });
  expect(await run(fixture(), at + 60_000)).toMatchObject({ code: 0, ordered: [] });
  expect(await run({ secret: "private" })).toEqual({ version: 1, kind: "unavailable", reason: "invalid-request", code: 2 });
+});
+
+test("every approved measure names the share behind a priority decision", () => {
+ for (const measure of ["humanMinutes", "agentMinutes", "costMinor", "attentionMinutes", "outcomes"]) {
+  const input = fixture();
+  const row = input.handoff.entries[0];
+  row.preview.measure = measure;
+  expect(evaluate(input)).toEqual({ weight: 1, reasons: [measure + ":below-target"] });
+  row.preview.actualBps = null;
+  expect(evaluate(input)).toEqual({ weight: -2, reasons: [measure + ":unknown-share"] });
+ }
+});
+
+test("different measures on daily and annual rows stay separate", () => {
+ const input = fixture();
+ const parent = structuredClone(input.handoff.entries[0]);
+ parent.priority = false;
+ parent.preview.periodId = "year";
+ parent.preview.measure = "outcomes";
+ parent.preview.actualBps = 5500;
+ input.handoff.entries.push(parent);
+ expect(evaluate(input)).toEqual({ weight: 1, reasons: ["humanMinutes:below-target", "outcomes:above-target"] });
+ parent.preview.budgets.costMinor.used = 99;
+ expect(evaluate(input).weight).toBe(-2);
+});
+
+test("a missing, unknown or contradictory measure cannot grant a claim", () => {
+ for (const measure of [undefined, "agentHours", "costMinor", "attentionMinutes"]) {
+  const input = fixture();
+  const preview = input.handoff.entries[0].preview;
+  Object.assign(preview, { measure });
+  preview.budgets.costMinor.used = null;
+  preview.budgets.attentionMinutes.used = 0;
+  expect(() => validatedPlan(input)).toThrow();
+ }
+ const input = fixture();
+ const duplicate = structuredClone(input.handoff.entries[0]);
+ duplicate.preview.measure = "outcomes";
+ input.handoff.entries.push(duplicate);
+ expect(() => validatedPlan(input)).toThrow();
 });

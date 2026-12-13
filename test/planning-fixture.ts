@@ -13,7 +13,7 @@ export function fixture() {
   startAt: at, endAt: at + 60_000, workIds, priority: true, approvalId,
   preview: {
    version: 1, policyId: "demo", projectId: "Pdemo", periodId: "week",
-   targetBps: 4_000, actualBps: 3_000 as number | null, protectedTime: false, budgets,
+   measure: "humanMinutes", targetBps: 4_000, actualBps: 3_000 as number | null, protectedTime: false, budgets,
   },
  };
  const costs: (number | null)[] = [30, 1, 50];

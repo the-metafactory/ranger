@@ -10,6 +10,7 @@ function fields<T extends z.ZodTypeAny>(schema: T) {
  return { humanMinutes: schema, agentMinutes: schema, costMinor: schema, attentionMinutes: schema };
 }
 const dimensions = fields(budget);
+const measure = z.object({ ...dimensions, outcomes: quantity }).keyof();
 type Dimension = keyof typeof dimensions;
 const share = z.number().int().min(0).max(10_000).nullable();
 const identifier = z.string().regex(/^[A-Za-z0-9._-]{1,128}$/u);
@@ -26,8 +27,12 @@ const request = z.object({
 }).strict();
 
 export const handoffPreview = request.omit({ urgent: true }).extend({
- targetBps: share.unwrap(),
+ measure, targetBps: share.unwrap(),
  budgets: z.object(fields(z.object(limit).strict().refine(ordered))).strict(),
+}).refine(row => {
+ if (row.measure === "outcomes" || row.actualBps === null) return true;
+ const used = row.budgets[row.measure].used;
+ return used !== null && (used > 0 || row.actualBps === 0);
 });
 export const estimates = z.object(fields(quantity.nullable())).strict();
 
@@ -55,7 +60,7 @@ function recommendation(states: LimitState[], drift: number | null, protectedDem
  return drift < 0 ? "raise-priority" : "maintain";
 }
 
-export function previewPlan(input: unknown) {
+export function previewPlan(input: unknown, shareMeasure?: z.infer<typeof measure>) {
  const { budgets, actualBps, targetBps, protectedTime, urgent, ...identity } = request.parse(input);
  const driftBps = actualBps === null || targetBps === null ? null : actualBps - targetBps;
  const assessments = (Object.keys(dimensions) as Dimension[]).map(key => assess(key, budgets[key]));
@@ -68,8 +73,8 @@ export function previewPlan(input: unknown) {
   if (state !== "within") reasons.push(`${dimension}:${state}`);
  }
  if (protectedDemand) reasons.push("protected-time");
- if (driftBps === null) reasons.push("unknown-share");
- else reasons.push(driftBps > 0 ? "above-target" : driftBps < 0 ? "below-target" : "on-target");
+ const relation = driftBps === null ? "unknown-share" : driftBps > 0 ? "above-target" : driftBps < 0 ? "below-target" : "on-target";
+ reasons.push(shareMeasure ? `${shareMeasure}:${relation}` : relation);
  return {
   ...identity, kind: "preview" as const, actualBps, targetBps, driftBps, protectedTime, urgent, assessments,
   recommendation: recommendation(states, driftBps, protectedDemand, urgent), reasons,

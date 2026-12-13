@@ -45,7 +45,12 @@ fields, with no duplicate keys and only plain decimal integer numbers.
   within 60 seconds, whichever comes first.
 - Each entry carries `workIds`, `approvalId`, `startAt`, `endAt`, `priority`
   and `preview`. Its preview uses [allocation preview](plan-preview.md)
-  fields with a known target, omitting urgency and estimates. All periods
+  fields with a known target, omitting urgency and estimates. It requires a
+  `measure` of `humanMinutes`, `agentMinutes`, `costMinor`, `attentionMinutes`
+  or `outcomes`. Each share compares that measure's actual and target in
+  basis points within one allocation. Missing or unrecognized measures and
+  a known share inconsistent with the measured usage invalidate the pin.
+  A null actual share holds the claim. All periods
   for one project must agree on membership. Exactly one entry per project
   selects the most specific active period with `priority: true`.
 - `estimates` holds one row per proposed candidate with `workId`, boolean
@@ -81,7 +86,8 @@ above-target share lowers priority, an unmet target raises it, ties retain
 frontier order. Weights are +1, 0, −1 and −2 (held).
 
 The private journal records `planning` decisions with pin, phase, weight,
-reasons and rank changes for walk candidates. Keep the approved snapshot for
+reasons and rank changes for walk candidates. Each share reason includes
+its measure, for example `humanMinutes:below-target`. Keep the approved snapshot for
 audit. A claim rechecks the file after announcement and consumes one
 reservation per approval and observation in the shared journal before the
 graph write. Even a lost race consumes that observation. Never reuse the

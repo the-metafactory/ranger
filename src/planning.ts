@@ -77,7 +77,7 @@ type Plan = ReturnType<typeof validatedPlan>;
 const weights = { "raise-priority": 1, maintain: 0, "lower-priority": -1, review: -2, defer: -2, "seek-approval": -2 };
 
 function assessment(row: Row, item: Estimate) {
- const { preview } = row;
+ const { measure, ...preview } = row.preview;
  const budget = (key: keyof Estimate["estimated"]) => ({ ...preview.budgets[key], estimated: item.estimated[key] });
  const noDemand = item.estimated.humanMinutes === 0 && item.estimated.attentionMinutes === 0;
  const exception = preview.protectedTime && !noDemand && item.protectedExceptionId;
@@ -87,7 +87,7 @@ function assessment(row: Row, item: Estimate) {
    humanMinutes: budget("humanMinutes"), agentMinutes: budget("agentMinutes"),
    attentionMinutes: budget("attentionMinutes"), costMinor: budget("costMinor"),
   },
- });
+ }, measure);
  const weight = weights[result.recommendation];
  const reasons = [...result.reasons];
  if (noDemand) reasons.push("zero-human-and-attention");

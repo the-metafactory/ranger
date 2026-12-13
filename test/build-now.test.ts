@@ -645,7 +645,7 @@ describe("fresh claims with an explicitly pinned planning snapshot", () => {
   const r = planned();
   expect(await buildNow("10", r.ctx())).toMatchObject({ pid: 4242 });
   expect(JSON.parse(r.journal.lastEventDetail("planning", REPO, "10")!)).toEqual({
-   phase: "reserved", snapshot: r.sha256, weight: -1, reasons: ["costMinor:soft", "below-target"],
+   phase: "reserved", snapshot: r.sha256, weight: -1, reasons: ["costMinor:soft", "humanMinutes:below-target"],
   });
   expect(await refusal(buildNow("11", r.ctx()))).toContain("already-reserved");
   expect(r.claimed).toEqual(["10"]);
