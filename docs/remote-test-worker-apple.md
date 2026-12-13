@@ -1,32 +1,49 @@
-# Apple container isolation probe
+# Apple worker isolation probe
 
-[Ranger #667](https://github.com/the-metafactory/ranger/issues/667) adds an offline-tested adapter for a synthetic repository. Production refuses `runtime: "apple"` before reading a model credential or starting an engine. Only the probe injects both the Apple launcher and a loopback model double. Podman remains the default container engine. An Apple refusal ends the pass.
+[Ranger's hardware check](https://github.com/the-metafactory/ranger/issues/668) found that a process rlimit alone left the guest's cgroup process and swap limits unlimited. The [Apple container 1.7.1 CLI](https://github.com/apple/container/blob/1.7.1/docs/command-reference.md) lacks the required controls. The synthetic probe uses [Apple Containerization 0.54.0](https://github.com/apple/containerization/tree/0.54.0) directly. The older CLI adapter and its publication relay remain covered by fixtures. There is no automatic fallback to either the CLI or Podman.
 
-## What the fixtures exercise
+Production refuses `runtime: "apple"` before reading a model credential or starting an engine. Podman remains the default container engine. Only the isolated synthetic probe supplies a Swift helper and loopback model double.
 
-Run from the Ranger checkout with Bun and Git.
+## Verification before running a VM
 
-```sh
-bun test --timeout=60000 test/apple-worker-probe.test.ts test/remote-test-{executor,worker-container,worker-egress}.test.ts
-```
-
-The fixtures simulate inspection, launch, interruption and cleanup. Local sockets exercise the generated guest bridge, concurrent HTTP requests and denied routes. These tests provide no evidence about a physical VM.
-
-The adapter targets the [Apple container 1.7.1 CLI](https://github.com/apple/container/blob/1.7.1/docs/command-reference.md). Treat a different JSON or flag contract as unsupported until reviewed. The launcher does not install or pin the binary.
-
-1. Inspect a local digest-pinned linux/arm64 worker image. Create a stopped worker with a unique name and job label. Check the image, command, nonroot identity, dropped capabilities, read-only root, private work mount, tmpfs, resource settings, disabled network and single socket publication before attaching.
-2. Apple publishes a guest listener to the host through [outbound socket forwarding](https://github.com/apple/container/blob/1.7.1/Sources/Services/RuntimeLinux/Server/RuntimeService.swift). The host connects to that publication. A guest bridge pairs connections with guest loopback clients. Requests pass through the existing path-restricted proxy to a synthetic upstream. The probe uses a placeholder. No home, SSH agent or host proxy socket is mounted.
-3. The synthetic command checks guest identity, capabilities, no-new-privileges, root mount, loopback-only interfaces and cgroup limits before making a marker commit. The normal return-bundle checks verify adoption. Production needs proof of enforcement before exposing any real source or prompt.
-4. Shut down the relay, recheck ownership, force-delete the worker and check the full list and socket disappearance. Ambiguous creation, changed identity or uncertain cleanup keeps the physical slot unavailable. Reconcile independently before clearing a reservation.
-
-## Physical verification remains gated
-
-[Issue #668](https://github.com/the-metafactory/ranger/issues/668) requires explicit operator approval. Use a dedicated account on Apple silicon with no secrets, a reviewed executable on PATH, a preloaded worker image, kernel and init image, and external network access denied independently. The [runtime prepares kernel and init artifacts separately](https://github.com/apple/container/blob/1.7.1/Sources/Services/ContainerAPIService/Client/Utility.swift). Local image inspection alone cannot rule out registry access.
-
-Supply an absolute path to a private JSON file containing `capacityDirectory` (the existing absolute shared test slot directory) and `sample` matching `PlacementSampleSchema`. Use actual millisecond timestamps, with validity capped at 30 seconds from observation. Verify service health, test environment isolation, prior cleanup, availability and idle tests. Report free cores and memory **after** subtracting VM overhead. At least two cores and 2.5 GiB must remain, including 1 GiB of reserve. The reading is an operator assertion. The probe cannot measure host health or establish that a directory is the authoritative slot. One physical machine supplies one shared slot.
+Run the Bun fixtures from the Ranger checkout. On Apple silicon with Swift 6.2 or newer, build the helper from the locked sources in a separate preparation environment. Neither test command needs a running VM.
 
 ```sh
-bun test/probes/worker-container.ts "$PINNED_WORKER_IMAGE" --apple "$PRIVATE_CAPACITY_READING"
+bun test --timeout=60000 test/apple-*.test.ts test/remote-test-{executor,worker-container,worker-egress}.test.ts
+cd ops/apple-probe
+swift test --disable-automatic-resolution --jobs 3
+swift build --disable-automatic-resolution --product ranger-apple-probe --jobs 3
 ```
 
-The guest must show a two-core quota, 1.5 GiB memory ceiling, zero swap and a 256-process cgroup limit. The CLI's nproc rlimit does not establish a cgroup limit. No-new-privileges, cgroup visibility and enforcement, mount permissions, publication timing, artifact availability and interrupted teardown all require hardware evidence. Missing evidence fails the probe. Even a passing marker needs independent host observations and a reviewed activation change before live use.
+Verify the dependency revisions and sign the reviewed executable with the macOS virtualization entitlement only. Record the resulting binary digest. Stage it under the dedicated account along with trusted local copies of the ARM64 kernel, Apple vminit 0.54.0 OCI archive and reviewed ARM64 worker OCI archive. The probe never installs a service. Ensure the execution environment independently denies external networking for the whole process tree and permits loopback for the synthetic model.
+
+Use canonical absolute paths. Keep the manifest and its parent private to the operator and outside any Git checkout. Each artifact must be a regular single-link file owned by the operator with no group or world writes. Replace these placeholders with independently verified lowercase SHA-256 digests. The image pin refers to the sole descriptor in the worker archive's index. The three archive and file checks hash each full file.
+
+```json
+{
+  "version": 1,
+  "image": "local/worker@sha256:<worker descriptor digest>",
+  "kernel": { "path": "/private/probe/vmlinux", "sha256": "<kernel digest>" },
+  "initArchive": { "path": "/private/probe/vminit.tar", "sha256": "<init archive digest>" },
+  "workerArchive": { "path": "/private/probe/worker.tar", "sha256": "<worker archive digest>" }
+}
+```
+
+Validate the inputs without launching a VM.
+
+```sh
+"$HELPER" --check "$PRIVATE_MANIFEST" "$PINNED_WORKER_IMAGE"
+```
+
+## Operator-authorized hardware check
+
+Supply an absolute path to a private JSON file containing `capacityDirectory` (the authoritative shared test slot directory) and `sample` matching `PlacementSampleSchema`. Use real timestamps in milliseconds. The probe caps validity at 30 seconds from observation. Verify colocated services, independent isolation, prior cleanup, availability and idle tests. Deduct the VM overhead of one CPU and 128 MiB before reporting free resources. At least two cores and 2.5 GiB must remain, including 1 GiB of reserve. The reading is an operator assertion. The probe cannot verify which directory other lanes use. A physical machine supplies one shared slot.
+
+```sh
+bun test/probes/worker-container.ts "$PINNED_WORKER_IMAGE" --apple "$PRIVATE_CAPACITY_READING" "$HELPER" "$PRIVATE_MANIFEST"
+```
+
+1. The helper checks the pins again and uses the verified copies locally. It boots without a network interface, with a read-only root, isolated tmpfs, empty private work share and one socket to the path-restricted host proxy. The guest gets a placeholder. The model double uses a synthetic response and no API key.
+2. The guest checks UID and GID 10001, all capability sets, no-new-privileges, mounts, loopback and cgroups. It requires two CPUs, 1536 MiB of memory, zero swap and 256 processes. The host waits for a matching challenge before sharing the synthetic bundle, prompt and bridge. The worker waits for the host release marker before running.
+3. The synthetic worker must pass the denied network probes, reach the model fixture through the socket, and return the expected marker commit. The supervisor verifies the Git bundle and fast-forward before checking the final tree.
+4. Check service health and VM teardown independently. The host requires a clean helper stop and matching proxy identity. A timeout, ambiguous cleanup or lost stop acknowledgement holds the slot. Preserve the private evidence and reconcile before reuse. A successful synthetic run grants no production activation or dispatch authority.

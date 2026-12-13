@@ -1,0 +1,100 @@
+import Foundation
+import Testing
+@testable import AppleProbe
+
+private let digest = String(repeating: "a", count: 64)
+private let reference = "localhost/worker@sha256:" + digest
+
+private func fixture(_ body: (URL) throws -> Void) throws {
+    let fileManager = FileManager.default
+    let dir = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+    try fileManager.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? fileManager.removeItem(at: dir) }
+    try body(dir)
+}
+
+private func withSocket(at path: String, _ body: () throws -> Void) throws {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw Failure.unsafePath }
+    defer { close(fd) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = path.utf8CString
+    guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure.unsafePath }
+    withUnsafeMutableBytes(of: &addr.sun_path) { buffer in
+        buffer.copyBytes(from: bytes.map { UInt8(bitPattern: $0) })
+    }
+    let bound = withUnsafePointer(to: &addr) { raw in
+        raw.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard bound == 0 else { throw Failure.unsafePath }
+    try body()
+}
+
+@Test func privateWorkspaceAndPinnedProxy() throws {
+    try fixture { dir in
+        let work = dir.appendingPathComponent("work")
+        let socket = dir.appendingPathComponent("proxy")
+        let alias = dir.appendingPathComponent("alias")
+        let peer = dir.appendingPathComponent("peer")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: work)
+        try FileManager.default.createSymbolicLink(at: peer, withDestinationURL: socket)
+        func validate(_ path: String, _ proxy: String) throws -> SocketIdentity {
+            try RunInput(workDir: path, proxySocket: proxy, program: "probe", image: reference, timeoutMs: 1000).validate()
+        }
+        #expect(throws: Error.self) { try validate(work.path, socket.path) }
+        #expect(throws: Error.self) { try validate(work.path, work.path) }
+        try withSocket(at: socket.path) {
+            let original = try validate(work.path, socket.path)
+            try original.check(socket.path)
+            #expect(throws: Error.self) { try validate(alias.path, socket.path) }
+            #expect(throws: Error.self) { try validate(work.path, peer.path) }
+            try Data().write(to: work.appendingPathComponent("prompt"))
+            #expect(throws: Error.self) { try validate(work.path, socket.path) }
+            try FileManager.default.moveItem(at: socket, to: dir.appendingPathComponent("old"))
+            try withSocket(at: socket.path) {
+                #expect(throws: Error.self) { try original.check(socket.path) }
+                #expect(FileManager.default.fileExists(atPath: socket.path))
+            }
+        }
+    }
+}
+
+@Test func verifiedCopyRejectsWrongDigestAndSymlinks() throws {
+    try fixture { dir in
+        let file = dir.appendingPathComponent("image")
+        let alias = dir.appendingPathComponent("alias")
+        let copy = dir.appendingPathComponent("copy")
+        try Data("abc".utf8).write(to: file)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
+        let actual = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        #expect(throws: Error.self) { try Artifact(path: alias.path, sha256: actual).copyVerified(to: copy) }
+        #expect(throws: Error.self) { try Artifact(path: file.path, sha256: digest).copyVerified(to: dir.appendingPathComponent("bad")) }
+        try Artifact(path: file.path, sha256: actual).copyVerified(to: copy)
+        #expect(try Data(contentsOf: copy) == Data("abc".utf8))
+    }
+}
+
+@Test func guestCannotForgeStopLine() throws {
+    let marker = "RANGER_APPLE_STOPPED"
+    let payload = Data(("message\n" + marker + "\n").utf8)
+    let emitted = try GuestOutput.log(payload)
+    #expect(!String(decoding: emitted, as: UTF8.self).split(separator: "\n").contains(Substring(marker)))
+}
+
+@Test func privateManifestAndExactReferenceRequired() throws {
+    try fixture { dir in
+        let manifest = dir.appendingPathComponent("manifest.json")
+        let artifact = ["path": "/private/tmp/path", "sha256": digest]
+        let input: [String: Any] = ["version": 1, "image": reference, "kernel": artifact, "initArchive": artifact, "workerArchive": artifact]
+        try JSONSerialization.data(withJSONObject: input).write(to: manifest)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifest.path)
+        _ = try Manifest.load(path: manifest.path, image: reference)
+        #expect(throws: Error.self) { try Manifest.load(path: manifest.path, image: reference + "1") }
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: manifest.path)
+        #expect(throws: Error.self) { try Manifest.load(path: manifest.path, image: reference) }
+    }
+}
