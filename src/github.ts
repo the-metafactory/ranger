@@ -360,6 +360,16 @@ export async function issueLabels(
  );
 }
 
+const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)$/;
+
+/** The repo and number a github.com issue or pull URL names; null for any other URL. */
+export function issueInUrl(url: string): { repo: string; number: number } | null {
+ const match = GITHUB_ISSUE_URL.exec(url);
+ if (match === null) return null;
+ const [, repo, issue] = match;
+ return { repo, number: Number(issue) };
+}
+
 /** Where an issue lives now: GitHub answers a transferred issue's old URL with its new home. */
 export async function issueHome(
  repo: string,
@@ -367,10 +377,9 @@ export async function issueHome(
  token: string,
 ): Promise<{ repo: string; number: number }> {
  const raw = await ghApi(token, [`repos/${repo}/issues/${number}`], `issue #${number}`) as { html_url?: unknown } | null;
- const url = typeof raw?.html_url === "string" ? /^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)$/.exec(raw.html_url) : null;
- if (url === null) throw new GitHubError(`issue #${number} on ${repo} has no valid html_url`);
- const [, home, issue] = url;
- return { repo: home, number: Number(issue) };
+ const home = typeof raw?.html_url === "string" ? issueInUrl(raw.html_url) : null;
+ if (home === null) throw new GitHubError(`issue #${number} on ${repo} has no valid html_url`);
+ return home;
 }
 
 export async function issueCreatedAt(

@@ -7,7 +7,8 @@ import { loadConfig, type RangerConfig } from "../src/config.ts";
 import { Journal } from "../src/journal.ts";
 import type { NodeResult } from "../src/graph.ts";
 import * as graph from "../src/graph.ts";
-import { MAX_IDENTICAL_CLOSURE_DEFERRALS, MAX_WORKER_CLOSURE_READS, reconcileGraphClosures } from "../src/closure-sweep.ts";
+import { MAX_IDENTICAL_CLOSURE_DEFERRALS, MAX_WORKER_CLOSURE_READS, reconcileGraphClosures, type IssueRef } from "../src/closure-sweep.ts";
+import { issueInUrl } from "../src/github.ts";
 import { finishClosedElsewhere } from "../src/closed-elsewhere.ts";
 import { sweepMap, type SweepMapResult } from "../src/sweep.ts";
 import { fixturesBin, gitIn } from "./support.ts";
@@ -397,13 +398,14 @@ test("graph closure retires a null-channel legacy card without editing a placeho
 });
 
 
+const locator = (lookup: (id: string) => Promise<IssueRef>) => ({ lookup, fromUrl: issueInUrl });
 const notFound = (id: string) => new Error(`soma graph node ${id} (${repo}) failed (exit 1): gh api GET repos/${repo}/issues/${id}/comments failed (exit 1): gh: Not Found (HTTP 404)`);
 
 test("a row whose node's issue moved to another repo is released, not deferred", async () => {
  const worktree = await worktreeFixture("node-30");
  journal.upsertWorker({ repo, root: 1, nodeId: "30", status: "parked", worktree: worktree.path, outcome: "blocked: wrong repo" });
  const located: string[] = [];
- const locate = async (id: string) => { located.push(id); return { repo: "acme/gadgets", number: 86 }; };
+ const locate = locator(async id => { located.push(id); return { repo: "acme/gadgets", number: 86 }; });
  const swept = result();
  await reconcileGraphClosures(context(), async id => { throw notFound(id); }, swept, locate);
  const row = journal.getWorker("30", repo);
@@ -422,7 +424,7 @@ test("a held 404 park is released once its issue is found in another repo", asyn
  const read = async (id: string) => { throw notFound(id); };
  for (let tick = 0; tick < MAX_IDENTICAL_CLOSURE_DEFERRALS; tick++) await reconcileGraphClosures(ctx, read, result());
  expect(journal.getWorker("31", repo)?.status).toBe("parked");
- await reconcileGraphClosures(ctx, read, result(), async () => ({ repo: "acme/gadgets", number: 87 }));
+ await reconcileGraphClosures(ctx, read, result(), locator(async () => ({ repo: "acme/gadgets", number: 87 })));
  expect(journal.getWorker("31", repo)?.status).toBe("released");
 });
 
@@ -430,7 +432,7 @@ test("a 404 whose issue still lives in the map's repo keeps deferring and is che
  const worktree = await worktreeFixture("node-32");
  journal.upsertWorker({ repo, root: 1, nodeId: "32", status: "parked", worktree: worktree.path, outcome: "blocked" });
  const located: string[] = [];
- const locate = async (id: string) => { located.push(id); return { repo: repo.toUpperCase(), number: 32 }; };
+ const locate = locator(async id => { located.push(id); return { repo: repo.toUpperCase(), number: 32 }; });
  const ctx = { ...context(), post: async () => "card-1" };
  const read = async (id: string) => { throw notFound(id); };
  for (let tick = 0; tick < MAX_IDENTICAL_CLOSURE_DEFERRALS + 2; tick++) await reconcileGraphClosures(ctx, read, result(), locate);
@@ -443,7 +445,7 @@ test("a failure that is not a 404 never asks where the issue lives", async () =>
  journal.upsertWorker({ repo, root: 1, nodeId: "33", status: "parked", worktree: worktree.path, outcome: "blocked" });
  const located: string[] = [];
  await reconcileGraphClosures(context(), async () => { throw new Error("graph read timed out after 60s"); }, result(),
-  async id => { located.push(id); return { repo: "acme/gadgets", number: 1 }; });
+  locator(async id => { located.push(id); return { repo: "acme/gadgets", number: 1 }; }));
  expect(located).toEqual([]);
  expect(journal.getWorker("33", repo)?.status).toBe("parked");
 });
@@ -455,8 +457,31 @@ test("a held 404 park whose issue is gone is looked up once, not every tick", as
  const read = async (id: string) => { throw notFound(id); };
  for (let tick = 0; tick < MAX_IDENTICAL_CLOSURE_DEFERRALS; tick++) await reconcileGraphClosures(ctx, read, result());
  const located: string[] = [];
- const locate = async (id: string) => { located.push(id); throw new Error(`gh api repos/${repo}/issues/${id} failed: HTTP 410 Gone`); };
+ const locate = locator(async id => { located.push(id); throw new Error(`gh api repos/${repo}/issues/${id} failed: HTTP 410 Gone`); });
  for (let tick = 0; tick < 3; tick++) await reconcileGraphClosures(ctx, read, result(), locate);
  expect(located).toEqual(["34"]);
  expect(journal.getWorker("34", repo)?.status).toBe("parked");
+});
+
+test("an open node whose graph read names another repo's issue is released without a lookup", async () => {
+ const worktree = await worktreeFixture("node-35");
+ journal.upsertWorker({ repo, root: 1, nodeId: "35", status: "parked", worktree: worktree.path, outcome: "blocked: wrong repo" });
+ const moved: NodeResult = { ...node("35"), status: "open", url: "https://github.com/acme/gadgets/issues/83" };
+ const located: string[] = [];
+ const swept = result();
+ await reconcileGraphClosures(context(), async () => moved, swept, locator(async id => { located.push(id); return { repo: "acme/gadgets", number: 83 }; }));
+ expect(journal.getWorker("35", repo)?.status).toBe("released");
+ expect(journal.getWorker("35", repo)?.outcome).toContain("acme/gadgets#83");
+ expect(swept.released).toEqual(["35"]);
+ expect(located).toEqual([]);
+});
+
+test("an open node whose graph read names this repo's issue stays parked", async () => {
+ const worktree = await worktreeFixture("node-36");
+ journal.upsertWorker({ repo, root: 1, nodeId: "36", status: "parked", worktree: worktree.path, outcome: "blocked" });
+ const here: NodeResult = { ...node("36"), status: "open", url: `https://github.com/${repo}/issues/36` };
+ const located: string[] = [];
+ await reconcileGraphClosures(context(), async () => here, result(), locator(async id => { located.push(id); return { repo, number: 36 }; }));
+ expect(journal.getWorker("36", repo)?.status).toBe("parked");
+ expect(located).toEqual([]);
 });

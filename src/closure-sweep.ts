@@ -32,7 +32,12 @@ function failureShape(failure: string): string {
 
 const CLOSURE_PARK_OUTCOME = "closure sweep parked: ";
 
-export type IssueLocator = (nodeId: string) => Promise<{ repo: string; number: number }>;
+export interface IssueRef { repo: string; number: number }
+
+export interface IssueLocator {
+ lookup: (nodeId: string) => Promise<IssueRef>;
+ fromUrl: (url: string) => IssueRef | null;
+}
 
 type Post = NonNullable<SweepContext["post"]>;
 
@@ -205,16 +210,26 @@ async function releaseTransferred(args: {
  failure: string;
  locate: IssueLocator | undefined;
 }): Promise<IssueHome> {
- const { ctx: { journal, map, config }, worker, result, failure, locate } = args;
+ const { ctx: { journal, map }, worker, failure, locate } = args;
  if (locate === undefined || !forgeNotFound(failure)) return "unknown";
- let home: { repo: string; number: number };
+ let home: IssueRef;
  try {
-  home = await locate(worker.nodeId);
+  home = await locate.lookup(worker.nodeId);
  } catch (error) {
   journal.recordEvent("sweep", { nodeId: worker.nodeId, repo: map.repo,
    detail: `transfer check for #${worker.nodeId} deferred: ${String(error).slice(0, 400)}` });
   return forgeNotFound(String(error)) ? "gone" : "unknown";
  }
+ return releaseToHome({ ...args, home });
+}
+
+function releaseToHome(args: {
+ ctx: SweepContext;
+ worker: WorkerRow;
+ result: SweepMapResult;
+ home: IssueRef;
+}): IssueHome {
+ const { ctx: { journal, map, config }, worker, result, home } = args;
  if (sameRepo(home.repo, map.repo)) return "here";
  const builder = config.maps.some(other => sameRepo(other.repo, home.repo))
   ? "a map of that repo in ranger.yaml builds it"
@@ -260,6 +275,8 @@ export async function reconcileGraphClosures(
   }
   try {
    const node = await readNode(worker.nodeId);
+   const home = locate?.fromUrl(node.url) ?? null;
+   if (home !== null && releaseToHome({ ctx, worker, result, home }) === "moved") return { worker, node: null };
    if (node.status !== "closed") clearClosureDeferral(journal, map, worker.nodeId);
    return { worker, node };
   } catch (error) {

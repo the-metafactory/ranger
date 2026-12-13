@@ -17,7 +17,7 @@ import {
 } from "./merge-desk.ts";
 import { graphNode, GRAPH_CALL_TIMEOUT_MS } from "./graph.ts";
 import { parseForgeRef } from "./forge-ref.ts";
-import { issueHome } from "./github.ts";
+import { issueHome, issueInUrl } from "./github.ts";
 import { reconcileGraphClosures } from "./closure-sweep.ts";
 import { BudgetDeferral, budgetedRead, budgetPolicy } from "./budget.ts";
 
@@ -154,7 +154,7 @@ export async function sweepMap(ctx: SweepContext): Promise<SweepMapResult> {
    });
   };
   const locate = parseForgeRef(repo).forge === "github"
-   ? (id: string) => issueHome(repo, Number(id), credential.token)
+   ? { lookup: (id: string) => issueHome(repo, Number(id), credential.token), fromUrl: issueInUrl }
    : undefined;
   await reconcileGraphClosures(ctx, readNode, result, locate);
  }
