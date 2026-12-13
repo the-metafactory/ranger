@@ -409,6 +409,7 @@ test("a row whose node's issue moved to another repo is released, not deferred",
  const row = journal.getWorker("30", repo);
  expect(row?.status).toBe("released");
  expect(row?.outcome).toContain("acme/gadgets#86");
+ expect(row?.outcome).toContain("no map in ranger.yaml covers that repo");
  expect(row?.worktree).toBe(worktree.path);
  expect(swept.released).toEqual(["30"]);
  expect(located).toEqual(["30"]);
@@ -445,4 +446,17 @@ test("a failure that is not a 404 never asks where the issue lives", async () =>
   async id => { located.push(id); return { repo: "acme/gadgets", number: 1 }; });
  expect(located).toEqual([]);
  expect(journal.getWorker("33", repo)?.status).toBe("parked");
+});
+
+test("a held 404 park whose issue is gone is looked up once, not every tick", async () => {
+ const worktree = await worktreeFixture("node-34");
+ journal.upsertWorker({ repo, root: 1, nodeId: "34", status: "parked", worktree: worktree.path, outcome: "blocked" });
+ const ctx = { ...context(), post: async () => "card-1" };
+ const read = async (id: string) => { throw notFound(id); };
+ for (let tick = 0; tick < MAX_IDENTICAL_CLOSURE_DEFERRALS; tick++) await reconcileGraphClosures(ctx, read, result());
+ const located: string[] = [];
+ const locate = async (id: string) => { located.push(id); throw new Error(`gh api repos/${repo}/issues/${id} failed: HTTP 410 Gone`); };
+ for (let tick = 0; tick < 3; tick++) await reconcileGraphClosures(ctx, read, result(), locate);
+ expect(located).toEqual(["34"]);
+ expect(journal.getWorker("34", repo)?.status).toBe("parked");
 });

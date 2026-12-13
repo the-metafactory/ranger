@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import type { NodeResult } from "./graph.ts";
+import { forgeNotFound, type NodeResult } from "./graph.ts";
 import type { SweepContext, SweepMapResult } from "./sweep.ts";
 import type { RangerMapConfig } from "./config.ts";
 import { mapKey } from "./maps.ts";
@@ -31,8 +31,6 @@ function failureShape(failure: string): string {
 }
 
 const CLOSURE_PARK_OUTCOME = "closure sweep parked: ";
-
-const GRAPH_READ_NOT_FOUND_MAY_MEAN_TRANSFERRED = /\bHTTP 404\b|\bNot Found\b/;
 
 export type IssueLocator = (nodeId: string) => Promise<{ repo: string; number: number }>;
 
@@ -196,25 +194,33 @@ async function recordClosureDeferral(args: {
  await parkClosure({ journal, map, worker, result, record, post, phase: args.phase });
 }
 
+type IssueHome = "moved" | "here" | "gone" | "unknown";
+
+const sameRepo = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
 async function releaseTransferred(args: {
- journal: Journal;
- map: RangerMapConfig;
+ ctx: SweepContext;
  worker: WorkerRow;
  result: SweepMapResult;
- locate: IssueLocator;
-}): Promise<"moved" | "here" | "unknown"> {
- const { journal, map, worker, result, locate } = args;
+ failure: string;
+ locate: IssueLocator | undefined;
+}): Promise<IssueHome> {
+ const { ctx: { journal, map, config }, worker, result, failure, locate } = args;
+ if (locate === undefined || !forgeNotFound(failure)) return "unknown";
  let home: { repo: string; number: number };
  try {
   home = await locate(worker.nodeId);
  } catch (error) {
   journal.recordEvent("sweep", { nodeId: worker.nodeId, repo: map.repo,
    detail: `transfer check for #${worker.nodeId} deferred: ${String(error).slice(0, 400)}` });
-  return "unknown";
+  return forgeNotFound(String(error)) ? "gone" : "unknown";
  }
- if (home.repo.toLowerCase() === map.repo.toLowerCase()) return "here";
- const outcome = `transferred: the node's issue moved to ${home.repo}#${home.number}, so that repo's map builds it; ` +
-  `this row was ${worker.status} and is released, its worktree left in place`;
+ if (sameRepo(home.repo, map.repo)) return "here";
+ const builder = config.maps.some(other => sameRepo(other.repo, home.repo))
+  ? "a map of that repo in ranger.yaml builds it"
+  : "no map in ranger.yaml covers that repo, so nothing builds it until one does";
+ const outcome = `transferred: the node's issue moved to ${home.repo}#${home.number}; ${builder}. ` +
+  `This row was ${worker.status} and is released, its worktree left in place`;
  try {
   journal.forWorker(worker.nodeId, map.repo, worker.generation).updateWorker(worker.nodeId, map.repo, {
    status: "released", pid: null, workerPgid: null, finishedAt: new Date().toISOString(), outcome,
@@ -241,15 +247,13 @@ export async function reconcileGraphClosures(
  const rows = journal.listClosureCandidates(map.repo, map.root, MAX_WORKER_CLOSURE_READS, after);
  const post = closureAnnouncer(ctx);
  const observations = await mapPool(rows, 3, async worker => {
-  const home = async (failure: string) => locate === undefined || !GRAPH_READ_NOT_FOUND_MAY_MEAN_TRANSFERRED.test(failure) ? "unknown" :
-   releaseTransferred({ journal, map, worker, result, locate });
   if (closureHolds(journal, map, worker)) {
    const key = deferralKey(map, worker.nodeId);
    const held = parseDeferral(journal.getHealth(key));
    if (held !== null && !held.homeChecked) {
-    const where = await home(held.failure);
+    const where = await releaseTransferred({ ctx, worker, result, failure: held.failure, locate });
     if (where === "moved") return { worker, node: null };
-    if (where === "here") journal.setHealth(key, JSON.stringify({ ...held, homeChecked: true }));
+    if (where === "here" || where === "gone") journal.setHealth(key, JSON.stringify({ ...held, homeChecked: true }));
    }
    await notifyClosurePark({ journal, map, worker, post });
    return { worker, node: null };
@@ -259,7 +263,7 @@ export async function reconcileGraphClosures(
    if (node.status !== "closed") clearClosureDeferral(journal, map, worker.nodeId);
    return { worker, node };
   } catch (error) {
-   if (await home(String(error)) === "moved") return { worker, node: null };
+   if (await releaseTransferred({ ctx, worker, result, failure: String(error), locate }) === "moved") return { worker, node: null };
    await recordClosureDeferral({ journal, map, worker, result, post,
     detail: `graph closure reconciliation deferred: ${String(error)}` });
    return { worker, node: null };
