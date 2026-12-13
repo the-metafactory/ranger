@@ -48,6 +48,19 @@ test("probe teardown preserves a foreign socket replacement outside the disposab
  }
 });
 
+test("occupied Apple socket directory is preserved and the setup error omits the private path", async () => {
+ const root = await mkdtemp(join(tmpdir(), "private-probe-"));
+ let called = false;
+ try {
+  await expect(withProbeSockets(root, async () => {
+   called = true;
+   throw Error("unexpected launch");
+  })).rejects.toThrow(/^Apple socket setup failed, worker not launched$/);
+  expect(called).toBe(false);
+  expect((await stat(root)).isDirectory()).toBe(true);
+ } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("Apple probe distinguishes clean failure, preflight refusal and missing cleanup proof", async () => {
  const root = await mkdtemp(join(tmpdir(), "probe-status-"));
  try {

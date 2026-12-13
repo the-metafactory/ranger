@@ -23,7 +23,8 @@ function diagnostic(detail: unknown) {
 }
 
 export async function withProbeSockets(directory: string, run: () => Promise<ContainerWorkerTransportResult>) {
- await mkdir(directory, { mode: 0o700 });
+ const [setup] = await Promise.allSettled([mkdir(directory, { mode: 0o700 })]);
+ if (setup.status === "rejected") throw new AppleProbeFailure("Apple socket setup failed, worker not launched");
  const [result] = await Promise.allSettled([Promise.resolve().then(run)]);
  const [cleanup] = await Promise.allSettled([rmdir(directory)]);
  const outcome = result.status === "fulfilled" ? result.value : undefined;
