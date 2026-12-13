@@ -816,3 +816,23 @@ fi
   expect(f.submissions).toHaveLength(0);
  });
 });
+
+test("a legacy SSH request cannot be recovered through a local endpoint reusing the executor ID", async () => {
+ const f = await mixedPool();
+ const legacy = f.members[0].endpoint;
+ const runner: SshRunner = async ({ input }) => {
+  const { request } = await decode(input);
+  f.submissions.push(request);
+  return { code: 0, stdout: JSON.stringify(response(request)) };
+ };
+ const context = { ...f.context, runner };
+ const result = await createSshWorkerTransport(legacy, context).run(f.input);
+ expect(result.code).toBe(0);
+ const [request] = f.submissions;
+ expect(request.requiresSharedSlot).toBeUndefined();
+ const { jobId } = request;
+ const endpoint = await readWorkerSshTarget(f.config, { stateRoot: f.context.stateRoot, jobId });
+ await expect(lookupSshWorkerPass(endpoint, f.context, jobId)).rejects.toThrow("identity mismatch");
+ expect(f.submissions).toHaveLength(1);
+ expect((await lookupSshWorkerPass(legacy, context, jobId)).receipt.jobId).toBe(jobId);
+});

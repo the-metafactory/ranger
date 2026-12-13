@@ -170,7 +170,8 @@ export async function lookupSshWorkerPass({ hostId, ...input }: LookupTarget, lo
  const context = "fromSavedRequest" in lookup
   ? { stateRoot: lookup.stateRoot, signal: lookup.signal, repository: target.repository, scopeId: request.scopeId, generation: request.generation }
   : lookup;
- if (request.jobId !== jobId || request.scopeId !== context.scopeId || request.generation !== context.generation ||
+ if (("transport" in target && !request.requiresSharedSlot) ||
+  request.jobId !== jobId || request.scopeId !== context.scopeId || request.generation !== context.generation ||
   request.repository !== context.repository || request.repository !== target.repository || request.executorId !== target.executorId) {
   throw Error("Worker lookup identity mismatch");
  }
