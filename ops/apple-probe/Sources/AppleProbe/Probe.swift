@@ -24,6 +24,35 @@ struct GuestOutput: Containerization.Writer {
     func close() throws {}
 }
 
+enum OfflineCheck: String {
+    case manifest = "--check-manifest"
+    case archives = "--check"
+    case disks = "--check-disks"
+
+    var timeoutSeconds: UInt32 { self == .disks ? 300 : 90 }
+}
+
+struct DiskTiming: Encodable {
+    let importMs, initMs, rootMs, elapsedMs: Int64
+
+    init(start: ContinuousClock.Instant, imported: ContinuousClock.Instant, initialized: ContinuousClock.Instant,
+         formatted: ContinuousClock.Instant, finished: ContinuousClock.Instant) {
+        func milliseconds(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> Int64 {
+            let duration = from.duration(to: to).components
+            return duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000
+        }
+        importMs = milliseconds(start, imported)
+        initMs = milliseconds(imported, initialized)
+        rootMs = milliseconds(initialized, formatted)
+        elapsedMs = milliseconds(start, finished)
+    }
+}
+
+private struct Disks {
+    let initFS, root: Containerization.Mount
+    let initialized: ContinuousClock.Instant
+}
+
 private struct Images {
     let kernel: Kernel
     let boot: Containerization.Image
@@ -58,15 +87,20 @@ private struct Images {
         worker = try await load(pins.workerArchive, "worker", digest: String(pins.image.suffix(71)))
     }
 
-    func container(name: String, scratch: URL, input: RunInput) async throws -> LinuxContainer {
+    func prepareDisks(scratch: URL) async throws -> Disks {
         let initFS = try await InitImage(image: boot).initBlock(at: scratch.appendingPathComponent("init.ext4"), for: .linuxArm)
-        let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initFS)
+        let initialized = ContinuousClock.now
         var root = try await EXT4Unpacker(capacityInBytes: 4 * 1024 * 1024 * 1024).unpack(
             worker, for: Self.arm, at: scratch.appendingPathComponent("root.ext4"))
         root.options = ["ro"]
+        return Disks(initFS: initFS, root: root, initialized: initialized)
+    }
+
+    func container(name: String, disks: Disks, input: RunInput) throws -> LinuxContainer {
+        let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: disks.initFS)
         let memory: UInt64 = 1536 * 1024 * 1024
         let vm = VMResources(cpus: 3, memoryInBytes: memory + VMResources.guestMemoryOverhead)
-        return try LinuxContainer(name, rootfs: root, vmm: vmm, vm: vm) { config in
+        return try LinuxContainer(name, rootfs: disks.root, vmm: vmm, vm: vm) { config in
             config.cpus = 2
             config.memoryInBytes = memory
             config.interfaces = []
@@ -93,7 +127,6 @@ private struct Images {
 @main
 struct Probe {
     static func main() async {
-        alarm(90)
         umask(0o077)
         do {
             if let code = try await execute() {
@@ -113,11 +146,13 @@ struct Probe {
         let image: String
         let request: (RunInput, SocketIdentity)?
         let start = ContinuousClock.now
-        if args.count == 4, args[1] == "--check-manifest" {
-            try Manifest.load(path: args[2], image: args[3]).checkMetadata()
-            return nil
-        }
-        if args.count == 4, args[1] == "--check" {
+        let check = args.count == 4 ? OfflineCheck(rawValue: args[1]) : nil
+        alarm(check?.timeoutSeconds ?? 90)
+        if let check {
+            if check == .manifest {
+                try Manifest.load(path: args[2], image: args[3]).checkMetadata()
+                return nil
+            }
             path = args[2]
             image = args[3]
             request = nil
@@ -135,19 +170,35 @@ struct Probe {
         let scratch = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent(name)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let result: Int32?
+        var diskCheck: (imported: ContinuousClock.Instant, initialized: ContinuousClock.Instant, formatted: ContinuousClock.Instant)?
         do {
             let images = try await Images(pins, scratch: scratch)
-            if let (input, proxy) = request {
+            if let check {
+                if check == .disks {
+                    let imported = ContinuousClock.now
+                    let disks = try await images.prepareDisks(scratch: scratch)
+                    diskCheck = (imported, disks.initialized, .now)
+                }
+                result = nil
+            } else if let (input, proxy) = request {
                 try input.requireFresh()
                 let deadline = start.advanced(by: .milliseconds(input.timeoutMs))
-                let guest = try await images.container(name: name, scratch: scratch, input: input)
+                let disks = try await images.prepareDisks(scratch: scratch)
+                let guest = try images.container(name: name, disks: disks, input: input)
                 result = try await run(guest, input: input, proxy: proxy, deadline: deadline)
-            } else { result = nil }
+            } else { throw Failure.invalidRequest }
         } catch {
             try FileManager.default.removeItem(at: scratch)
             throw error
         }
         try FileManager.default.removeItem(at: scratch)
+        if let diskCheck {
+            let timing = DiskTiming(start: start, imported: diskCheck.imported, initialized: diskCheck.initialized,
+                                    formatted: diskCheck.formatted, finished: .now)
+            var report = try JSONEncoder().encode(timing)
+            report.append(10)
+            try FileHandle.standardOutput.write(contentsOf: report)
+        }
         return result
     }
 

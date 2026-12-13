@@ -2,9 +2,10 @@ import { test, expect } from "bun:test";
 import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withProbeSockets } from "./probes/apple-sockets.ts";
 import { appleFrameworkProbe } from "./probes/apple-framework.ts";
 
-test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publication", "returned-link"] as const)("Apple host exchange %s", async fault => {
+test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publication", "returned-link", "timeout", "expired-timeout", "failed", "failed-replacement"] as const)("Apple host exchange %s", async fault => {
  const root = await mkdtemp(join(tmpdir(), "apple-host-"));
  const publication = join(root, "publish");
  const proxy = Bun.serve({ unix: publication, fetch: () => new Response() });
@@ -24,6 +25,14 @@ test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publicat
    expect(await readdir(workDir)).toEqual([]);
    const nonce = /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/.exec(program)?.[0];
    if (!nonce) throw Error("Missing challenge");
+   if (fault === "timeout" || fault === "expired-timeout") {
+    if (fault === "expired-timeout") { now = 200; await Bun.sleep(50); }
+    throw Error("Apple subprocess timeout");
+   }
+   if (fault === "failed" || fault === "failed-replacement") {
+    if (fault === "failed-replacement") { await rm(publication); await writeFile(publication, "foreign"); }
+    return { stopped: true, code: 2, stdout: "foreign content" };
+   }
    if (fault === "expired") now = 200;
    const marker = join(workDir, ".guest-ready");
    if (fault === "link") await symlink(join(root, "never-share"), marker);
@@ -43,13 +52,22 @@ test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publicat
    return { stopped: fault !== "unstopped", code: 0, stdout: "fixture" };
   }, () => now);
   await framework.preflight(image, 500);
-  const result = framework.run({ workDir: root, image, proxySocket: publication, program: "console.log('fixture')", timeoutMs: 1000, validUntil: 200,
+  const run = () => framework.run({ workDir: root, image, proxySocket: publication, program: "console.log('fixture')", timeoutMs: 1000, validUntil: 200,
    sourceFile: "source.bundle", returnFile: "out.bundle", onLog: () => {} });
   if (fault === "pass") {
-   expect(await result).toMatchObject({ code: 0, stdout: "fixture" });
+   expect(await run()).toMatchObject({ code: 0, stdout: "fixture" });
    expect(await readFile(join(root, "out.bundle"), "utf8")).toBe("verified later");
+  } else if (fault === "unstopped" || fault === "missing") {
+   const reason = fault === "unstopped" ? "Unconfirmed Apple shutdown" : "Apple guest ended before isolation verification";
+   await expect(withProbeSockets(join(root, "report"), async () => ({ ...await run(), stderr: "" }))).rejects.toThrow(reason + ", cleanup uncertain");
+  } else if (fault === "timeout" || fault === "expired-timeout") {
+   await expect(run()).rejects.toThrow("Apple subprocess timeout");
+   expect((await readdir(root)).some(file => file.startsWith("payload-"))).toBe(true);
+  } else if (fault === "failed") {
+   expect(await run()).toEqual({ code: 2, stdout: "" });
+   expect((await readdir(root)).some(file => file.startsWith("payload-"))).toBe(false);
   } else {
-   await expect(result).rejects.toThrow();
+   await expect(run()).rejects.toThrow();
    expect(await readdir(root)).not.toContain("out.bundle");
   }
   expect(ready).toBe(["pass", "unstopped", "publication", "returned-link"].includes(fault));

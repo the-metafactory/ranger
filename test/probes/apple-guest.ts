@@ -8,7 +8,6 @@ export function guardedAppleProgram(program: string, nonce: string): string {
  const start = source.indexOf("\nexport function checkGuestLimits(");
  if (start < 0) throw Error("Guest checks unavailable");
  const limits = { ...REMOTE_TEST_LIMITS, ...WORKER_USER };
- const worker = "data:text/javascript;base64," + Buffer.from(program).toString("base64");
  return `import * as fs from "node:fs";
 ${source.slice(start)}
 const guestRoot = "";
@@ -30,7 +29,10 @@ for (;;) {
  }
  await Bun.sleep(20);
 }
-await import(${JSON.stringify(worker)});`;
+const modulePath = guestRoot + "/tmp/ranger-" + nonce + ".mjs";
+fs.writeFileSync(modulePath, ${JSON.stringify(program)}, { flag: "wx", mode: 0o600 });
+try { await import(modulePath); }
+finally { fs.unlinkSync(modulePath); }`;
 }
 
 export function checkGuestLimits(

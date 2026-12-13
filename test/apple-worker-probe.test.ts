@@ -41,10 +41,67 @@ test("probe teardown preserves a foreign socket replacement outside the disposab
   })).rejects.toThrow("reconcile");
   expect(await readFile(foreign, "utf8")).toBe("foreign");
   const empty = join(parent, "empty");
-  await withProbeSockets(empty, async () => {});
+  await withProbeSockets(empty, async () => ({ code: 0, stderr: "", stdout: "", cleanupConfirmed: true }));
   await expect(stat(empty)).rejects.toMatchObject({ code: "ENOENT" });
  } finally {
   await rm(parent, { recursive: true, force: true });
+ }
+});
+
+test("occupied Apple socket directory is preserved and the setup error omits the private path", async () => {
+ const root = await mkdtemp(join(tmpdir(), "private-probe-"));
+ let called = false;
+ try {
+  await expect(withProbeSockets(root, async () => {
+   called = true;
+   throw Error("unexpected launch");
+  })).rejects.toThrow(/^Apple socket setup failed, worker not launched$/);
+  expect(called).toBe(false);
+  expect((await stat(root)).isDirectory()).toBe(true);
+ } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Apple probe distinguishes clean failure, preflight refusal and missing cleanup proof", async () => {
+ const root = await mkdtemp(join(tmpdir(), "probe-status-"));
+ try {
+  const run = (status: object) => withProbeSockets(join(root, "sockets"), async () => ({
+   code: 1, stdout: "", stderr: "container engine start exited 2", ...status,
+  }));
+  await expect(run({ cleanupConfirmed: true })).rejects.toThrow("container engine start exited 2, cleanup confirmed");
+  await expect(run({ code: 0, cleanupConfirmed: true, cleanupFailed: true })).rejects.toThrow("cleanup uncertain");
+  await expect(run({ code: 0 })).rejects.toThrow("cleanup uncertain");
+  await expect(run({ stderr: "Apple runtime unavailable: Apple artifact check failed", notLaunched: true }))
+   .rejects.toThrow("Apple artifact check failed, worker not launched");
+  await expect(run({ stderr: "secret", cleanupFailed: true })).rejects.toThrow(/^Apple worker probe failed, cleanup uncertain/);
+ } finally {
+  await rm(root, { recursive: true, force: true });
+ }
+});
+
+test("Apple CLI preserves the timeout on a failed result with retained work and prints no private diagnostics", async () => {
+ const root = await mkdtemp(join(tmpdir(), "private-operator-"));
+ try {
+  const directory = join(root, "sockets");
+  const script = `
+   import { withProbeSockets, reportAppleProbeFailure } from "./probes/apple-sockets.ts";
+   import { writeFile } from "node:fs/promises";
+   await withProbeSockets(${JSON.stringify(directory)}, async () => {
+    await writeFile(${JSON.stringify(join(directory, "foreign"))}, "keep");
+    return { code: 1, stdout: "private-output", cleanupFailed: true,
+     stderr: "container worker failed: Apple subprocess timeout\\ncontainer worker cleanup failed: unconfirmed container creation\\nprivate-diagnostics" };
+   }).catch(reportAppleProbeFailure);
+  `;
+  const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: import.meta.dir, env: { PATH: "/usr/bin:/bin" } });
+  expect(result.exitCode).toBe(1);
+  const diagnostic = result.stderr.toString();
+  expect(diagnostic).toContain("Apple subprocess timeout");
+  expect(diagnostic).toContain("cleanup uncertain");
+  expect(diagnostic).not.toContain(root);
+  expect(diagnostic).not.toContain("private-diagnostics");
+  expect(diagnostic).not.toContain("private-output");
+  expect(await readFile(join(directory, "foreign"), "utf8")).toBe("keep");
+ } finally {
+  await rm(root, { recursive: true, force: true });
  }
 });
 
@@ -129,6 +186,7 @@ async function runGuest(scenario: (typeof scenarios)[number]) {
  try {
   const work = join(root, "work");
   await mkdir(work);
+  await mkdir(join(root, "tmp"));
   for (const [path, data] of Object.entries(fixture)) {
    const file = join(root, path);
    await mkdir(join(file, ".."), { recursive: true });
@@ -136,7 +194,7 @@ async function runGuest(scenario: (typeof scenarios)[number]) {
   }
   if (scenario === "occupied") await writeFile(join(work, "unexpected"), "foreign");
   const nonce = crypto.randomUUID();
-  const worker = 'import { readFileSync } from "node:fs"; console.log(readFileSync("staged", "utf8"));';
+  const worker = 'import { readFileSync } from "node:fs"; console.log(readFileSync("staged", "utf8"));' + " ".repeat(16_384);
   const guard = guardedAppleProgram(worker, nonce);
   const source = guard.replace('const guestRoot = "";', "const guestRoot = " + JSON.stringify(root) + ";");
   expect(source).not.toBe(guard);
@@ -165,6 +223,7 @@ async function runGuest(scenario: (typeof scenarios)[number]) {
     expect(errors).toBe("");
     expect(code).toBe(0);
     expect(output.trim()).toBe("admitted");
+    expect(existsSync(join(root, "tmp", "ranger-" + nonce + ".mjs"))).toBe(false);
    } else {
     expect(code).not.toBe(0);
     expect(output).toBe("");
