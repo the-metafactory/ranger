@@ -1,4 +1,6 @@
 import { acquireCapacity } from "../src/remote-test/capacity.ts";
+import { createHash } from "node:crypto";
+import { withWorkerSocket } from "./worker-socket-fixture.ts";
 import { workerPool } from "./worker-pool.ts";
 import { observedEvidence } from "./placement-evidence.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -709,4 +711,108 @@ test.each([false, true])("interruption during pooled request persistence rolls b
  const requestFile = join(stateRoot, sent.jobId + ".request.json");
  expect((await stat(requestFile)).mode & 0o777).toBe(0o600);
  expect(await Bun.file(requestFile).json()).toEqual(sent);
+});
+
+async function mixedPool() {
+ const f = await poolFixture();
+ const { stateRoot, repository } = f.context;
+ const connector = join(stateRoot, "connector");
+ const endpoint = {
+  transport: "unix", executorId: f.members[0].endpoint.executorId, repository, timeoutSeconds: 600,
+  socketPath: join(stateRoot, "worker.sock"), receiverUid: 12345, connector, connectorSha256: "a".repeat(64),
+ };
+ const configure = (change = {}) => f.configure({ targets: [{ ...f.members[0], endpoint: { ...endpoint, ...change } }, f.members[1]] });
+ await configure();
+ return { ...f, endpoint, configure };
+}
+
+test("a mixed pool keeps SSH placement and rejects ambiguous local endpoints", async () => {
+ const f = await mixedPool();
+ const transport = await configuredWorkerTransport(f.config, { ...f.context, placement: { target: "second" } });
+ expect((await transport.run(f.input)).code).toBe(0);
+ expect(f.submissions.map(r => r.executorId)).toEqual(["executor-1"]);
+ for (const change of [
+  { target: "override" }, { receiverUid: 0 }, { receiverUid: 4294967295 }, { connector: "relative" },
+  { connectorSha256: undefined }, { socketPath: "/foo/../bar" }, { socketPath: "/" + "x".repeat(103) },
+ ]) {
+  await f.configure(change);
+  await expect(configuredWorkerTransport(f.config, f.context)).rejects.toThrow();
+ }
+ const [first, second] = f.members;
+ await writeFile(f.config, JSON.stringify({ defaultTarget: first.handle, targets: [
+  { ...first, endpoint: f.endpoint },
+  { ...second, endpoint: { ...f.endpoint, executorId: second.endpoint.executorId, socketPath: "/other.sock" } },
+ ] }));
+ await expect(configuredWorkerTransport(f.config, f.context)).rejects.toThrow("distinct worker hosts");
+ await writeFile(f.config, JSON.stringify(f.endpoint));
+ await expect(configuredWorkerTransport(f.config, f.context)).rejects.toThrow();
+});
+
+test("local connector pin mismatch refuses before sending and never falls back to SSH", async () => {
+ const f = await mixedPool();
+ await writeFile(f.endpoint.connector, "#!/bin/sh\nexit 0\n", { mode: 0o500 });
+ const transport = await configuredWorkerTransport(f.config, f.context);
+ await expect(transport.run(f.input)).rejects.toThrow("connector");
+ expect(f.submissions).toHaveLength(0);
+});
+
+test("a private connector inside a replaceable parent fails closed", async () => {
+ const f = await mixedPool();
+ const outer = join(f.context.stateRoot, "first");
+ const inner = await mkdtemp(join(outer, "bin-"));
+ const connector = join(inner, "connector");
+ const bytes = Buffer.from("#!/bin/sh\nexit 0\n");
+ await writeFile(connector, bytes, { mode: 0o500 });
+ await chmod(outer, 0o777);
+ await f.configure({ connector, connectorSha256: createHash("sha256").update(bytes).digest("hex") });
+ const transport = await configuredWorkerTransport(f.config, f.context);
+ await expect(transport.run(f.input)).rejects.toThrow("connector");
+ expect(f.submissions).toHaveLength(0);
+});
+
+test("a mixed pool recovers a disconnected socket submission only from its pinned endpoint", async () => {
+ const f = await mixedPool();
+ const { stateRoot } = f.context;
+ const receiver = join(stateRoot, "fixture-receiver"), config = join(stateRoot, "receiver.json");
+ await writeFile(config, "{}", { mode: 0o600 });
+ await writeFile(receiver, `#!/bin/sh
+set -eu
+if test -e "$3.reply"; then
+ cat > "$3.lookup"
+ cat "$3.reply"
+else
+ cat > "$3.submit"
+fi
+`, { mode: 0o500 });
+ await withWorkerSocket(receiver, config, async ({ binary, socket, uid }) => {
+  await chmod(binary, 0o500);
+  const pins = { connector: binary, socketPath: socket, receiverUid: uid, connectorSha256: createHash("sha256").update(await readFile(binary)).digest("hex") };
+  await f.configure(pins);
+  await f.sample(0);
+  const transport = await configuredWorkerTransport(f.config, f.context);
+  await expect(transport.run(f.input)).rejects.toThrow(WorkerSubmissionPending);
+  const bytes = await readFile(config + ".submit");
+  const end = bytes.indexOf(10) + 1;
+  const request = WorkerRequestSchema.parse(JSON.parse(bytes.subarray(0, end).toString()));
+  expect(bytes.subarray(end)).toEqual(source);
+  expect(request).toMatchObject({ executorId: "executor-0", requiresSharedSlot: true });
+  const { jobId } = request;
+  const pending = (await lookupPlacement(stateRoot, jobId))!;
+  expect(pending.status).toBe("pending");
+  expect(await observedEvidence(stateRoot, pending)).toEqual({ receipt: "unknown", disconnected: true });
+  const recover = async () => lookupSshWorkerPass(await readWorkerSshTarget(f.config, { stateRoot, jobId }), {
+   fromSavedRequest: true, stateRoot,
+  }, jobId);
+  const reply = response(request);
+  await writeFile(config + ".reply", JSON.stringify({ ...reply, receipt: { ...reply.receipt, cleanupConfirmed: true, cleanupAt: Date.now() } }));
+  for (const change of [{ connector: "/different" }, { socketPath: "/elsewhere" }, { receiverUid: uid + 1 }, { connectorSha256: "b".repeat(64) }]) {
+   await f.configure({ ...pins, ...change });
+   await expect(recover()).rejects.toThrow("identity mismatch");
+  }
+  await f.configure(pins);
+  expect((await recover()).bundle).toEqual(returned);
+  expect(await readFile(config + ".lookup")).toEqual(bytes.subarray(0, end));
+  expect((await lookupPlacement(stateRoot, jobId))?.status).toBe("receipt");
+  expect(f.submissions).toHaveLength(0);
+ });
 });

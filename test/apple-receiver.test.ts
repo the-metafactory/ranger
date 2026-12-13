@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireCapacity } from "../src/remote-test/capacity.ts";
 import { executeRemoteTest } from "../src/remote-test/executor.ts";
-import { serveWorker } from "../src/remote-test/worker-receiver.ts";
+import { type ReceiverMode, serveWorker } from "../src/remote-test/worker-receiver.ts";
 import { WORKER_RESULT_MARKER } from "../src/remote-test/worker-container.ts";
 import { workerBundleDigest } from "../src/remote-test/worker-ledger.ts";
 import type { AppleReceiverDeps } from "../src/remote-test/apple-receiver.ts";
@@ -14,7 +14,10 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const digest = (data: string) => createHash("sha256").update(data).digest("hex");
 
-function fixture(workerOnly = false) {
+const modes: ReceiverMode[] = ["standard", "worker-only", "unix"];
+
+function fixture(mode: ReceiverMode = "standard") {
+ const workerOnly = mode !== "standard";
  const root = realpathSync(mkdtempSync(join(tmpdir(), "apple-peer-")));
  roots.push(root);
  const save = (name: string, text: string, mode = 0o600) => {
@@ -47,6 +50,7 @@ function fixture(workerOnly = false) {
   enabled: true, helper: save("helper", "fixture", 0o500), helperSha256: digest("fixture"),
   manifest: save("manifest", "{}"), manifestSha256: digest("{}"),
   ...(workerOnly ? { workerOnly: true, capacityDirectory: root } : { testConfigFile: save("lane", JSON.stringify(lane)) }),
+  ...(mode === "unix" && { transport: "unix" }),
   healthUrls: ["http://127.0.0.1:1/", "http://127.0.0.1:1/contract"],
  };
  const receiver = { executorId, repository, stateRoot: root, configFile: save("worker", JSON.stringify(worker)), apple };
@@ -75,15 +79,15 @@ function fixture(workerOnly = false) {
    },
   }; },
  };
- const run = (change = {}, lookup = false, dedicated = workerOnly) => {
+ const run = (change = {}, lookup = false, entry = mode) => {
   async function* chunks() { yield Buffer.from(JSON.stringify({ ...request, ...change })+"\n"); if (!lookup) yield source; }
-  return serveWorker(chunks(), receiver, undefined, deps, dedicated ? "worker-only" : "standard");
+  return serveWorker(chunks(), receiver, undefined, deps, entry);
  };
  return { run, apple, worker, receiver, lane, events, slot, deps, root, save };
 }
 
-test.each([false, true])("Apple receiver holds the slot and replays the recorded result (workerOnly=%s)", async workerOnly => {
- const f = fixture(workerOnly);
+test.each(modes)("Apple receiver holds the slot and replays the recorded result (%s)", async mode => {
+ const f = fixture(mode);
  const reply = await f.run();
  expect(reply.receipt).toMatchObject({ code: 0, workerHead: "c".repeat(40), cleanupConfirmed: true, returnDigest: workerBundleDigest(Buffer.from("result")) });
  expect(reply.bundle).toBe(Buffer.from("result").toString("base64"));
@@ -94,10 +98,10 @@ test.each([false, true])("Apple receiver holds the slot and replays the recorded
 });
 
 const commonFaults = ["wrong engine", "pin", "unplaced", "no budget", "full slot", "expired", "missing key", "public key file", "empty key", "broken config"];
-for (const workerOnly of [false, true]) {
- const faults = workerOnly ? ["slot mismatch"] : ["rollback", "other slot", "other executor"];
- test.each([...commonFaults, ...faults])(`Apple receiver (workerOnly=${workerOnly}) refuses %s without a guest or fallback`, async fault => {
-  const f = fixture(workerOnly);
+for (const mode of modes) {
+ const faults = mode !== "standard" ? ["slot mismatch"] : ["rollback", "other slot", "other executor"];
+ test.each([...commonFaults, ...faults])(`Apple receiver (${mode}) refuses %s without a guest or fallback`, async fault => {
+  const f = fixture(mode);
   if (fault === "slot mismatch") Object.assign(f.apple, { capacityDirectory: join(f.root, "other") });
   if (fault === "rollback") Reflect.deleteProperty(f.receiver, "apple");
   if (fault === "wrong engine") f.save("worker", JSON.stringify({ ...f.worker, runtime: "podman" }));
@@ -122,8 +126,8 @@ for (const workerOnly of [false, true]) {
  });
 }
 
-test.each([false, true])("unacknowledged stop holds the slot and the ledger fences a replacement (workerOnly=%s)", async workerOnly => {
- const f = fixture(workerOnly);
+test.each(modes)("unacknowledged stop holds the slot and the ledger fences a replacement (%s)", async mode => {
+ const f = fixture(mode);
  f.deps.framework = () => ({ async preflight() {}, async run() { throw Error("interrupted"); } });
  await expect(f.run()).rejects.toThrow("uncertain");
  expect(existsSync(f.slot)).toBe(true);
@@ -135,21 +139,22 @@ test.each([false, true])("unacknowledged stop holds the slot and the ledger fenc
  expect(existsSync(f.slot)).toBe(false);
 });
 
-test("only the dedicated entry accepts worker-only policy, including on replay", async () => {
- const f = fixture(true);
- const shared = fixture();
- await expect(shared.run({}, false, true)).rejects.toThrow("receiver mode");
- await expect(f.run({}, false, false)).rejects.toThrow("receiver mode");
- expect(shared.events).toEqual([]);
+test.each(modes)("only the configured entry accepts %s admission and replay", async mode => {
+ const f = fixture(mode);
+ const others = modes.filter(other => other !== mode);
+ for (const other of others) await expect(f.run({}, false, other)).rejects.toThrow("receiver mode");
  expect(f.events).toEqual([]);
  expect((await f.run()).receipt?.code).toBe(0);
- await expect(f.run({}, true, false)).rejects.toThrow("receiver mode");
- Reflect.deleteProperty(f.receiver, "apple");
- await expect(f.run({}, true)).rejects.toThrow("receiver mode");
+ for (const other of others) await expect(f.run({}, true, other)).rejects.toThrow("receiver mode");
+ if (mode !== "standard") {
+  Reflect.deleteProperty(f.receiver, "apple");
+  await expect(f.run({}, true)).rejects.toThrow("receiver mode");
+ }
 });
 
-test.each(["mixed", "missing slot", "missing opt-in", "false opt-in"] as const)("worker-only policy refuses %s", async fault => {
- const f = fixture(true);
+test.each(["mixed", "unknown transport", "missing slot", "missing opt-in", "false opt-in"] as const)("worker-only policy refuses %s", async fault => {
+ const f = fixture("worker-only");
+ if (fault === "unknown transport") Object.assign(f.apple, { transport: "other" });
  if (fault === "mixed") Object.assign(f.apple, { testConfigFile: join(f.root, "lane") });
  if (fault === "missing slot") Reflect.deleteProperty(f.apple, "capacityDirectory");
  if (fault === "missing opt-in") Reflect.deleteProperty(f.apple, "workerOnly");

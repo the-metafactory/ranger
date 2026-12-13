@@ -24,7 +24,7 @@ const policyFields = {
 };
 export const AppleReceiverSchema = z.union([
  z.object({ ...policyFields, testConfigFile: absolute }).strict(),
- z.object({ ...policyFields, workerOnly: z.literal(true), capacityDirectory: absolute }).strict(),
+ z.object({ ...policyFields, workerOnly: z.literal(true), transport: z.literal("unix").optional(), capacityDirectory: absolute }).strict(),
 ]);
 
 export interface AppleReceiverDeps {

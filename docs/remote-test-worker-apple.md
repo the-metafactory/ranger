@@ -2,16 +2,16 @@
 
 [Ranger's hardware check](https://github.com/the-metafactory/ranger/issues/668) found that a process rlimit alone left the guest's cgroup process and swap limits unlimited. The [Apple container 1.7.1 CLI](https://github.com/apple/container/blob/1.7.1/docs/command-reference.md) lacks the required controls. The synthetic probe uses [Apple Containerization 0.54.0](https://github.com/apple/containerization/tree/0.54.0) directly. The older CLI adapter and its publication relay remain covered by fixtures. There is no automatic fallback to either the CLI or Podman.
 
-Podman remains the default. Setting `runtime: "apple"` alone refuses execution. The [SSH worker receiver](remote-worker-ssh.md) requires separate operator configuration, a pinned helper and manifest, and a placed request with fresh evidence. The synthetic probe uses its own manifest and a loopback model double.
+Podman remains the default. Setting `runtime: "apple"` alone refuses execution. The [worker receiver](remote-worker-ssh.md) requires separate operator configuration, a pinned helper and manifest, and a placed request with fresh evidence. The synthetic probe uses its own manifest and a loopback model double.
 
 ## Supervised receiver, disabled by default
 
 The [activation checkpoint](https://github.com/the-metafactory/ranger/issues/674) requires independent review and an explicit operator decision. Preparing a configuration does not authorize installing a service, accessing a project key, spending or dispatching work. The [physical prototype](https://github.com/the-metafactory/ranger/issues/668) tested synthetic data. Verify the installed topology separately before enabling placement.
 
-Keep the initiating laptop excluded on the coordinator. Use one dedicated non-admin account on an approved Apple silicon executor. Restrict SSH to the reviewed receiver command and trusted coordinator. Protect configuration outside checkouts in canonical operator-owned directories with mode `0700`, single-link files with mode `0600` and a signed release helper with mode `0500`. Use a short socket directory for Darwin's Unix socket limit. Keep the operator's credential, configuration and ledger out of the guest.
+Keep the initiating laptop excluded on the coordinator. Use one dedicated non-admin account on an approved Apple silicon executor. For SSH, restrict access to the reviewed receiver command and trusted coordinator. For a colocated Unix socket, keep the isolated account closed to SSH. Protect configuration outside checkouts in canonical operator-owned directories with mode `0700`, single-link files with mode `0600` and a signed release helper with mode `0500`. Use a short socket directory for Darwin's Unix socket limit. Keep the operator's credential, configuration and ledger out of the guest.
 
 1. Follow the build and disk checks below. Use a separate copy of the manifest with the additional top-level field `"supervised": true`. Pin its exact bytes and the signed helper using lowercase SHA-256 hex. Recheck signatures, dependency revisions, image descriptor and all three artifact hashes after every change. The synthetic launch rejects a supervised manifest.
-2. In the private SSH container file set `"runtime": "apple"` and `capacityDirectory`. Keep the existing image digest, project, budget reader, timeout and restricted proxy settings. Use one persistent slot directory per physical host.
+2. In the private container file set `"runtime": "apple"` and `capacityDirectory`. Keep the existing image digest, project, budget reader, timeout and restricted proxy settings. Use one persistent slot directory per physical host.
 3. For a host that also executes tests, add the following optional field to the private receiver file only after authorization. Substitute the two actual loopback endpoints for the application and its contract. Remove the field to disable new Apple launches.
 
 ```json
@@ -32,7 +32,7 @@ Keep the initiating laptop excluded on the coordinator. Use one dedicated non-ad
 
 **Shared tests and workers.** Keep `testConfigFile` as shown above. It must identify the [installed test executor configuration](remote-test-executor.md#one-slot-for-tests-and-workers). The executor ID and canonical slot directory must match the worker's. Confirm that both services see the same directory and can reserve it. A sample configuration cannot establish this.
 
-**Worker only.** This option is for a separately approved host with no test executor or other admission path. Use the [dedicated SSH entry point](remote-worker-ssh.md#worker-only-apple-entry-point). Inside `apple`, replace the `testConfigFile` member with these two members, retaining the helper and manifest pins, enable flag and health URLs.
+**Worker only.** This option is for a separately approved host with no test executor or other admission path. Choose exactly one entry point, either the [dedicated SSH receiver](remote-worker-ssh.md#worker-only-apple-entry-point) or the [local Unix socket](remote-worker-ssh.md#local-unix-socket-for-a-worker-only-apple-host) for a colocated coordinator. Inside `apple`, replace the `testConfigFile` member with these two members, retaining the helper and manifest pins, enable flag and health URLs.
 
 ```json
 {
@@ -40,6 +40,8 @@ Keep the initiating laptop excluded on the coordinator. Use one dedicated non-ad
   "capacityDirectory": "/private/ranger/capacity"
 }
 ```
+
+For the local socket, also set `"transport": "unix"` inside `apple` beside `workerOnly`. Omit `transport` for SSH and for shared mode. Keep the worker-only file bound to one entry point.
 
 Use the exact same canonical `capacityDirectory` in the private container file. Provide an existing, private, operator-owned directory outside the guest and checkouts. The worker still reserves `ranger-active` atomically. The standard Ranger CLI rejects worker-only configuration. If the host gains a test lane, stop admissions and review the shared topology before resuming.
 
@@ -54,7 +56,7 @@ Run `bun test test/apple-receiver.test.ts test/apple-admission.test.ts` for offl
 Installed checks require separate operator authorization. Keep real submissions disabled. Use disposable synthetic inputs and a loopback model double, with no project key, paid request or user data.
 
 - **Shared host.** Check the installed test lane against the intended slot in both directions. Hold the slot with a bounded synthetic worker, then with a bounded test. In each direction verify the owner and require a busy refusal before the competing engine starts.
-- **Worker-only host.** Complete the [independent ingress audit and negative SSH checks](remote-worker-ssh.md#worker-only-apple-entry-point). Verify an occupied slot blocks a synthetic worker. Then verify a worker holding the slot excludes a separate reservation. A busy ledger alone cannot prove slot exclusion.
+- **Worker-only host.** Complete the independent ingress audit and negative checks for the selected [SSH](remote-worker-ssh.md#verify-exclusive-ingress) or [local socket](remote-worker-ssh.md#verify-local-ingress) entry. Verify an occupied slot blocks a synthetic worker. Then verify a worker holding the slot excludes a separate reservation. A busy ledger alone cannot prove slot exclusion.
 
 In either mode, confirm application health, no duplicate generation on reconnect, verified Git return and release only after teardown. Stop if anything is uncertain. Passing these checks leaves activation and the trial subject to separate approval.
 
