@@ -1,10 +1,10 @@
-import { readFileSync } from "node:fs";
+import * as fs from "node:fs";
 import { REMOTE_TEST_LIMITS } from "../../src/remote-test/profiles.ts";
 import { WORKER_USER } from "../../src/remote-test/worker-contract.ts";
 
 export function guardedAppleProgram(program: string, nonce: string): string {
  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(nonce)) throw Error("Invalid guest nonce");
- const source = readFileSync(new URL("./apple-guest.ts", import.meta.url), "utf8");
+ const source = fs.readFileSync(new URL("./apple-guest.ts", import.meta.url), "utf8");
  const start = source.indexOf("\nexport function checkGuestLimits(");
  if (start < 0) throw Error("Guest checks unavailable");
  const limits = { ...REMOTE_TEST_LIMITS, ...WORKER_USER };
@@ -24,16 +24,8 @@ const release = work + "/.host-ready";
 const until = performance.now() + 10000;
 for (;;) {
  if (performance.now() >= until) throw Error("Guest release timed out");
- const marker = fs.lstatSync(release, { throwIfNoEntry: false });
- if (marker) {
-  if (!marker.isFile() || marker.nlink !== 1 || marker.size !== nonce.length) throw Error("Invalid host marker");
-  const fd = fs.openSync(release, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-   const info = fs.fstatSync(fd);
-   const bytes = Buffer.alloc(nonce.length + 1);
-   if (marker.dev !== info.dev || marker.ino !== info.ino || info.nlink !== 1 ||
-       fs.readSync(fd, bytes) !== nonce.length || !bytes.subarray(0, nonce.length).equals(Buffer.from(nonce)) || performance.now() >= until) throw Error("Invalid host release");
-  } finally { fs.closeSync(fd); }
+ if (verifyMarker(release, nonce)) {
+  if (performance.now() >= until) throw Error("Guest release timed out");
   break;
  }
  await Bun.sleep(20);
@@ -60,12 +52,21 @@ export function checkGuestLimits(
  if (work.length !== 1 || work[0][2] !== "virtiofs" || !work[0][3]?.split(",").includes("rw")) {
   throw Error("Expected a writable virtiofs work directory");
  }
+ const tmp = mounts.filter(fields => fields[1] === "/tmp");
+ const options = tmp[0]?.[3]?.split(",") ?? [];
+ const sizes = options.filter(option => option.startsWith("size="));
+ if (tmp.length !== 1 || tmp[0][2] !== "tmpfs" ||
+     !["rw", "nosuid", "nodev"].every(flag => options.includes(flag)) ||
+     ["ro", "suid", "dev"].some(flag => options.includes(flag)) ||
+     sizes.length !== 1 || !/^size=(65536[kK]|64[mM]|67108864)$/.test(sizes[0])) {
+  throw Error("Expected a writable 64 MiB nosuid nodev tmpfs at /tmp");
+ }
  if (mounts.filter(fields => fields[1] === "/run/ranger-egress.sock").length !== 1) throw Error("Expected one proxy mount");
  for (const [, path, type] of mounts) {
   if (path === "/run/ranger-egress.sock" && type === "tmpfs") continue;
-  if (path === "/work") continue;
+  if (path === "/work" || path === "/tmp") continue;
   if (path === "/" && ["ext4", "erofs", "squashfs", "overlay"].includes(type)) continue;
-  if (/^\/(dev|proc|sys|tmp)(\/|$)/.test(path) &&
+  if (/^\/(dev|proc|sys)(\/|$)/.test(path) &&
       ["proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup2", "mqueue"].includes(type)) continue;
   throw Error("Unexpected guest mount " + path + " " + type);
  }
@@ -75,4 +76,22 @@ export function checkGuestLimits(
      cpu[0] !== limits.cpuCores * cpu[1]) throw Error("Guest CPU limit mismatch");
  if (limit("memory.max") !== String(limits.memoryBytes) || limit("memory.swap.max") !== "0" ||
      limit("pids.max") !== String(limits.pids)) throw Error("Guest memory, swap or process limit mismatch");
+}
+
+export function verifyMarker(path: string, nonce: string): boolean {
+ const marker = fs.lstatSync(path, { throwIfNoEntry: false });
+ if (!marker) return false;
+ const expected = Buffer.from(nonce);
+ if (!marker.isFile() || marker.nlink !== 1 || marker.size !== expected.length) throw Error("Invalid Apple marker");
+ const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+ try {
+  const info = fs.fstatSync(fd);
+  const bytes = Buffer.alloc(expected.length + 1);
+  if (!info.isFile() || info.nlink !== 1 || info.dev !== marker.dev || info.ino !== marker.ino ||
+      info.size !== expected.length || fs.readSync(fd, bytes) !== expected.length ||
+      !bytes.subarray(0, expected.length).equals(expected)) throw Error("Apple marker challenge mismatch");
+  return true;
+ } finally {
+  fs.closeSync(fd);
+ }
 }

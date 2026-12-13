@@ -43,7 +43,8 @@ private func withSocket(at path: String, _ body: () throws -> Void) throws {
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: work)
         try FileManager.default.createSymbolicLink(at: peer, withDestinationURL: socket)
         func validate(_ path: String, _ proxy: String) throws -> SocketIdentity {
-            try RunInput(workDir: path, proxySocket: proxy, program: "probe", image: reference, timeoutMs: 1000).validate()
+            try RunInput(workDir: path, proxySocket: proxy, program: "probe", image: reference, timeoutMs: 1000,
+                         validUntil: Int64(Date.now.timeIntervalSince1970 * 1000) + 30_000).validate()
         }
         #expect(throws: Error.self) { try validate(work.path, socket.path) }
         #expect(throws: Error.self) { try validate(work.path, work.path) }
@@ -96,5 +97,37 @@ private func withSocket(at path: String, _ body: () throws -> Void) throws {
         #expect(throws: Error.self) { try Manifest.load(path: manifest.path, image: reference + "1") }
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: manifest.path)
         #expect(throws: Error.self) { try Manifest.load(path: manifest.path, image: reference) }
+    }
+}
+
+@Test func capacityIsFreshForAtMostThirtySecondsAndMustStayFresh() throws {
+    let now: Int64 = 1_900_000_000_000
+    func input(_ expiry: Int64) -> RunInput {
+        RunInput(workDir: "/", proxySocket: "/socket", program: "probe", image: reference, timeoutMs: 1000, validUntil: expiry)
+    }
+    try input(now + 1).requireFresh(nowMs: now)
+    let admitted = input(now + 30_000)
+    try admitted.requireFresh(nowMs: now)
+    try admitted.requireFresh(nowMs: now + 29_999)
+    #expect(throws: Error.self) { try admitted.requireFresh(nowMs: now + 30_000) }
+    for expiry in [Int64.min, now - 1, now, now + 30_001, Int64.max] {
+        #expect(throws: Error.self) { try input(expiry).requireFresh(nowMs: now) }
+    }
+    let missing = Data(#"{"workDir":"/","proxySocket":"/socket","program":"p","image":"x","timeoutMs":1}"#.utf8)
+    #expect(throws: Error.self) { try JSONDecoder().decode(RunInput.self, from: missing) }
+}
+
+@Test func manifestPreflightChecksMetadataWithoutExtractingArchives() throws {
+    try fixture { dir in
+        let file = dir.appendingPathComponent("sample")
+        try Data("not an archive".utf8).write(to: file)
+        func check(_ sha: String) throws {
+            let artifact = Artifact(path: file.path, sha256: sha)
+            try Manifest(version: 1, image: reference, kernel: artifact, initArchive: artifact, workerArchive: artifact).checkMetadata()
+        }
+        try check(digest)
+        #expect(throws: Error.self) { try check("unversioned") }
+        try FileManager.default.removeItem(at: file)
+        #expect(throws: Error.self) { try check(digest) }
     }
 }

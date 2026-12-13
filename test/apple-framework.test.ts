@@ -16,9 +16,10 @@ test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publicat
   const framework = appleFrameworkProbe("/trusted/helper", "/private/config", async (binary, args, raw) => {
    expect(binary).toBe("/trusted/helper");
    if (!raw) {
-    expect(args).toEqual(["--check", "/private/config", image]);
+    expect(args).toEqual(["--check-manifest", "/private/config", image]);
     return { code: 0, stdout: "", stopped: false };
    }
+   expect(JSON.parse(raw)).toMatchObject({ validUntil: 200, timeoutMs: 1000 });
    const { program, workDir } = JSON.parse(raw) as { program: string; workDir: string };
    expect(await readdir(workDir)).toEqual([]);
    const nonce = /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/.exec(program)?.[0];

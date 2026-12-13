@@ -113,6 +113,10 @@ struct Probe {
         let image: String
         let request: (RunInput, SocketIdentity)?
         let start = ContinuousClock.now
+        if args.count == 4, args[1] == "--check-manifest" {
+            try Manifest.load(path: args[2], image: args[3]).checkMetadata()
+            return nil
+        }
         if args.count == 4, args[1] == "--check" {
             path = args[2]
             image = args[3]
@@ -134,9 +138,9 @@ struct Probe {
         do {
             let images = try await Images(pins, scratch: scratch)
             if let (input, proxy) = request {
+                try input.requireFresh()
                 let deadline = start.advanced(by: .milliseconds(input.timeoutMs))
                 let guest = try await images.container(name: name, scratch: scratch, input: input)
-                guard try input.validate() == proxy, ContinuousClock.now < deadline else { throw Failure.invalidRequest }
                 result = try await run(guest, input: input, proxy: proxy, deadline: deadline)
             } else { result = nil }
         } catch {
@@ -148,10 +152,15 @@ struct Probe {
     }
 
     static func run(_ guest: LinuxContainer, input: RunInput, proxy: SocketIdentity, deadline: ContinuousClock.Instant) async throws -> Int32 {
+        func checkLaunch() throws {
+            guard try input.validate() == proxy, ContinuousClock.now < deadline else { throw Failure.invalidRequest }
+            try input.requireFresh()
+        }
+        try checkLaunch()
         try await guest.create()
         let result: Int32
         do {
-            guard try input.validate() == proxy, ContinuousClock.now < deadline else { throw Failure.invalidRequest }
+            try checkLaunch()
             try await guest.start()
             let seconds = ContinuousClock.now.duration(to: deadline).components.seconds
             guard seconds > 0 else { throw Failure.invalidRequest }

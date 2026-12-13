@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 enum Failure: Error {
-    case invalidRequest, unsafePath, invalidManifest, digestMismatch, invalidArchive, cleanup
+    case invalidRequest, staleCapacity, unsafePath, invalidManifest, digestMismatch, invalidArchive, cleanup
 }
 
 private func canonical(_ path: String) throws {
@@ -64,8 +64,15 @@ func decode<T: Decodable>(_ type: T.Type, from handle: FileHandle) throws -> T {
 struct RunInput: Decodable {
     let workDir, proxySocket, program, image: String
     let timeoutMs: Int
+    let validUntil: Int64
+
+    func requireFresh(nowMs: Int64 = Int64(Date.now.timeIntervalSince1970 * 1000)) throws {
+        let (remaining, overflow) = validUntil.subtractingReportingOverflow(nowMs)
+        guard !overflow, (1...30_000).contains(remaining) else { throw Failure.staleCapacity }
+    }
 
     func validate() throws -> SocketIdentity {
+        try requireFresh()
         guard (1...600_000).contains(timeoutMs), !program.isEmpty, !program.utf8.contains(0) else {
             throw Failure.invalidRequest
         }
@@ -78,9 +85,13 @@ struct RunInput: Decodable {
 struct Artifact: Decodable {
     let path, sha256: String
 
-    func copyVerified(to destination: URL) throws {
+    func openSource() throws -> FileHandle {
         guard sha256.wholeMatch(of: /[a-f0-9]{64}/) != nil else { throw Failure.invalidManifest }
-        let input = try openInput(path)
+        return try openInput(path)
+    }
+
+    func copyVerified(to destination: URL) throws {
+        let input = try openSource()
         let fd = open(destination.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW_ANY, 0o600)
         guard fd >= 0 else { throw Failure.unsafePath }
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -100,6 +111,12 @@ struct Manifest: Decodable {
     let version: Int
     let image: String
     let kernel, initArchive, workerArchive: Artifact
+
+    func checkMetadata() throws {
+        for artifact in [kernel, initArchive, workerArchive] {
+            try artifact.openSource().close()
+        }
+    }
 
     static func load(path: String, image: String) throws -> Manifest {
         try privateDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
