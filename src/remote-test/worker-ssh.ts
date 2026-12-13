@@ -1,17 +1,17 @@
 import { observePlacement, receiptProof } from "./placement-evidence.ts";
-import { randomUUID } from "node:crypto";
-import { unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { privateDirectory } from "./artifacts.ts";
 import { privateOperatorPath } from "./baseline.ts";
 import { RemoteTestJobSchema, Sha256Schema } from "./contract.ts";
 import { PlacementIntentSchema, type PlacementIntent } from "./placement-intent.ts";
-import { endpointDigest, memberFor, poolCandidates, readWorkerConfig, type WorkerPool } from "./worker-pool.ts";
+import { endpointDigest, memberFor, poolCandidates, readWorkerConfig, WorkerEndpointSchema, type WorkerEndpoint, type WorkerPool } from "./worker-pool.ts";
 import { admitPlacement, advancePlacement, markDisconnected, matchesPlacementLookup, recordPlacementRefusal, releasePlacement, reservePlacement } from "./placement.ts";
 import { readSavedWorkerEvidence, saveJob, savePooledRequest } from "./private-io.ts";
-import { readBundleSnapshot, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
+import { readBundleSnapshot, runStdio, stdioInput, sshInvocation, sshRunner, type SshRunner } from "./ssh-client.ts";
 import { SSH_LIMITS } from "./ssh-protocol.ts";
 import type { ContainerWorkerTransport } from "./worker-bundle.ts";
 import { validateRecordedPass, workerBundleDigest, workerRequestDigest, WorkerNotLaunched, type RecordedPass } from "./worker-ledger.ts";
@@ -71,7 +71,7 @@ async function paths(context: Pick<WorkerSshContext, "stateRoot">, jobId: string
  };
 }
 
-type LookupTarget = WorkerSshTarget & { hostId?: string };
+type LookupTarget = WorkerEndpoint & { hostId?: string };
 
 export async function readWorkerSshTarget(path: string, lookup?: { stateRoot: string; jobId: string }): Promise<LookupTarget> {
  const config = await readWorkerConfig(path);
@@ -84,7 +84,29 @@ export async function readWorkerSshTarget(path: string, lookup?: { stateRoot: st
  return { ...member.endpoint, hostId: member.hostId };
 }
 
-async function exchange(target: WorkerSshTarget, context: WorkerSshContext, request: WorkerRequest,
+async function verifyConnector({ connector, connectorSha256 }: Extract<WorkerEndpoint, { transport: "unix" }>) {
+ try {
+  const parents = [];
+  for (let dir = dirname(connector); dir !== dirname(dir); dir = dirname(dir)) parents.push(dir);
+  for (const dir of parents.reverse()) {
+   const entry = await lstat(dir);
+   const stickyRoot = entry.uid === 0 && (entry.mode & 0o1000) !== 0;
+   if (!entry.isDirectory() || (entry.uid !== 0 && entry.uid !== process.geteuid?.()) ||
+       ((entry.mode & 0o022) && !stickyRoot)) throw Error("Unsafe connector directory");
+  }
+  if (await privateOperatorPath(connector, true) !== connector) throw Error("Noncanonical connector");
+  await privateDirectory(dirname(connector));
+  const info = await lstat(connector);
+  if (info.nlink !== 1 || (info.mode & 0o7777) !== 0o500 || info.size > 16 * 1024 * 1024) throw Error("Unsafe connector");
+  const hash = createHash("sha256");
+  for await (const chunk of Bun.file(connector).stream()) hash.update(chunk);
+  if (hash.digest("hex") !== connectorSha256) throw Error("Connector pin mismatch");
+ } catch (error) {
+  throw new WorkerNotLaunched("Local worker connector verification failed", { cause: error }, "policy");
+ }
+}
+
+async function exchange(target: WorkerEndpoint, context: WorkerSshContext, request: WorkerRequest,
  files: Awaited<ReturnType<typeof paths>>, source?: Buffer, onSpawn?: (pid: number) => void): Promise<RecordedPass> {
  const header = Buffer.from(JSON.stringify(request) + "\n");
  const signal = context.signal;
@@ -95,19 +117,27 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
    throw new WorkerNotLaunched("Worker registration failed before submission", { cause: error });
   }
  };
+ const channel = "transport" in target ? "local connection" : "SSH";
  const send = async () => {
+  if ("transport" in target) await verifyConnector(target);
   if (source) {
    try {
     context.fence?.("submit the remote worker pass");
    } catch (error) {
-    throw new WorkerNotLaunched("Worker generation check failed before SSH", { cause: error });
+    throw new WorkerNotLaunched(`Worker generation check failed before ${channel}`, { cause: error });
    }
   }
   if (source && request.capacityValidUntil !== undefined && Date.now() >= request.capacityValidUntil) {
-   throw new WorkerNotLaunched("Worker capacity expired before SSH");
+   throw new WorkerNotLaunched(`Worker capacity expired before ${channel}`);
   }
   const timeoutMs = source ? request.deadlineMs - Date.now() : target.timeoutSeconds * 1000;
-  if (timeoutMs <= 0 || signal?.aborted) throw new WorkerNotLaunched("Worker exchange aborted or expired before SSH");
+  if (timeoutMs <= 0 || signal?.aborted) throw new WorkerNotLaunched(`Worker exchange aborted or expired before ${channel}`);
+  if ("transport" in target) {
+   const input = stdioInput(header, source);
+   return runStdio(target.connector, { PATH: "/usr/bin:/bin" }, {
+    args: ["connect", target.socketPath, String(target.receiverUid)], input, timeoutMs, signal, responseBytes, onSpawn: onSpawn && register,
+   });
+  }
   const invocation = sshInvocation(target, "worker-stdio", header, source, timeoutMs, signal);
   return (context.runner ?? sshRunner)({ ...invocation, responseBytes, onSpawn: onSpawn && register });
  };
@@ -115,7 +145,7 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
   if (source && error instanceof WorkerNotLaunched) await releasePlacement(context.stateRoot, request, "not-sent");
   throw error;
  });
- if (reply.code !== 0 || signal?.aborted || (source && Date.now() >= request.deadlineMs)) throw Error("Worker SSH exchange interrupted");
+ if (reply.code !== 0 || signal?.aborted || (source && Date.now() >= request.deadlineMs)) throw Error("Worker exchange interrupted");
  const pass = decode(request, reply.stdout);
  if ("refused" in pass) {
   await releasePlacement(context.stateRoot, request, "refused", pass.reason);
@@ -134,13 +164,14 @@ async function exchange(target: WorkerSshTarget, context: WorkerSshContext, requ
 type WorkerLookup = WorkerSshContext | { fromSavedRequest: true; stateRoot: string; signal?: AbortSignal };
 
 export async function lookupSshWorkerPass({ hostId, ...input }: LookupTarget, lookup: WorkerLookup, jobId: string): Promise<RecordedPass> {
- const target = WorkerSshTargetSchema.parse(input);
+ const target = WorkerEndpointSchema.parse(input);
  const files = await paths(lookup, jobId);
  const request = WorkerRequestSchema.parse(await readSavedWorkerEvidence(files.request));
  const context = "fromSavedRequest" in lookup
   ? { stateRoot: lookup.stateRoot, signal: lookup.signal, repository: target.repository, scopeId: request.scopeId, generation: request.generation }
   : lookup;
- if (request.jobId !== jobId || request.scopeId !== context.scopeId || request.generation !== context.generation ||
+ if (("transport" in target && !request.requiresSharedSlot) ||
+  request.jobId !== jobId || request.scopeId !== context.scopeId || request.generation !== context.generation ||
   request.repository !== context.repository || request.repository !== target.repository || request.executorId !== target.executorId) {
   throw Error("Worker lookup identity mismatch");
  }
@@ -218,7 +249,7 @@ function transport(config: WorkerSshTarget | WorkerPool, context: WorkerSshConte
    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw Error("Invalid worker timeout");
    const now = Date.now();
    const deadlineMs = Math.min(passDeadline ?? Infinity, now + timeoutMs);
-   if (deadlineMs <= now) throw new WorkerNotLaunched("Worker deadline expired before SSH");
+   if (deadlineMs <= now) throw new WorkerNotLaunched("Worker deadline expired before SSH or local connection");
    const source = await readBundleSnapshot(sourceBundle);
    const { target, request, files } = await prepare(config, context, {
     ...(context.acceptsBlockedReport === true ? { acceptsBlockedReport: true } : {}),

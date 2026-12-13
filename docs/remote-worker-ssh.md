@@ -1,8 +1,8 @@
-# Run one map’s Codex worker over SSH
+# Run one map’s Codex worker over SSH or a local Unix socket
 
-Maps without `workerBackend` keep local execution. An opted-in map sends a committed Git bundle and the worker brief to one approved executor over SSH. Ranger keeps control of Git adoption, checks, review and push. A refusal or disconnect stops the pass without local fallback.
+Maps without `workerBackend` keep local execution. An opted-in map sends a committed Git bundle and the worker brief to one approved executor over SSH or, for a colocated Apple pool member, through an authenticated Unix socket. Ranger keeps control of Git adoption, checks, review and push. A refusal or disconnect stops the pass without local fallback.
 
-**Live provisioning, credentials, spending and activation require the [Clawbox pilot checkpoint](https://github.com/the-metafactory/ranger/issues/598).** The examples below use placeholders. Keep private configuration and evidence outside Git. Use absolute paths, operator-owned regular files with one link and mode `0600`, and pre-existing operator-owned directories with mode `0700`. Keep the two machines’ state directories separate.
+**Live provisioning, credentials, spending and activation require the [Clawbox pilot checkpoint](https://github.com/the-metafactory/ranger/issues/598).** The examples below use placeholders. Keep private configuration and evidence outside Git. Use absolute paths, operator-owned regular files with one link and mode `0600`, and pre-existing operator-owned directories with mode `0700`. Keep coordinator and receiver state separate even when both accounts run on one machine.
 
 ## Operator configuration
 
@@ -62,9 +62,90 @@ The coordinator keeps placement decisions in its private worker submission datab
 
 The coordinator reserves one pending job per node scope. The executor admits one pass at a time and fences superseded generations within that scope. Replaying the identical job can recover a terminal result. Changing any request field under the same job ID causes a conflict.
 
+## Local Unix socket for a worker-only Apple host
+
+Use this transport only when the coordinator and an isolated worker account share one approved physical machine. Keep the worker account locked against interactive and SSH login. The coordinator still schedules an explicit pool member. It cannot run the worker in its own account or fall back to the initiating laptop.
+
+Keep `workerBackend.kind: ssh`, add `pool: true` under `workerBackend` and point `configFile` at a private [placement pool](placement-reservations.md#opt-in-ssh-admission). The example keeps the SSH executor as default. Replace every placeholder, including the numeric receiver UID. Use distinct physical hosts, one submission database across maps and a fresh capacity sample per member. A pool supports at most one local member. Only its endpoint uses `"transport": "unix"`.
+
+```json
+{
+  "defaultTarget": "first",
+  "targets": [
+    {
+      "handle": "first",
+      "alias": "Atlas",
+      "hostId": "host-1",
+      "capacityFile": "/private/ranger/first.json",
+      "endpoint": {
+        "target": "worker-pilot",
+        "remoteCli": "/opt/ranger/bin/ranger",
+        "remoteConfig": "/private/ranger/receiver.json",
+        "executorId": "pilot-1",
+        "repository": "github:github.com/example/project",
+        "timeoutSeconds": 3600
+      }
+    },
+    {
+      "handle": "second",
+      "alias": "Birch",
+      "hostId": "host-2",
+      "capacityFile": "/private/ranger/second.json",
+      "endpoint": {
+        "transport": "unix",
+        "socketPath": "/private/ranger-ipc/worker.sock",
+        "connector": "/private/ranger/connectors/worker-socket",
+        "connectorSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "receiverUid": 1402,
+        "executorId": "pilot-2",
+        "repository": "github:github.com/example/project",
+        "timeoutSeconds": 3600
+      }
+    }
+  ]
+}
+```
+
+### Build and trust boundary
+
+Build offline with pinned Bun 1.3.14 from the reviewed revision. These commands produce local binaries only.
+
+```sh
+cc -O2 -std=c11 -Wall -Wextra -Werror ops/worker-socket.c -o worker-socket
+bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+  src/remote-test/worker-local.ts --outfile ranger-worker-local
+```
+
+On macOS, sign the reviewed binaries and verify their signatures. For offline checks an ad hoc signature suffices. Record the final signed SHA-256 digests and verify them again before use. Keep the [virtualization entitlement](remote-test-worker-apple.md) on the Apple helper alone.
+
+The following argument shapes describe the operator boundary. Obtain operator authorization for installation, startup and installed checks under [#674](https://github.com/the-metafactory/ranger/issues/674).
+
+```text
+worker-socket listen ABS_SOCKET COORDINATOR_UID ABS_RECEIVER ABS_CONFIG
+worker-socket connect ABS_SOCKET RECEIVER_UID
+```
+
+The isolated receiver account owns the listener. Fix the coordinator UID, signed receiver executable and [worker-only receiver configuration](remote-test-worker-apple.md#choose-the-host-topology) in its launch policy. Set `apple.workerOnly` to `true` and `apple.transport` to `"unix"` in that receiver file. Match the endpoint’s executor ID and repository. The listener invokes that binary with exactly `--local-stdio --config ABS_CONFIG` and no SSH environment. Keep the private configuration outside the socket directory. Ranger invokes the configured connector automatically for submission and lookup. Both ends check the operating system's peer UID. Only trusted coordinator processes may run under the coordinator UID. Use distinct unprivileged accounts with positive numeric UIDs.
+
+Use canonical absolute paths outside checkouts. Deploy separate copies of the native binary for the two accounts only after authorization.
+
+- The coordinator owns the connector with mode `0500` in its own `0700` directory. Use root-owned or coordinator-owned ancestors protected from replacement. Set `connectorSha256` to the final signed connector's SHA-256 digest in 64 lowercase hex characters.
+- Keep the listener and local receiver under receiver or root ownership, protected from replacement. Use mode `0500` for receiver-owned binaries. Keep the configuration single-linked with mode `0600` inside its own receiver-owned `0700` directory. Use root-owned or receiver-owned ancestors without group or world write access.
+- Limit `socketPath` to 103 UTF-8 bytes. The socket has mode `0666` inside a dedicated receiver-owned `0711` directory so the coordinator can traverse the directory and connect. The listener authenticates the peer before reading its request. An existing socket blocks startup. Reconcile the previous listener, its children and outstanding work before considering cleanup.
+
+### Verify local ingress
+
+Run `bun test --timeout=60000 test/worker-only.test.ts test/worker-socket.test.ts` offline. The socket tests compile a same-account fixture with `RANGER_SOCKET_TEST_SAME_UID` for positive exchanges. Never deploy that build. The production helper rejects a peer running under its own UID. They cannot certify an installed listener, a host-wide absence of test routes or production account separation.
+
+For separately authorized installed checks, keep real submissions disabled. Use only synthetic data. Record signed digests, the reviewed revision and the independent review outcome privately.
+
+1. Have an independent reviewer verify both accounts, effective listener arguments, executable ownership, configuration, directory permissions and peer identities. Confirm that the worker account has no SSH entry. Audit services, bus consumers, scheduled jobs, local launchers and alternate accounts for other test or worker admission paths. Require one receiver, one ledger and one physical slot. Stop on any coverage gap.
+2. Verify refusal for an unexpected UID on either end, a changed connector digest and test payloads. Confirm the standard CLI rejects the worker-only file. Check the intended coordinator can retrieve a recorded synthetic outcome with no new launch. Verify a lost reply stays bound to the original endpoint.
+3. Complete the [physical slot and cleanup checks](remote-test-worker-apple.md#verification-and-rollback). For rollback, stop new submissions and reconcile outstanding lookups before stopping the listener or changing the endpoint. Preserve both ledgers and any unresolved reservations. Lookup binds the socket path, receiver UID, connector path and signed connector digest. Drain before rotating any of these values. Never switch a pending attempt to SSH.
+
 ## Worker-only Apple entry point
 
-An approved Apple host dedicated to workers can use the [worker-only receiver configuration](remote-test-worker-apple.md#choose-the-host-topology). The standard CLI rejects that configuration. Shared test hosts keep the standard receiver and `testConfigFile`.
+For a worker-only host reached over SSH, use the [worker-only receiver configuration](remote-test-worker-apple.md#choose-the-host-topology). The standard CLI rejects that configuration. Shared test hosts keep the standard receiver and `testConfigFile`.
 
 Use pinned Bun 1.3.14 in an isolated checkout of the reviewed revision. This build produces a local binary only.
 
@@ -104,9 +185,9 @@ For rollback, pause new dispatch, drain admitted work and resolve outstanding lo
 1. Use one disposable map and one small, reversible change. Confirm an unconfigured map stays local. Keep clocks aligned. The JSON header including the brief and newline must fit 64 KiB. Each Git bundle is limited to 64 MiB. Allow for Git history and the receiver’s 60-second input window.
 2. Verify that DNS, direct TCP and forge probes fail and the model probe succeeds. Check the [verified return path](remote-test-worker-container.md) against the original worktree head and machine author. A changed head needs a matching bundle.
 3. Compare the private receipt with the saved request. Check job, generation, executor, source and return digests, worker head, exit code and egress counts. The single worker container is limited to two CPU cores, 1.5 GiB and 256 PIDs. `peakMemoryBytes` covers its cgroup only. Measure aggregate usage separately.
-4. Inspect startup, clone, bridge and probe readiness, worker and return-bundle creation times in milliseconds. This path has no separate dependency install. `dependencyMs` is null, as is `returnMs` when no bundle was built. Missing measurements remain unknown. Time SSH transfer and end-to-end latency separately.
+4. Inspect startup, clone, bridge and probe readiness, worker and return-bundle creation times in milliseconds. This path has no separate dependency install. `dependencyMs` is null, as is `returnMs` when no bundle was built. Missing measurements remain unknown. Time transport and end-to-end latency separately.
 
-For a blocked implementation, the worker leaves HEAD unchanged and writes an uncommitted report. Ranger validates the reason and resume condition and routes the private receipt through the usual prerequisite or ruling workflow. A report cannot request an upstream release. Status output includes `"blocked": true` and omits the report. Treat a stopped SSH client as an uncertain remote outcome.
+For a blocked implementation, the worker leaves HEAD unchanged and writes an uncommitted report. Ranger validates the reason and resume condition and routes the private receipt through the usual prerequisite or ruling workflow. A report cannot request an upstream release. Status output includes `"blocked": true` and omits the report. Treat a stopped SSH client or socket connector as an uncertain outcome.
 
 Upgrade the executor before the coordinator. New coordinators send `"acceptsBlockedReport": true` for SSH implementation passes. Research passes keep the original request format. Older executors reject this field. When an older coordinator omits the field and a worker blocks, the upgraded executor returns a version 1 failure receipt with code 1 and no report. Inspect the failed pass before scheduling new work.
 
@@ -135,6 +216,6 @@ Lookup sends only the saved header. A successful reply can include the entire re
 - `Worker request refused before launch.` means the executor declined this job. Correct the cause before allowing a new pass.
 - Treat other failures without a receipt as unresolved. A timeout or disconnected client cannot establish cancellation. Retry status for that UUID only. Preserve `worker-submissions.sqlite` and the executor’s `worker-passes.sqlite`. An active or uncertain pass can retain the slot across restarts. Have the operator reconcile container, proxy, scratch cleanup and worktree state before resuming. Never delete reservations or launch a replacement to bypass uncertainty.
 
-For rollback, pause new work, reconcile outstanding passes, restore the previous map block or remove it to restore local execution, then reload Ranger’s configuration. Retain the private evidence for review.
+For rollback, pause new work, reconcile outstanding passes, restore the previously approved map configuration, then reload Ranger’s configuration. Removing the block enables local execution. Keep excluded machines ineligible. Retain the private evidence for review.
 
 When workers and tests share a machine, follow [shared capacity setup and recovery](remote-test-executor.md#one-slot-for-tests-and-workers) before enabling either executor.

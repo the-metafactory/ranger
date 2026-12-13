@@ -40,12 +40,14 @@ export interface SshOptions {
  * SSH reads credentials/config locally. No Ranger, bus or forge secrets are
  * inherited, forwarded or encoded in the request. Abort kills the local group;
  * it does not assert cancellation of work on the peer. */
-export const sshRunner: SshRunner = async ({ args, input, timeoutMs, signal, onSpawn, responseBytes = SSH_LIMITS.responseBytes }) => {
- if (signal?.aborted) throw Error("SSH interrupted");
- const child = spawn("ssh", args, { detached: true, stdio: ["pipe", "pipe", "pipe"], env: {
+export const sshRunner: SshRunner = invocation => runStdio("ssh", {
   PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
   SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
- } });
+ }, invocation);
+
+export async function runStdio(executable: string, env: NodeJS.ProcessEnv, { args, input, timeoutMs, signal, onSpawn, responseBytes = SSH_LIMITS.responseBytes }: SshInvocation) {
+ if (signal?.aborted) throw Error("Worker exchange interrupted");
+ const child = spawn(executable, args, { detached: true, stdio: ["pipe", "pipe", "pipe"], env });
  const chunks: Buffer[] = []; let count = 0, failure = false;
  const stop = () => { failure = true; if (child.pid) killProcessGroup(child.pid); };
  // Attach completion before feeding stdin, including spawn and EPIPE failures.
@@ -69,7 +71,7 @@ export const sshRunner: SshRunner = async ({ args, input, timeoutMs, signal, onS
   await Promise.allSettled([completion]);
   throw error;
  } finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); child.stdin.destroy(); }
-};
+}
 
 // Every remote-shell word is operator-owned and quoted. Job fields never
 // parameterize the command or SSH options, even if structurally valid.
@@ -78,9 +80,14 @@ export function sshRemoteCommand(config: Pick<z.infer<typeof SshEndpointSchema>,
  return [config.remoteCli, "remote-test", operation, "--config", config.remoteConfig].map(shellQuote).join(" ");
 }
 
+export async function* stdioInput(header: Buffer, bundle?: Buffer) {
+ yield header;
+ if (bundle) yield bundle;
+}
+
 export function sshInvocation(config: z.infer<typeof SshEndpointSchema>, operation: SshOperation, header: Buffer, bundle: Buffer | undefined, timeoutMs: number, signal?: AbortSignal): SshInvocation {
  if (header.length > SSH_LIMITS.headerBytes) throw Error("SSH request exceeds header limit");
- const input = (async function* () { yield header; if (bundle) yield bundle; })();
+ const input = stdioInput(header, bundle);
  const command = sshRemoteCommand(config, operation);
  const args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "--", config.target, command];
  return { args, input, timeoutMs, signal };

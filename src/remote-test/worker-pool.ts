@@ -1,13 +1,25 @@
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import { PlacementHandleSchema } from "./placement-intent.ts";
 import { PlacementCandidateSchema, PlacementSampleSchema, type PlacementCandidate } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
 import { workerBundleDigest } from "./worker-ledger.ts";
-import { WorkerSshTargetSchema, type WorkerSshTarget } from "./worker-request.ts";
+import { WorkerSshTargetSchema } from "./worker-request.ts";
+
+const canonical = z.string().max(4096).refine(path => isAbsolute(path) && resolve(path) === path && !/[\0\r\n]/.test(path));
+const local = WorkerSshTargetSchema.pick({ executorId: true, repository: true, timeoutSeconds: true }).extend({
+ transport: z.literal("unix"),
+ socketPath: canonical.refine(path => Buffer.byteLength(path) <= 103),
+ receiverUid: z.number().int().positive().max(0xfffffffe),
+ connector: canonical,
+ connectorSha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+
+export const WorkerEndpointSchema = z.union([WorkerSshTargetSchema, local]);
+export type WorkerEndpoint = z.infer<typeof WorkerEndpointSchema>;
 
 const member = PlacementCandidateSchema.pick({ handle: true, alias: true, hostId: true }).extend({
- endpoint: WorkerSshTargetSchema,
+ endpoint: WorkerEndpointSchema,
  manualOnly: z.boolean().default(false),
  capacityFile: z.string().max(4096).refine(isAbsolute),
 }).strict();
@@ -19,7 +31,7 @@ const poolSchema = z.object({
 }).strict().refine(({ defaultTarget, targets }) => {
  const ids = (read: (item: z.infer<typeof member>) => string) => new Set(targets.map(read)).size === targets.length;
  return targets.some(t => t.handle === defaultTarget) && ids(t => t.handle) && ids(t => t.alias.toLowerCase()) &&
-  ids(t => t.hostId) && ids(t => t.endpoint.executorId) && ids(t => t.endpoint.target.replace(/^.*@/, "").toLowerCase());
+  ids(t => t.hostId) && ids(t => t.endpoint.executorId) && ids(t => "transport" in t.endpoint ? ":unix" : t.endpoint.target.replace(/^.*@/, "").toLowerCase());
 }, "Expected a configured default and distinct worker hosts, executors, handles and aliases");
 
 export type WorkerPool = z.infer<typeof poolSchema>;
@@ -49,7 +61,12 @@ async function capacity({ endpoint, hostId, capacityFile }: z.infer<typeof membe
  }
 }
 
-export function endpointDigest({ target, remoteCli, remoteConfig }: WorkerSshTarget) {
+export function endpointDigest(endpoint: WorkerEndpoint) {
+ if ("transport" in endpoint) {
+  const { socketPath, receiverUid, connector, connectorSha256 } = endpoint;
+  return workerBundleDigest(Buffer.from(JSON.stringify(["unix", socketPath, receiverUid, connector, connectorSha256])));
+ }
+ const { target, remoteCli, remoteConfig } = endpoint;
  return workerBundleDigest(Buffer.from(JSON.stringify([target, remoteCli, remoteConfig])));
 }
 
