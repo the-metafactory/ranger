@@ -198,6 +198,13 @@ type IssueHome = "moved" | "here" | "gone" | "unknown";
 
 const sameRepo = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
+const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)$/;
+
+function homeInUrl(url: string): { repo: string; number: number } | null {
+ const match = GITHUB_ISSUE_URL.exec(url);
+ return match === null ? null : { repo: match[1], number: Number(match[2]) };
+}
+
 async function releaseTransferred(args: {
  ctx: SweepContext;
  worker: WorkerRow;
@@ -205,7 +212,7 @@ async function releaseTransferred(args: {
  failure: string;
  locate: IssueLocator | undefined;
 }): Promise<IssueHome> {
- const { ctx: { journal, map, config }, worker, result, failure, locate } = args;
+ const { ctx: { journal, map }, worker, failure, locate } = args;
  if (locate === undefined || !forgeNotFound(failure)) return "unknown";
  let home: { repo: string; number: number };
  try {
@@ -215,6 +222,16 @@ async function releaseTransferred(args: {
    detail: `transfer check for #${worker.nodeId} deferred: ${String(error).slice(0, 400)}` });
   return forgeNotFound(String(error)) ? "gone" : "unknown";
  }
+ return releaseToHome({ ...args, home });
+}
+
+function releaseToHome(args: {
+ ctx: SweepContext;
+ worker: WorkerRow;
+ result: SweepMapResult;
+ home: { repo: string; number: number };
+}): IssueHome {
+ const { ctx: { journal, map, config }, worker, result, home } = args;
  if (sameRepo(home.repo, map.repo)) return "here";
  const builder = config.maps.some(other => sameRepo(other.repo, home.repo))
   ? "a map of that repo in ranger.yaml builds it"
@@ -260,6 +277,8 @@ export async function reconcileGraphClosures(
   }
   try {
    const node = await readNode(worker.nodeId);
+   const home = homeInUrl(node.url);
+   if (home !== null && releaseToHome({ ctx, worker, result, home }) === "moved") return { worker, node: null };
    if (node.status !== "closed") clearClosureDeferral(journal, map, worker.nodeId);
    return { worker, node };
   } catch (error) {

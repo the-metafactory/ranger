@@ -460,3 +460,24 @@ test("a held 404 park whose issue is gone is looked up once, not every tick", as
  expect(located).toEqual(["34"]);
  expect(journal.getWorker("34", repo)?.status).toBe("parked");
 });
+
+test("an open node whose graph read names another repo's issue is released without a lookup", async () => {
+ const worktree = await worktreeFixture("node-35");
+ journal.upsertWorker({ repo, root: 1, nodeId: "35", status: "parked", worktree: worktree.path, outcome: "blocked: wrong repo" });
+ const moved: NodeResult = { ...node("35"), status: "open", url: "https://github.com/acme/gadgets/issues/83" };
+ const located: string[] = [];
+ const swept = result();
+ await reconcileGraphClosures(context(), async () => moved, swept, async id => { located.push(id); return { repo: "acme/gadgets", number: 83 }; });
+ expect(journal.getWorker("35", repo)?.status).toBe("released");
+ expect(journal.getWorker("35", repo)?.outcome).toContain("acme/gadgets#83");
+ expect(swept.released).toEqual(["35"]);
+ expect(located).toEqual([]);
+});
+
+test("an open node whose graph read names this repo's issue stays parked", async () => {
+ const worktree = await worktreeFixture("node-36");
+ journal.upsertWorker({ repo, root: 1, nodeId: "36", status: "parked", worktree: worktree.path, outcome: "blocked" });
+ const here: NodeResult = { ...node("36"), status: "open" };
+ await reconcileGraphClosures(context(), async () => here, result());
+ expect(journal.getWorker("36", repo)?.status).toBe("parked");
+});
