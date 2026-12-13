@@ -16,6 +16,8 @@ import {
  type MergeDeskResult,
 } from "./merge-desk.ts";
 import { graphNode, GRAPH_CALL_TIMEOUT_MS } from "./graph.ts";
+import { parseForgeRef } from "./forge-ref.ts";
+import { issueHome } from "./github.ts";
 import { reconcileGraphClosures } from "./closure-sweep.ts";
 import { BudgetDeferral, budgetedRead, budgetPolicy } from "./budget.ts";
 
@@ -151,7 +153,10 @@ export async function sweepMap(ctx: SweepContext): Promise<SweepMapResult> {
     return graphNode(repo, id, credential, { timeoutMs: remaining });
    });
   };
-  await reconcileGraphClosures(ctx, readNode, result);
+  const locate = parseForgeRef(repo).forge === "github"
+   ? (id: string) => issueHome(repo, Number(id), credential.token)
+   : undefined;
+  await reconcileGraphClosures(ctx, readNode, result, locate);
  }
 
  // Implement-lane rows waiting on (or parked before) the principal's merge (#23).

@@ -32,6 +32,10 @@ function failureShape(failure: string): string {
 
 const CLOSURE_PARK_OUTCOME = "closure sweep parked: ";
 
+const GRAPH_READ_NOT_FOUND_MAY_MEAN_TRANSFERRED = /\bHTTP 404\b|\bNot Found\b/;
+
+export type IssueLocator = (nodeId: string) => Promise<{ repo: string; number: number }>;
+
 type Post = NonNullable<SweepContext["post"]>;
 
 interface ClosureDeferral {
@@ -41,6 +45,7 @@ interface ClosureDeferral {
  count: number;
  parked: boolean;
  notified: boolean;
+ homeChecked: boolean;
 }
 
 const deferralKey = (map: Pick<RangerMapConfig, "repo" | "root">, nodeId: string): string =>
@@ -55,7 +60,8 @@ function parseDeferral(raw: string | null): ClosureDeferral | null {
   if (typeof record.generation !== "number" || typeof record.head !== "string" ||
    typeof record.failure !== "string" || typeof record.count !== "number") return null;
   return { generation: record.generation, head: record.head, failure: record.failure,
-   count: record.count, parked: record.parked === true, notified: record.notified === true };
+   count: record.count, parked: record.parked === true, notified: record.notified === true,
+   homeChecked: record.homeChecked === true };
  } catch (error) {
   if (error instanceof Error) return null;
   throw error;
@@ -184,16 +190,50 @@ async function recordClosureDeferral(args: {
   previous.head === head && failureShape(previous.failure) === failureShape(failure);
  const count = repeated ? previous.count + 1 : 1;
  const parked = count >= MAX_IDENTICAL_CLOSURE_DEFERRALS;
- const record: ClosureDeferral = { generation: worker.generation, head, failure, count, parked, notified: false };
+ const record: ClosureDeferral = { generation: worker.generation, head, failure, count, parked, notified: false, homeChecked: false };
  journal.setHealth(key, JSON.stringify(record));
  if (!parked) return;
  await parkClosure({ journal, map, worker, result, record, post, phase: args.phase });
+}
+
+async function releaseTransferred(args: {
+ journal: Journal;
+ map: RangerMapConfig;
+ worker: WorkerRow;
+ result: SweepMapResult;
+ locate: IssueLocator;
+}): Promise<"moved" | "here" | "unknown"> {
+ const { journal, map, worker, result, locate } = args;
+ let home: { repo: string; number: number };
+ try {
+  home = await locate(worker.nodeId);
+ } catch (error) {
+  journal.recordEvent("sweep", { nodeId: worker.nodeId, repo: map.repo,
+   detail: `transfer check for #${worker.nodeId} deferred: ${String(error).slice(0, 400)}` });
+  return "unknown";
+ }
+ if (home.repo.toLowerCase() === map.repo.toLowerCase()) return "here";
+ const outcome = `transferred: the node's issue moved to ${home.repo}#${home.number}, so that repo's map builds it; ` +
+  `this row was ${worker.status} and is released, its worktree left in place`;
+ try {
+  journal.forWorker(worker.nodeId, map.repo, worker.generation).updateWorker(worker.nodeId, map.repo, {
+   status: "released", pid: null, workerPgid: null, finishedAt: new Date().toISOString(), outcome,
+  });
+ } catch (error) {
+  if (error instanceof FencedError) return "unknown";
+  throw error;
+ }
+ journal.recordEvent("released", { nodeId: worker.nodeId, repo: map.repo, detail: outcome });
+ clearClosureDeferral(journal, map, worker.nodeId);
+ result.released.push(worker.nodeId);
+ return "moved";
 }
 
 export async function reconcileGraphClosures(
  ctx: SweepContext,
  readNode: (id: string) => Promise<NodeResult>,
  result: SweepMapResult,
+ locate?: IssueLocator,
 ): Promise<void> {
  const { journal, map } = ctx;
  const cursorKey = `sweep.closureCursor.${mapKey(map)}`;
@@ -201,7 +241,16 @@ export async function reconcileGraphClosures(
  const rows = journal.listClosureCandidates(map.repo, map.root, MAX_WORKER_CLOSURE_READS, after);
  const post = closureAnnouncer(ctx);
  const observations = await mapPool(rows, 3, async worker => {
+  const home = async (failure: string) => locate === undefined || !GRAPH_READ_NOT_FOUND_MAY_MEAN_TRANSFERRED.test(failure) ? "unknown" :
+   releaseTransferred({ journal, map, worker, result, locate });
   if (closureHolds(journal, map, worker)) {
+   const key = deferralKey(map, worker.nodeId);
+   const held = parseDeferral(journal.getHealth(key));
+   if (held !== null && !held.homeChecked) {
+    const where = await home(held.failure);
+    if (where === "moved") return { worker, node: null };
+    if (where === "here") journal.setHealth(key, JSON.stringify({ ...held, homeChecked: true }));
+   }
    await notifyClosurePark({ journal, map, worker, post });
    return { worker, node: null };
   }
@@ -210,6 +259,7 @@ export async function reconcileGraphClosures(
    if (node.status !== "closed") clearClosureDeferral(journal, map, worker.nodeId);
    return { worker, node };
   } catch (error) {
+   if (await home(String(error)) === "moved") return { worker, node: null };
    await recordClosureDeferral({ journal, map, worker, result, post,
     detail: `graph closure reconciliation deferred: ${String(error)}` });
    return { worker, node: null };
