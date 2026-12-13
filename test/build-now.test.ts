@@ -1,6 +1,7 @@
 import { fixture, at } from "./planning-fixture.ts";
 import { digest } from "../src/planning.ts";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { planningGate } from "../src/planning-gate.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -641,6 +642,34 @@ function planned(input = fixture(), mode = 0o600) {
 }
 
 describe("fresh claims with an explicitly pinned planning snapshot", () => {
+ test("rank reads one reservation per pass and claim checks still read fresh state", async () => {
+  const r = planned();
+  const gate = await planningGate(r.config.maps[0], r.journal, () => new Date(at));
+  const reads = spyOn(r.journal, "getHealth");
+  try {
+   const nodes = ["10", "11", "12"].map(id => ({ id }));
+   expect(gate!.order(nodes)).toEqual([nodes[1], nodes[0]]);
+   expect(reads).toHaveBeenCalledTimes(1);
+   expect(gate!.refusal("11", true)).toBeNull();
+   expect(gate!.order(nodes)).toEqual([]);
+   expect(gate!.refusal("10", false)).toContain("already-reserved");
+   expect(reads).toHaveBeenCalledTimes(4);
+  } finally { reads.mockRestore(); }
+ });
+
+ test("a changed digest cannot reuse the former approval on the same map", async () => {
+  const r = planned();
+  const pin = r.config.maps[0].planning!;
+  const check = () => planningGate(r.config.maps[0], r.journal, () => new Date(at));
+  expect((await check())!.refusal("10", false)).toBeNull();
+  const changed = fixture();
+  changed.estimates[0].estimated.costMinor = 50;
+  const bytes = JSON.stringify(changed);
+  writeFileSync(r.file, bytes);
+  pin.sha256 = digest(bytes);
+  expect((await check())!.refusal("10", false)).toContain("costMinor:hard");
+ });
+
  test("one reservation per observation even across distinct nodes", async () => {
   const r = planned();
   expect(await buildNow("10", r.ctx())).toMatchObject({ pid: 4242 });

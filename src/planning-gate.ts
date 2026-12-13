@@ -7,8 +7,10 @@ import { decision, digest, rank, validatedPlan } from "./planning.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./remote-test/baseline.ts";
 
 type Pin = NonNullable<RangerMapConfig["planning"]>;
+type Plan = ReturnType<typeof validatedPlan>;
+const verified = new WeakMap<Pin, { sha256: string; plan: Plan }>();
 
-async function load(pin: Pin): Promise<ReturnType<typeof validatedPlan> | "unavailable"> {
+async function load(pin: Pin): Promise<Plan | "unavailable"> {
  try {
   const path = await privateOperatorPath(pin.file, true);
   const file = await open(pin.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -19,8 +21,13 @@ async function load(pin: Pin): Promise<ReturnType<typeof validatedPlan> | "unava
    const bytes = Buffer.alloc(stat.size + 1);
    const { bytesRead } = await file.read(bytes);
    const value = bytes.subarray(0, bytesRead);
-   if (bytesRead !== stat.size || digest(value) !== pin.sha256) return "unavailable";
-   return validatedPlan(parsePlan(new TextDecoder("utf-8", { fatal: true }).decode(value)));
+   const sha256 = digest(value);
+   if (bytesRead !== stat.size || sha256 !== pin.sha256) return "unavailable";
+   const prior = verified.get(pin);
+   if (prior?.sha256 === sha256) return prior.plan;
+   const plan = validatedPlan(parsePlan(new TextDecoder("utf-8", { fatal: true }).decode(value)));
+   verified.set(pin, { sha256, plan });
+   return plan;
   } finally { await file.close(); }
  } catch {
   return "unavailable";
@@ -34,8 +41,10 @@ export async function planningGate(map: RangerMapConfig, journal: Journal, now: 
  const plan = input === "unavailable" ? null : input;
  const { repo } = map;
  const key = plan ? "planning:" + digest(JSON.stringify([plan.approvalId, plan.observedAt])) : null;
- function evaluate(id: string) {
-  return decision(plan, repo, id, now().getTime(), key !== null && journal.getHealth(key) !== null);
+ function currentDecision() {
+  const reserved = key !== null && journal.getHealth(key) !== null;
+  const at = now().getTime();
+  return (id: string) => decision(plan, repo, id, at, reserved);
  }
  const record = (nodeId: string, phase: string, result: ReturnType<typeof decision>) => {
   const detail = JSON.stringify({ phase, snapshot: pin.sha256, ...result });
@@ -43,12 +52,12 @@ export async function planningGate(map: RangerMapConfig, journal: Journal, now: 
  };
  return {
   order<T extends { id: string }>(nodes: T[]) {
-   const { ordered, trail } = rank(nodes, evaluate);
+   const { ordered, trail } = rank(nodes, currentDecision());
    for (const { id, ...result } of trail) record(id, "rank", result);
    return ordered;
   },
   refusal(id: string, reserve: boolean) {
-   const result = evaluate(id);
+   const result = currentDecision()(id);
    if (result.weight === -2 || !key) {
     record(id, "held", result);
     return `#${id} planning held fresh claim (${result.reasons.join(", ")})`;

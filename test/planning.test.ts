@@ -159,3 +159,17 @@ test("a missing, unknown or contradictory measure cannot grant a claim", () => {
  input.handoff.entries.push(duplicate);
  expect(() => validatedPlan(input)).toThrow();
 });
+
+test("periods compare membership as sets without reordering the supplied evidence", () => {
+ const input = fixture();
+ const annual = structuredClone(input.handoff.entries[0]);
+ annual.priority = false;
+ annual.preview.periodId = "annual";
+ annual.workIds.reverse();
+ input.handoff.entries.push(annual);
+ const original = [...annual.workIds];
+ expect(evaluate(input).weight).toBe(1);
+ expect(annual.workIds).toEqual(original);
+ annual.workIds.pop();
+ expect(() => validatedPlan(input)).toThrow("ambiguous scope");
+});

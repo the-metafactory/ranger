@@ -51,7 +51,8 @@ fields, with no duplicate keys and only plain decimal integer numbers.
   basis points within one allocation. Missing or unrecognized measures and
   a known share inconsistent with the measured usage invalidate the pin.
   A null actual share holds the claim. All periods
-  for one project must agree on membership. Exactly one entry per project
+  for one project must contain the same set of work IDs, in any order.
+  Exactly one entry per project
   selects the most specific active period with `priority: true`.
 - `estimates` holds one row per proposed candidate with `workId`, boolean
   `urgent`, and `estimated` containing humanMinutes, agentMinutes, costMinor
@@ -81,9 +82,13 @@ holds the claim. During protected time, work with human or attention demand
 is held unless explicitly excepted. Pinned zero demand on a human dimension
 adds no debt there. Zero on both permits unattended work with a
 `zero-human-and-attention` receipt. Agent time and cost limits always apply.
-The most restrictive priority across projects wins. A soft limit or
-above-target share lowers priority, an unmet target raises it, ties retain
-frontier order. Weights are +1, 0, −1 and −2 (held).
+Only the most specific active period sets a project's priority. In that
+period, a soft limit or above-target share lowers priority and a shortfall
+without soft pressure raises it. Ancestors can still hold a claim through
+hard limits, protected time or missing evidence. Ancestor soft limits and
+share drift appear in the trail without changing priority. The most
+restrictive priority across projects wins. Ties retain frontier order.
+Weights are +1, 0, −1 and −2 (held).
 
 The private journal records `planning` decisions with pin, phase, weight,
 reasons and rank changes for walk candidates. Each share reason includes

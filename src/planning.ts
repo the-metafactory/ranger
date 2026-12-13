@@ -46,7 +46,7 @@ export function validatedPlan(input: unknown) {
  for (const row of entries) {
   const { projectId, periodId } = row.preview;
   const key = JSON.stringify([projectId, periodId]);
-  const members = row.workIds.join(",");
+  const members = [...row.workIds].sort().join(",");
   if (row.approvalId !== approvalId || row.preview.policyId !== policyId ||
       row.startAt !== observedAt || row.endAt !== expiresAt || periods.has(key) ||
       !unique(row.workIds) || (projects.get(projectId) ?? members) !== members ||
