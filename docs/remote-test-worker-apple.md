@@ -11,8 +11,8 @@ Run the Bun fixtures from the Ranger checkout. On Apple silicon with Swift 6.2 o
 ```sh
 bun test --timeout=60000 test/apple-*.test.ts test/remote-test-{executor,worker-container,worker-egress}.test.ts
 cd ops/apple-probe
-swift test --disable-automatic-resolution --jobs 3
-swift build --disable-automatic-resolution --product ranger-apple-probe --jobs 3
+swift test -c release --disable-automatic-resolution --jobs 3
+swift build -c release --disable-automatic-resolution --product ranger-apple-probe --jobs 3
 ```
 
 Verify the dependency revisions and sign the reviewed executable with the macOS virtualization entitlement only. Record the resulting binary digest. Stage it under the dedicated account along with trusted local copies of the ARM64 kernel, Apple vminit 0.54.0 OCI archive and reviewed ARM64 worker OCI archive. The probe never installs a service. Ensure the execution environment independently denies external networking for the whole process tree and permits loopback for the synthetic model.
@@ -29,11 +29,13 @@ Use canonical absolute paths. Keep the manifest and its parent private to the op
 }
 ```
 
-Validate the inputs without launching a VM.
+Use the release binary from `.build/release/`. Measure the entire preparation path on the intended host **before sampling capacity**. The command verifies the archives, builds both EXT4 disks and removes its private scratch directory. It starts no VM and creates no reservation.
 
 ```sh
-"$HELPER" --check "$PRIVATE_MANIFEST" "$PINNED_WORKER_IMAGE"
+"$HELPER" --check-disks "$PRIVATE_MANIFEST" "$PINNED_WORKER_IMAGE"
 ```
+
+Compare `elapsedMs` with the 30-second admission window. It includes import, init disk, root disk and cleanup. Allow time for capacity sampling, VM startup and the guest handshake as well. If the host cannot fit the work, stop before requesting a slot. A successful `--check` alone only proves archive import. In the [physical check](https://github.com/the-metafactory/ranger/issues/668), debug-mode import took under a second while preparing both disks took over two minutes. The longer offline timing allowance never extends admission or the worker deadline.
 
 ## Operator-authorized hardware check
 

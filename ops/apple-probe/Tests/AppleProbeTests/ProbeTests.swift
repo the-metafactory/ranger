@@ -131,3 +131,24 @@ private func withSocket(at path: String, _ body: () throws -> Void) throws {
         #expect(throws: Error.self) { try check(digest) }
     }
 }
+
+@Test func diskCheckHasAnIndependentOfflineTimeout() throws {
+    let disks = try #require(OfflineCheck(rawValue: "--check-disks"))
+    #expect(disks.timeoutSeconds == 300)
+    #expect(OfflineCheck(rawValue: "--check")?.timeoutSeconds == 90)
+    #expect(OfflineCheck(rawValue: "--check-manifest")?.timeoutSeconds == 90)
+    #expect(OfflineCheck(rawValue: "--check-disk") == nil)
+}
+
+@Test func diskTimingIncludesImportAndCleanup() throws {
+    let start = ContinuousClock.now
+    let timing = DiskTiming(start: start,
+                            imported: start.advanced(by: .milliseconds(1_123)),
+                            initialized: start.advanced(by: .milliseconds(1_325)),
+                            formatted: start.advanced(by: .milliseconds(28_401)),
+                            finished: start.advanced(by: .milliseconds(30_010)))
+    let encoded = try JSONEncoder().encode(timing)
+    #expect(try JSONDecoder().decode([String: Int].self, from: encoded) == [
+        "importMs": 1_123, "initMs": 202, "rootMs": 27_076, "elapsedMs": 30_010
+    ])
+}

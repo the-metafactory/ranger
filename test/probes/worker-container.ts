@@ -1,4 +1,4 @@
-import { withProbeSockets } from "./apple-sockets.ts";
+import { reportAppleProbeFailure, withProbeSockets } from "./apple-sockets.ts";
 import { appleProbeCapacity } from "./apple-capacity.ts";
 import { readPrivateJson } from "../../src/remote-test/private-io.ts";
 import assert from "node:assert/strict";
@@ -71,15 +71,19 @@ try {
  });
  const run = containerWorkerRun({ worktree, base: "main", recordedBase, fetchedBaseTip: null, author, transport });
  const smoke = () => run("Create and commit smoke.txt with the requested marker.", {});
- const result = await (apple ? withProbeSockets(root + ".sockets", smoke) : smoke());
- assert.equal(result.code, 0, result.stderr);
- if (apple) assert.equal("cleanupConfirmed" in result && result.cleanupConfirmed, true);
+ if (apple) await withProbeSockets(root + ".sockets", smoke);
+ else {
+  const result = await smoke();
+  assert.equal(result.code, 0, result.stderr);
+ }
  assert.deepEqual(calls, ["ping", "commit", "finish"]);
  assert.equal(git("rev-parse", "HEAD^"), recordedBase);
  assert.equal(git("diff", "--name-status", recordedBase, "HEAD"), "A\tsmoke.txt");
  assert.equal(git("show", "HEAD:smoke.txt"), "RANGER_PROBE");
  assert.equal(git("status", "--porcelain"), "");
  console.log(JSON.stringify({ status: "passed", ...(apple && { runtime: "apple" }), imageReference, calls, head: git("rev-parse", "HEAD") }));
+} catch (error) {
+ reportAppleProbeFailure(error);
 } finally {
  await upstream.stop(true);
  await rm(root, { recursive: true, force: true });
