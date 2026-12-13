@@ -14,15 +14,18 @@ import { WorkerNotLaunched } from "./worker-ledger.ts";
 
 const absolute = z.string().refine(isAbsolute);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
-export const AppleReceiverSchema = z.object({
+const policyFields = {
  enabled: z.literal(true),
  helper: absolute,
  helperSha256: digest,
  manifest: absolute,
  manifestSha256: digest,
- testConfigFile: absolute,
  healthUrls: z.array(z.string()).length(2),
-}).strict();
+};
+export const AppleReceiverSchema = z.union([
+ z.object({ ...policyFields, testConfigFile: absolute }).strict(),
+ z.object({ ...policyFields, workerOnly: z.literal(true), capacityDirectory: absolute }).strict(),
+]);
 
 export interface AppleReceiverDeps {
  admission(directory: string, urls: readonly string[]): Promise<{ capacityValidUntil: number }>;
@@ -56,9 +59,13 @@ export async function prepareAppleReceiver(
  config: ContainerWorkerConfig, directory: string, deadline: number,
 ) {
  try {
-  const lane = validateExecutorConfig(await readPrivateJson(policy.testConfigFile));
-  if (!config.capacityDirectory || lane.capacityDirectory !== config.capacityDirectory || lane.executorId !== executorId) {
-   throw Error("Apple test lane mismatch");
+  if (!config.capacityDirectory) throw Error("Missing Apple capacity directory");
+  if ("workerOnly" in policy) {
+   if (policy.capacityDirectory !== config.capacityDirectory) throw Error("Apple worker slot mismatch");
+   await privateDirectory(config.capacityDirectory);
+  } else {
+   const lane = validateExecutorConfig(await readPrivateJson(policy.testConfigFile));
+   if (lane.capacityDirectory !== config.capacityDirectory || lane.executorId !== executorId) throw Error("Apple test lane mismatch");
   }
   const sample = await deps.admission(config.capacityDirectory, policy.healthUrls);
   const helper = await snapshotHelper(policy, directory);

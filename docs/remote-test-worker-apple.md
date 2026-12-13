@@ -6,13 +6,13 @@ Podman remains the default. Setting `runtime: "apple"` alone refuses execution. 
 
 ## Supervised receiver, disabled by default
 
-The [activation checkpoint](https://github.com/the-metafactory/ranger/issues/674) requires independent review and an explicit operator decision. Preparing a configuration does not authorize installing a service, accessing a project key, spending or dispatching work. The [physical prototype](https://github.com/the-metafactory/ranger/issues/668) tested synthetic data. Verify the installed test lane separately before enabling placement.
+The [activation checkpoint](https://github.com/the-metafactory/ranger/issues/674) requires independent review and an explicit operator decision. Preparing a configuration does not authorize installing a service, accessing a project key, spending or dispatching work. The [physical prototype](https://github.com/the-metafactory/ranger/issues/668) tested synthetic data. Verify the installed topology separately before enabling placement.
 
 Keep the initiating laptop excluded on the coordinator. Use one dedicated non-admin account on an approved Apple silicon executor. Restrict SSH to the reviewed receiver command and trusted coordinator. Protect configuration outside checkouts in canonical operator-owned directories with mode `0700`, single-link files with mode `0600` and a signed release helper with mode `0500`. Use a short socket directory for Darwin's Unix socket limit. Keep the operator's credential, configuration and ledger out of the guest.
 
 1. Follow the build and disk checks below. Use a separate copy of the manifest with the additional top-level field `"supervised": true`. Pin its exact bytes and the signed helper using lowercase SHA-256 hex. Recheck signatures, dependency revisions, image descriptor and all three artifact hashes after every change. The synthetic launch rejects a supervised manifest.
-2. In the private SSH container file set `"runtime": "apple"` and `capacityDirectory`. Keep the existing image digest, project, budget reader, timeout and restricted proxy settings. The test executor configuration must specify the same physical slot directory and executor ID. Its path must identify the configuration actually used by the test service.
-3. Add the following optional field to the private receiver file only after authorization. Substitute the two actual loopback endpoints for the application and its contract. Remove the field to disable new Apple launches.
+2. In the private SSH container file set `"runtime": "apple"` and `capacityDirectory`. Keep the existing image digest, project, budget reader, timeout and restricted proxy settings. Use one persistent slot directory per physical host.
+3. For a host that also executes tests, add the following optional field to the private receiver file only after authorization. Substitute the two actual loopback endpoints for the application and its contract. Remove the field to disable new Apple launches.
 
 ```json
 {
@@ -28,7 +28,22 @@ Keep the initiating laptop excluded on the coordinator. Use one dedicated non-ad
 }
 ```
 
-The receiver checks the test configuration, local slot and two distinct loopback HTTP responses. Both must return HTTP 200 within two seconds with complete bodies of at most 64 KiB. Run the receiver without HTTP, HTTPS or ALL proxy environment variables.
+### Choose the host topology
+
+**Shared tests and workers.** Keep `testConfigFile` as shown above. It must identify the [installed test executor configuration](remote-test-executor.md#one-slot-for-tests-and-workers). The executor ID and canonical slot directory must match the worker's. Confirm that both services see the same directory and can reserve it. A sample configuration cannot establish this.
+
+**Worker only.** This option is for a separately approved host with no test executor or other admission path. Use the [dedicated SSH entry point](remote-worker-ssh.md#worker-only-apple-entry-point). Inside `apple`, replace the `testConfigFile` member with these two members, retaining the helper and manifest pins, enable flag and health URLs.
+
+```json
+{
+  "workerOnly": true,
+  "capacityDirectory": "/private/ranger/capacity"
+}
+```
+
+Use the exact same canonical `capacityDirectory` in the private container file. Provide an existing, private, operator-owned directory outside the guest and checkouts. The worker still reserves `ranger-active` atomically. The standard Ranger CLI rejects worker-only configuration. If the host gains a test lane, stop admissions and review the shared topology before resuming.
+
+Both modes check the local slot and two distinct loopback HTTP endpoints. Each endpoint must return HTTP 200 within two seconds with a complete body of at most 64 KiB. Run the receiver without HTTP, HTTPS or ALL proxy environment variables.
 
 The receiver uses free 16 KiB pages from `vm_stat` and deducts rounded-up one-minute load from available CPU parallelism. After reserving one extra CPU and 128 MiB for the VM, two cores and 2.5 GiB must remain. The earlier of local and coordinator expiry applies. Budget admission, atomic slot acquisition and guest isolation checks still apply. The model credential stays on the host. No request can supply a helper, health URL or engine override. The supervisor verifies the returned Git bundle before adoption.
 
@@ -36,9 +51,14 @@ The receiver uses free 16 KiB pages from `vm_stat` and deducts rounded-up one-mi
 
 Run `bun test test/apple-receiver.test.ts test/apple-admission.test.ts` for offline refusal, replay, interruption and test executor contention. The receiver tests substitute the local capacity sample and guest process. They cannot prove which configuration an installed service uses.
 
-Before the trial, under separate operator authorization, keep real submissions disabled. Check the installed test lane against the intended slot in both directions with bounded synthetic work. Require a busy refusal before the second engine starts. Confirm application health, no duplicate generation on reconnect, verified Git return, and release only after teardown. Stop if anything is uncertain.
+Installed checks require separate operator authorization. Keep real submissions disabled. Use disposable synthetic inputs and a loopback model double, with no project key, paid request or user data.
 
-To roll back, stop new coordinator admissions, drain the current pass and remove the receiver's `apple` field while keeping the Apple runtime selected. Confirm a fresh submission is refused and exact receipt lookup still works. Preserve the ledger and restore the previously reviewed settings only after inspection. Never redirect a pending job to another engine or the laptop.
+- **Shared host.** Check the installed test lane against the intended slot in both directions. Hold the slot with a bounded synthetic worker, then with a bounded test. In each direction verify the owner and require a busy refusal before the competing engine starts.
+- **Worker-only host.** Complete the [independent ingress audit and negative SSH checks](remote-worker-ssh.md#worker-only-apple-entry-point). Verify an occupied slot blocks a synthetic worker. Then verify a worker holding the slot excludes a separate reservation. A busy ledger alone cannot prove slot exclusion.
+
+In either mode, confirm application health, no duplicate generation on reconnect, verified Git return and release only after teardown. Stop if anything is uncertain. Passing these checks leaves activation and the trial subject to separate approval.
+
+To roll back, stop new coordinator admissions, drain the current pass and reconcile outstanding receipts. In worker-only mode complete all lookups before removing the receiver's `apple` field, since removal also disables lookup through the dedicated entry. In shared mode remove `apple` while keeping the Apple runtime selected. Confirm fresh submissions are refused and the standard receiver still supports exact receipt lookup. Preserve the ledger and restore the previously reviewed settings only after inspection. Never redirect a pending job to another engine or the laptop.
 
 An interrupted or unacknowledged guest can leave an uncertain ledger entry, a held slot and a private payload. Keep admission disabled. Independently verify account processes, VM teardown, open disk and workspace handles, socket closure and both health checks. Match the reservation to the original attempt and verify its identity has not changed. Quarantine the payload and reconcile that exact owner and ledger under operator control. Never clear a reservation on elapsed time alone.
 

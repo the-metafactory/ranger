@@ -73,10 +73,15 @@ export const sshRunner: SshRunner = async ({ args, input, timeoutMs, signal, onS
 
 // Every remote-shell word is operator-owned and quoted. Job fields never
 // parameterize the command or SSH options, even if structurally valid.
-export function sshInvocation(config: z.infer<typeof SshEndpointSchema>, operation: "serve-stdio" | "worker-stdio", header: Buffer, bundle: Buffer | undefined, timeoutMs: number, signal?: AbortSignal): SshInvocation {
+type SshOperation = "serve-stdio" | "worker-stdio";
+export function sshRemoteCommand(config: Pick<z.infer<typeof SshEndpointSchema>, "remoteCli" | "remoteConfig">, operation: SshOperation) {
+ return [config.remoteCli, "remote-test", operation, "--config", config.remoteConfig].map(shellQuote).join(" ");
+}
+
+export function sshInvocation(config: z.infer<typeof SshEndpointSchema>, operation: SshOperation, header: Buffer, bundle: Buffer | undefined, timeoutMs: number, signal?: AbortSignal): SshInvocation {
  if (header.length > SSH_LIMITS.headerBytes) throw Error("SSH request exceeds header limit");
  const input = (async function* () { yield header; if (bundle) yield bundle; })();
- const command = [config.remoteCli, "remote-test", operation, "--config", config.remoteConfig].map(shellQuote).join(" ");
+ const command = sshRemoteCommand(config, operation);
  const args = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "--", config.target, command];
  return { args, input, timeoutMs, signal };
 }

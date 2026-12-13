@@ -28,7 +28,7 @@ The coordinator’s `target.json` names an existing SSH alias and two paths on t
 }
 ```
 
-Pin the SSH host key and verify noninteractive access. Ranger disables agent and port forwarding, PTY allocation and connection sharing. The reviewed executable must support `remote-test worker-stdio --config` from a neutral working directory. Restrict access to trusted submitters. The receiver checks the declared repository and executor. A digest alone cannot establish repository origin.
+Pin the SSH host key and verify noninteractive access. Ranger disables agent and port forwarding, PTY allocation and connection sharing. For the standard receiver, the reviewed executable must support `remote-test worker-stdio --config` from a neutral working directory. Restrict access to trusted submitters. The receiver checks the declared repository and executor. A digest alone cannot establish repository origin.
 
 On the executor, `receiver.json` selects one private ledger and the container configuration. Use one state root per executor. Omit `substrates` for Ranger defaults.
 
@@ -61,6 +61,43 @@ The project key stays on the executor behind the [egress proxy](remote-test-work
 The coordinator keeps placement decisions in its private worker submission database. Coordinators must share the same state root to enforce the same assignment. A configured SSH backend records the map default. An attempt keeps its executor across sequential passes and session changes. A later attempt gets a new identity. Local journal identifiers stay on the coordinator. The worker still receives the existing strict request.
 
 The coordinator reserves one pending job per node scope. The executor admits one pass at a time and fences superseded generations within that scope. Replaying the identical job can recover a terminal result. Changing any request field under the same job ID causes a conflict.
+
+## Worker-only Apple entry point
+
+An approved Apple host dedicated to workers can use the [worker-only receiver configuration](remote-test-worker-apple.md#choose-the-host-topology). The standard CLI rejects that configuration. Shared test hosts keep the standard receiver and `testConfigFile`.
+
+Use pinned Bun 1.3.14 in an isolated checkout of the reviewed revision. This build produces a local binary only.
+
+```sh
+bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+  src/remote-test/worker-only.ts --outfile ranger-worker-only
+```
+
+For an authorized installation, the operator fixes the SSH forced command and both arguments in this exact order. Use canonical absolute paths. The receiver file must be an operator-owned, single-link regular file with mode `0600` in a private `0700` parent outside checkouts. Keep the binary and command policy protected from modification by submitters.
+
+```text
+/opt/ranger/bin/ranger-worker-only --config /private/ranger/receiver.json --cli /opt/ranger/bin/ranger
+```
+
+Here `--config` matches the coordinator's `remoteConfig`. The value of `--cli` is the coordinator's `remoteCli` command label. The forced entry handles the worker protocol itself. It accepts only an exact match for the `SSH_ORIGINAL_COMMAND` that [`sshInvocation`](../src/remote-test/ssh-client.ts) generates for `worker-stdio`. With the example paths, the literal value includes the single quotes.
+
+```text
+'/opt/ranger/bin/ranger' 'remote-test' 'worker-stdio' '--config' '/private/ranger/receiver.json'
+```
+
+Trust only the original command set by `sshd`. Ensure no `AcceptEnv` rule admits client variables for this account. Disable user-controlled environment files and startup scripts. Never evaluate the original command in a shell. Both submission and exact lookup use this same command. Only the header and optional bundle travel on standard input.
+
+### Verify exclusive ingress
+
+Run `bun test test/worker-only.test.ts test/apple-receiver.test.ts` offline. The compiled fixture checks the exact command against a recorded synthetic refusal. The receiver fixtures exercise slot contention and replay. The worker-only flag cannot establish which other services or accounts can accept jobs on an installed host.
+
+Before activation, obtain separate authorization for installed checks. Keep real dispatch disabled and use only synthetic data. Record the reviewed revision, binary digest, check outcomes and independent reviewer decision. Keep private paths, identities, keys and payloads out of the report.
+
+1. Have an independent reviewer confirm the effective SSH policy forces the pinned binary and fixed arguments for every allowed login. Restrict access to the trusted coordinator. Exclude interactive shells, subsystems, forwarding, alternate keys or accounts that bypass the command, and environment overrides.
+2. Audit the host for other worker and test entry points, including SSH commands, bus consumers, background services, scheduled jobs and local launchers. Confirm there is one receiver, one ledger and one physical slot. Stop if the inventory is incomplete or another path can admit work.
+3. Confirm the exact command can retrieve a previously recorded synthetic outcome without starting an engine. Verify refusals for an absent command, shell request, `serve-stdio`, a changed label or config path, extra arguments and altered quoting. Check the standard CLI refuses the worker-only file. Require refusal before a job is admitted or an engine starts. Then follow the [topology and cleanup checks](remote-test-worker-apple.md#verification-and-rollback).
+
+For rollback, pause new dispatch, drain admitted work and resolve outstanding lookups before removing `apple` or the forced entry. Either removal disables lookup through this entry. Preserve the ledger and any unresolved reservations. Keep the host disabled until reconciliation and a new operator decision.
 
 ## Pilot checks
 
