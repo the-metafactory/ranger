@@ -122,20 +122,46 @@ export async function submitSshRemoteTest(input: { config: unknown; job: unknown
  const bundle = await readBundleSnapshot(input.bundlePath, job.bundleDigest);
  return exchange(config, job, "submit", bundle, options);
 }
-// Read a bounded snapshot; concurrently enlarged files never cause unbounded
-// allocation, and only these hashed bytes are later sent to the peer.
-export async function readBundleSnapshot(path: string, digest?: string): Promise<Buffer> {
+async function withBundleSnapshot<T>(path: string, consume: (size: number, read: (buffer: Buffer) => Promise<void>) => Promise<T>): Promise<T> {
  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
  try {
   const info = await file.stat();
   if (!info.isFile() || info.nlink !== 1 || info.size <= 0 || info.size > SSH_LIMITS.bundleBytes) throw Error("Bundle exceeds SSH upload limit");
-  const bundle = Buffer.alloc(info.size);
-  let offset = 0;
-  while (offset < bundle.length) { const r = await file.read(bundle, offset, bundle.length - offset, null); if (!r.bytesRead) throw Error("Bundle changed during upload"); offset += r.bytesRead; }
+  const result = await consume(info.size, async buffer => {
+   let offset = 0;
+   while (offset < buffer.length) {
+    const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, null);
+    if (!bytesRead) throw Error("Bundle changed during upload");
+    offset += bytesRead;
+   }
+  });
   const extra = Buffer.alloc(1); if ((await file.read(extra, 0, 1, null)).bytesRead) throw Error("Bundle changed during upload");
-  if (digest !== undefined && sha256Reference(createHash("sha256").update(bundle)) !== digest) throw Error("Bundle digest does not match job");
-  return bundle;
+  return result;
  } finally { await file.close(); }
+}
+
+export async function readBundleSnapshot(path: string, digest?: string): Promise<Buffer> {
+ const bundle = await withBundleSnapshot(path, async (size, read) => {
+  const bytes = Buffer.alloc(size);
+  await read(bytes);
+  return bytes;
+ });
+ if (digest !== undefined && sha256Reference(createHash("sha256").update(bundle)) !== digest) throw Error("Bundle digest does not match job");
+ return bundle;
+}
+
+export async function copyBundleSnapshot(path: string, destination: string): Promise<void> {
+ await withBundleSnapshot(path, async (size, read) => {
+  const output = await open(destination, "wx", 0o600);
+  try {
+   const buffer = Buffer.alloc(Math.min(size, 65536));
+   for (let offset = 0; offset < size; offset += buffer.length) {
+    const chunk = buffer.subarray(0, size - offset);
+    await read(chunk);
+    await output.writeFile(chunk);
+   }
+  } finally { await output.close(); }
+ });
 }
 /** Read-only remote lookup: never stages source, launches tests or retries. */
 export async function statusSshRemoteTest(input: { config: unknown; job: unknown }, options: SshOptions = {}): Promise<SshOutcome> {

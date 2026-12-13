@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdtemp, realpath, rename, rm, rmdir, writeFile } from
 import { dirname, isAbsolute, join } from "node:path";
 import type { AppleFrameworkProbe } from "./worker-container.ts";
 import { guardedAppleProgram, verifyMarker } from "./apple-guest.ts";
-import { readBundleSnapshot } from "./ssh-client.ts";
+import { copyBundleSnapshot } from "./ssh-client.ts";
 import { hasReturnBundle } from "./worker-bundle.ts";
 import { runAppleProcess } from "./apple-process.ts";
 
@@ -81,8 +81,7 @@ function appleFramework(binary: string, manifest: string, invoke: typeof runAppl
     const bundle = join(workDir, returnFile);
     if (!supervised || await hasReturnBundle(bundle)) {
      if (!supervised && (await lstat(bundle)).size > 16 * 1024 ** 2) throw Error("Oversize synthetic return bundle");
-     const bytes = await readBundleSnapshot(bundle);
-     await writeFile(join(input.workDir, returnFile), bytes, { flag: "wx", mode: 0o600 });
+     await copyBundleSnapshot(bundle, join(input.workDir, returnFile));
     }
     return { code, stdout };
    } finally {

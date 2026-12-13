@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireCapacity } from "../src/remote-test/capacity.ts";
@@ -117,5 +117,10 @@ test("unacknowledged Apple stop holds the slot and the ledger fences a replaceme
  f.deps.framework = () => ({ async preflight() {}, async run() { throw Error("interrupted"); } });
  await expect(f.run()).rejects.toThrow("uncertain");
  expect(existsSync(f.slot)).toBe(true);
+ expect(await acquireCapacity(f.root)).toBeNull();
+ renameSync(f.slot, join(f.root, "held-fixture"));
+ f.events.length = 0;
  expect(await f.run({ jobId: randomUUID(), generation: 2 })).toMatchObject({ refused: true, reason: "busy" });
+ expect(f.events).toEqual([]);
+ expect(existsSync(f.slot)).toBe(false);
 });

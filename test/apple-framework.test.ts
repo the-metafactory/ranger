@@ -5,6 +5,23 @@ import { join } from "node:path";
 import { withProbeSockets } from "./probes/apple-sockets.ts";
 import type { runAppleProcess } from "../src/remote-test/apple-process.ts";
 import { appleFrameworkProbe, appleSupervisedFramework } from "../src/remote-test/apple-framework.ts";
+import { copyBundleSnapshot } from "../src/remote-test/ssh-client.ts";
+
+test("Apple return staging copies multiple chunks exactly and refuses an occupied destination", async () => {
+ const root = await mkdtemp(join(tmpdir(), "apple-copy-"));
+ try {
+  const source = join(root, "source");
+  const destination = join(root, "destination");
+  const bytes = Buffer.alloc(3 * 65536 + 11);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+  await writeFile(source, bytes);
+  await copyBundleSnapshot(source, destination);
+  expect(await readFile(destination)).toEqual(bytes);
+  await writeFile(source, "other");
+  await expect(copyBundleSnapshot(source, destination)).rejects.toThrow("EEXIST");
+  expect(await readFile(destination)).toEqual(bytes);
+ } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publication", "returned-link", "timeout", "expired-timeout", "failed", "failed-replacement", "unchanged", "blocked", "oversize"] as const)("Apple host exchange %s", async fault => {
  const root = await mkdtemp(join(tmpdir(), "apple-host-"));
@@ -83,6 +100,9 @@ test.each(["pass", "wrong", "link", "expired", "unstopped", "missing", "publicat
   } else if (fault === "failed") {
    expect(await run()).toEqual({ code: 2, stdout: "" });
    expect((await readdir(root)).some(file => file.startsWith("payload-"))).toBe(false);
+  } else if (fault === "oversize") {
+   await expect(run()).rejects.toThrow("Bundle exceeds SSH upload limit");
+   expect(await readdir(root)).not.toContain("out.bundle");
   } else {
    await expect(run()).rejects.toThrow();
    expect(await readdir(root)).not.toContain("out.bundle");
