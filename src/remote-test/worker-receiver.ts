@@ -56,8 +56,11 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
  }
 }
 
-export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unknown, transport?: ContainerWorkerTransport, deps?: AppleReceiverDeps) {
+type ReceiverMode = "standard" | "worker-only";
+
+export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unknown, transport?: ContainerWorkerTransport, deps?: AppleReceiverDeps, mode: ReceiverMode = "standard") {
  const { executorId, repository, stateRoot, configFile, substrates, apple } = ReceiverSchema.parse(config);
+ if ((mode === "worker-only") !== (!!apple && "workerOnly" in apple)) throw Error("Apple receiver mode mismatch");
  const { iterator, header, rest } = await readSshHeader(input);
  const request = WorkerRequestSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(header)));
  if (request.executorId !== executorId || request.repository !== repository) throw Error("Worker target mismatch");
@@ -99,7 +102,7 @@ export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unkn
  }
 }
 
-export async function workerStdio(configFile: string) {
+export async function workerStdio(configFile: string, mode: ReceiverMode = "standard") {
  const reader = Bun.stdin.stream().getReader();
  let expired = false;
  const timer = setTimeout(() => {
@@ -116,7 +119,7 @@ export async function workerStdio(configFile: string) {
   clearTimeout(timer);
  }
  try {
-  const reply = await serveWorker(input(), await readPrivateJson(configFile));
+  const reply = await serveWorker(input(), await readPrivateJson(configFile), undefined, undefined, mode);
   await Bun.write(Bun.stdout, JSON.stringify(reply) + "\n");
  } finally {
   clearTimeout(timer);

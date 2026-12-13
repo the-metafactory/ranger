@@ -14,7 +14,7 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const digest = (data: string) => createHash("sha256").update(data).digest("hex");
 
-function fixture() {
+function fixture(workerOnly = false) {
  const root = realpathSync(mkdtempSync(join(tmpdir(), "apple-peer-")));
  roots.push(root);
  const save = (name: string, text: string, mode = 0o600) => {
@@ -42,10 +42,11 @@ function fixture() {
   imageReference, lockFile: "bun.lock", profile: { version: 1, profileId: "unit-v1", profileDigest: workerBundleDigest(source),
    lockDigest: workerBundleDigest(source), imageDigest: "sha256:" + digest("runtime"), platform: "linux-arm64", commands: [["bun","test"],["bunx","tsc","--noEmit"]] },
  }] };
- mkdirSync(lane.jobsRoot, { mode: 0o700 });
+ if (!workerOnly) mkdirSync(lane.jobsRoot, { mode: 0o700 });
  const apple = {
   enabled: true, helper: save("helper", "fixture", 0o500), helperSha256: digest("fixture"),
-  manifest: save("manifest", "{}"), manifestSha256: digest("{}"), testConfigFile: save("lane", JSON.stringify(lane)),
+  manifest: save("manifest", "{}"), manifestSha256: digest("{}"),
+  ...(workerOnly ? { workerOnly: true, capacityDirectory: root } : { testConfigFile: save("lane", JSON.stringify(lane)) }),
   healthUrls: ["http://127.0.0.1:1/", "http://127.0.0.1:1/contract"],
  };
  const receiver = { executorId, repository, stateRoot: root, configFile: save("worker", JSON.stringify(worker)), apple };
@@ -59,27 +60,30 @@ function fixture() {
     events.push("guest");
     expect(input.validUntil).toBe(now + 20000);
     expect(input.program).not.toContain("sk-local-test");
-    const { commands: _, ...profile } = lane.profiles[0].profile;
-    const job = { ...profile, jobId: randomUUID(), correlationId: randomUUID(), repositoryId: repository,
-     commitDigest: request.recordedBase, treeDigest: "b".repeat(40), bundleDigest: request.sourceDigest,
-     deadline: request.deadlineMs, generation: 1 };
-    await expect(executeRemoteTest({ job, config: lane, bundlePath: join(root, "unread") },
-     { launcher: async () => { throw Error("test engine must not launch"); } })).rejects.toThrow("executor is busy");
+    if (workerOnly) expect(await acquireCapacity(root)).toBeNull();
+    else {
+     const { commands: _, ...profile } = lane.profiles[0].profile;
+     const job = { ...profile, jobId: randomUUID(), correlationId: randomUUID(), repositoryId: repository,
+      commitDigest: request.recordedBase, treeDigest: "b".repeat(40), bundleDigest: request.sourceDigest,
+      deadline: request.deadlineMs, generation: 1 };
+     await expect(executeRemoteTest({ job, config: lane, bundlePath: join(root, "unread") },
+      { launcher: async () => { throw Error("test engine must not launch"); } })).rejects.toThrow("executor is busy");
+    }
     writeFileSync(join(input.workDir, input.returnFile), "result");
     const probe = { agent: "codex", checks: { dns: { observed: "fail", detail: "refused" }, tcp: { observed: "fail", detail: "refused" }, forge: { observed: "fail", detail: "refused" }, model: { observed: "succeed", detail: null } } };
     return { code: 0, stdout: WORKER_RESULT_MARKER + " " + JSON.stringify({ status: "ran", exitCode: 0, head: "c".repeat(40), probe }) };
    },
   }; },
  };
- const run = (change = {}, lookup = false) => {
+ const run = (change = {}, lookup = false, dedicated = workerOnly) => {
   async function* chunks() { yield Buffer.from(JSON.stringify({ ...request, ...change })+"\n"); if (!lookup) yield source; }
-  return serveWorker(chunks(), receiver, undefined, deps);
+  return serveWorker(chunks(), receiver, undefined, deps, dedicated ? "worker-only" : "standard");
  };
  return { run, apple, worker, receiver, lane, events, slot, deps, root, save };
 }
 
-test("Apple receiver runs once through the shared slot and returns only recorded evidence on reconnect", async () => {
- const f = fixture();
+test.each([false, true])("Apple receiver holds the slot and replays the recorded result (workerOnly=%s)", async workerOnly => {
+ const f = fixture(workerOnly);
  const reply = await f.run();
  expect(reply.receipt).toMatchObject({ code: 0, workerHead: "c".repeat(40), cleanupConfirmed: true, returnDigest: workerBundleDigest(Buffer.from("result")) });
  expect(reply.bundle).toBe(Buffer.from("result").toString("base64"));
@@ -89,31 +93,37 @@ test("Apple receiver runs once through the shared slot and returns only recorded
  expect(f.events).toEqual(["capacity", "preflight", "guest"]);
 });
 
-test.each(["rollback","wrong engine","pin","other slot","other executor","unplaced","no budget","full slot","expired","missing key","public key file","empty key","broken config"] as const)("Apple receiver refuses %s without a guest or fallback", async fault => {
- const f = fixture();
- if (fault === "rollback") Reflect.deleteProperty(f.receiver, "apple");
- if (fault === "wrong engine") f.save("worker", JSON.stringify({ ...f.worker, runtime: "podman" }));
- if (fault === "pin") f.apple.helperSha256 = digest("other");
- if (fault === "other slot") f.save("lane", JSON.stringify({ ...f.lane, capacityDirectory: join(f.root, "elsewhere") }));
- if (fault === "other executor") f.save("lane", JSON.stringify({ ...f.lane, executorId: "other" }));
- if (fault === "no budget") f.save("worker", JSON.stringify({ ...f.worker, budgetCommand: undefined }));
- if (fault === "missing key") rmSync(f.worker.credentialFile);
- if (fault === "public key file") chmodSync(f.worker.credentialFile, 0o644);
- if (fault === "empty key") f.save("key", "");
- if (fault === "broken config") f.save("worker", "{");
- if (fault === "expired") f.deps.admission = async () => ({ capacityValidUntil: Date.now()-1 });
- const held = fault === "full slot" ? await acquireCapacity(f.root) : null;
- const change = fault === "unplaced" ? { requiresSharedSlot: undefined, capacityObservedAt: undefined, capacityValidUntil: undefined } : {};
- const reply = await f.run(change);
- expect(reply).toMatchObject({ refused: true });
- expect(await f.run(change, true)).toEqual(reply);
- expect(f.events).not.toContain("guest");
- expect(existsSync(f.slot)).toBe(!!held);
- await held?.release();
-});
+const commonFaults = ["wrong engine", "pin", "unplaced", "no budget", "full slot", "expired", "missing key", "public key file", "empty key", "broken config"];
+for (const workerOnly of [false, true]) {
+ const faults = workerOnly ? ["slot mismatch"] : ["rollback", "other slot", "other executor"];
+ test.each([...commonFaults, ...faults])(`Apple receiver (workerOnly=${workerOnly}) refuses %s without a guest or fallback`, async fault => {
+  const f = fixture(workerOnly);
+  if (fault === "slot mismatch") Object.assign(f.apple, { capacityDirectory: join(f.root, "other") });
+  if (fault === "rollback") Reflect.deleteProperty(f.receiver, "apple");
+  if (fault === "wrong engine") f.save("worker", JSON.stringify({ ...f.worker, runtime: "podman" }));
+  if (fault === "pin") f.apple.helperSha256 = digest("other");
+  if (fault === "other slot") f.save("lane", JSON.stringify({ ...f.lane, capacityDirectory: join(f.root, "elsewhere") }));
+  if (fault === "other executor") f.save("lane", JSON.stringify({ ...f.lane, executorId: "other" }));
+  if (fault === "no budget") f.save("worker", JSON.stringify({ ...f.worker, budgetCommand: undefined }));
+  if (fault === "missing key") rmSync(f.worker.credentialFile);
+  if (fault === "public key file") chmodSync(f.worker.credentialFile, 0o644);
+  if (fault === "empty key") f.save("key", "");
+  if (fault === "broken config") f.save("worker", "{");
+  if (fault === "expired") f.deps.admission = async () => ({ capacityValidUntil: Date.now()-1 });
+  const held = fault === "full slot" ? await acquireCapacity(f.root) : null;
+  const change = fault === "unplaced" ? { requiresSharedSlot: undefined, capacityObservedAt: undefined, capacityValidUntil: undefined } : {};
+  try {
+   const reply = await f.run(change);
+   expect(reply).toMatchObject({ refused: true });
+   expect(await f.run(change, true)).toEqual(reply);
+   expect(f.events).not.toContain("guest");
+   expect(existsSync(f.slot)).toBe(!!held);
+  } finally { await held?.release(); }
+ });
+}
 
-test("unacknowledged Apple stop holds the slot and the ledger fences a replacement", async () => {
- const f = fixture();
+test.each([false, true])("unacknowledged stop holds the slot and the ledger fences a replacement (workerOnly=%s)", async workerOnly => {
+ const f = fixture(workerOnly);
  f.deps.framework = () => ({ async preflight() {}, async run() { throw Error("interrupted"); } });
  await expect(f.run()).rejects.toThrow("uncertain");
  expect(existsSync(f.slot)).toBe(true);
@@ -121,6 +131,30 @@ test("unacknowledged Apple stop holds the slot and the ledger fences a replaceme
  renameSync(f.slot, join(f.root, "held-fixture"));
  f.events.length = 0;
  expect(await f.run({ jobId: randomUUID(), generation: 2 })).toMatchObject({ refused: true, reason: "busy" });
+ expect(f.events).toEqual([]);
+ expect(existsSync(f.slot)).toBe(false);
+});
+
+test("only the dedicated entry accepts worker-only policy, including on replay", async () => {
+ const f = fixture(true);
+ const shared = fixture();
+ await expect(shared.run({}, false, true)).rejects.toThrow("receiver mode");
+ await expect(f.run({}, false, false)).rejects.toThrow("receiver mode");
+ expect(shared.events).toEqual([]);
+ expect(f.events).toEqual([]);
+ expect((await f.run()).receipt?.code).toBe(0);
+ await expect(f.run({}, true, false)).rejects.toThrow("receiver mode");
+ Reflect.deleteProperty(f.receiver, "apple");
+ await expect(f.run({}, true)).rejects.toThrow("receiver mode");
+});
+
+test.each(["mixed", "missing slot", "missing opt-in", "false opt-in"] as const)("worker-only policy refuses %s", async fault => {
+ const f = fixture(true);
+ if (fault === "mixed") Object.assign(f.apple, { testConfigFile: join(f.root, "lane") });
+ if (fault === "missing slot") Reflect.deleteProperty(f.apple, "capacityDirectory");
+ if (fault === "missing opt-in") Reflect.deleteProperty(f.apple, "workerOnly");
+ if (fault === "false opt-in") Object.assign(f.apple, { workerOnly: false });
+ await expect(f.run()).rejects.toThrow();
  expect(f.events).toEqual([]);
  expect(existsSync(f.slot)).toBe(false);
 });
