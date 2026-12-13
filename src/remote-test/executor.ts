@@ -31,27 +31,28 @@ const ConfigSchema = z.object({
 export type ExecutorConfig = z.infer<typeof ConfigSchema>;
 export function validateExecutorConfig(input: unknown): ExecutorConfig { return ConfigSchema.parse(input); }
 export interface LaunchResult { code: number; stdout: string; logsAvailable?: boolean }
-/** argv is Podman's argument vector. No shell, arbitrary engine flags or job env. */
 export type ExecutorLauncher = (argv: readonly string[], options: { signal: AbortSignal; timeoutMs: number; onLog?: (chunk: Uint8Array) => void }) => Promise<LaunchResult>;
 
-/** Bound all engine subprocesses and their output; never inherit source, bus or
- * forge credentials. Podman uses the operator's reviewed rootless engine config. */
-export const podmanLauncher: ExecutorLauncher = (argv, options) => new Promise((resolve, reject) => {
- const env: NodeJS.ProcessEnv = {};
- for (const key of ["PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"]) if (process.env[key]) env[key] = process.env[key];
- const child = spawn("podman", [...argv], { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
- let stdout = "", failed = false;
- const stop = () => { failed = true; if (child.pid) killProcessGroup(child.pid); };
- child.stdout.on("data", chunk => { stdout += chunk.toString(); if (stdout.length > 65_536) stop(); });
- // Drain even after the retained log fills; bounded capture must not block tests.
- child.stderr.on("data", chunk => options.onLog?.(chunk));
- const timer = setTimeout(stop, options.timeoutMs);
- options.signal.addEventListener("abort", stop, { once: true });
- if (options.signal.aborted) stop();
- const finish = () => { clearTimeout(timer); options.signal.removeEventListener("abort", stop); };
- child.on("error", () => { finish(); reject(new Error("Container engine launch failed")); });
- child.on("close", code => { finish(); if (failed) reject(new Error("Container engine command interrupted")); else resolve({ code: code ?? -1, stdout, logsAvailable: true }); });
-});
+function engineLauncher(engine: "podman" | "container", keys: string[]): ExecutorLauncher {
+ return (argv, options) => new Promise((resolve, reject) => {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of keys) if (process.env[key]) env[key] = process.env[key];
+  const child = spawn(engine, [...argv], { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", failed = false;
+  const stop = () => { failed = true; if (child.pid) killProcessGroup(child.pid); };
+  child.stdout.on("data", chunk => { stdout += chunk.toString(); if (stdout.length > 65_536) stop(); });
+  child.stderr.on("data", chunk => options.onLog?.(chunk));
+  const timer = setTimeout(stop, options.timeoutMs);
+  options.signal.addEventListener("abort", stop, { once: true });
+  if (options.signal.aborted) stop();
+  const finish = () => { clearTimeout(timer); options.signal.removeEventListener("abort", stop); };
+  child.on("error", () => { finish(); reject(new Error("Container engine launch failed")); });
+  child.on("close", code => { finish(); if (failed) reject(new Error("Container engine command interrupted")); else resolve({ code: code ?? -1, stdout, logsAvailable: true }); });
+ });
+}
+
+export const podmanLauncher = engineLauncher("podman", ["PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"]);
+export const appleLauncher = engineLauncher("container", ["PATH", "HOME"]);
 
 /** Only this wrapper writes stdout. Child output is drained onto stderr for
  * bounded private host capture. Check actual

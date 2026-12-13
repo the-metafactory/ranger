@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { runCmd } from "../src/exec.ts";
 import { stageSource } from "../src/remote-test/source.ts";
-import { containerProgram, sidecarMetricsProgram, executeRemoteTest, podmanLauncher, reconcileRemoteTests, type ExecutorLauncher } from "../src/remote-test/executor.ts";
+import { containerProgram, sidecarMetricsProgram, executeRemoteTest, appleLauncher, podmanLauncher, reconcileRemoteTests, type ExecutorLauncher } from "../src/remote-test/executor.ts";
 import { CONTAINER_BOOTSTRAP_FLAGS } from "../src/remote-test/isolation.ts";
 import { openJobLedger } from "../src/remote-test/job-ledger.ts";
 import { createReviewedProfile, MYELIN_REPOSITORY } from "../src/remote-test/profiles.ts";
@@ -561,4 +561,20 @@ test("shared capacity replay respects the executor recovery fence", async () => 
  await mkdir(join(f.config.jobsRoot, ".executor-lane"), { mode: 0o700 });
  await expect(reconcileRemoteTests(f.config, { launcher: async () => ({ code: 0, stdout: "" }) })).rejects.toThrow();
  await expect(f.execute()).rejects.toThrow("recovery fence");
+});
+
+test("Apple launcher only inherits HOME and PATH for the synthetic CLI", async () => {
+ const root = await mkdtemp(join(tmpdir(), "ranger-apple-env-")); roots.push(root);
+ await writeFile(join(root, "container"), '#!/bin/sh\nprintf "%s" "$1/$XDG_RUNTIME_DIR/$CONTAINER_DEFAULT_PLATFORM"\n', { mode: 0o700 });
+ const env = { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, CONTAINER_DEFAULT_PLATFORM: process.env.CONTAINER_DEFAULT_PLATFORM };
+ Object.assign(process.env, { PATH: root, XDG_RUNTIME_DIR: "private", CONTAINER_DEFAULT_PLATFORM: "other" });
+ try {
+  const result = await appleLauncher(["inspect"], { signal: new AbortController().signal, timeoutMs: 1000 });
+  expect(result.stdout).toBe("inspect//");
+ } finally {
+  for (const [key, value] of Object.entries(env)) {
+   if (value === undefined) Reflect.deleteProperty(process.env, key);
+   else process.env[key] = value;
+  }
+ }
 });

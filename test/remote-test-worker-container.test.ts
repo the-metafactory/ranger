@@ -42,7 +42,7 @@ interface Rig {
  setMounts: (mounts: { Type: string; Source?: string; Destination?: string }[]) => void;
  setDigest: (digest: string) => void;
  launcher: ExecutorLauncher;
- run: (options?: Pick<ContainerWorkerOptions, "launcher" | "startEgress" | "deadlineMs" | "capacityValidUntil" | "now">) => Promise<ContainerWorkerTransportResult>;
+ run: (options?: Pick<ContainerWorkerOptions, "launcher" | "appleLauncher" | "startEgress" | "deadlineMs" | "capacityValidUntil" | "now">) => Promise<ContainerWorkerTransportResult>;
 }
 
 function rig(privateConfig: Record<string, unknown> = {}): Rig {
@@ -133,6 +133,126 @@ describe("container worker program", () => {
   const build = (fetchedBaseTip: string | null) => programFor({ fetchedBaseTip });
   expect(build("a".repeat(40))).toContain("update-ref");
   expect(build(null)).not.toContain("update-ref");
+ });
+});
+
+function appleRig(fault?: "image" | "proxy" | "dns" | "publication" | "network" | "mount" | "identity" | "expiry" | "cleanup" | "interrupt") {
+ const capacityDirectory = fs.realpathSync(tmp());
+ const f = rig({ runtime: "apple", capacityDirectory, credentialFile: "/missing/secret" });
+ const calls: string[][] = [];
+ let time = NOW;
+ let created: readonly string[] = [];
+ const value = (key: string) => created[created.indexOf(key) + 1];
+ const platform = { os: "linux", architecture: "arm64" };
+ const descriptor = { digest: DIGEST };
+ const appleLauncher: ExecutorLauncher = async (args) => {
+  calls.push([...args]);
+  if (args[0] === "image") return { code: 0, stdout: JSON.stringify([{
+   configuration: { name: IMAGE, descriptor: fault === "image" ? { digest: "other" } : descriptor }, variants: [{ platform }],
+  }]) };
+  if (args[0] === "create") created = args;
+  const id = value("--name");
+  if (args[0] === "create" || args[0] === "delete") return { code: 0, stdout: id };
+  if (args[0] === "list") return { code: 0, stdout: fault === "cleanup" ? id : "other-worker\n" };
+  if (args[0] === "inspect") {
+   if (fault === "expiry") time += 30_000;
+   const [hostPath, containerPath] = value("--publish-socket").split(":");
+   return { code: 0, stdout: JSON.stringify([{ id, configuration: {
+    id, labels: { "ranger.job": fault === "identity" ? "other" : value("--label").split("=")[1] },
+    image: { reference: IMAGE, descriptor }, platform, resources: { cpus: 2, memoryInBytes: 1610612736, cpuOverhead: 1 },
+    readOnly: true, ssh: false, virtualization: false, rosetta: false, capAdd: [], capDrop: ["ALL"],
+    dns: fault === "dns" ? { nameservers: ["127.0.0.1"] } : undefined,
+    runtimeHandler: "container-runtime-linux", networks: fault === "network" ? [{}] : [], publishedPorts: [],
+    publishedSockets: [{ hostPath, containerPath }],
+    mounts: [
+     { type: { tmpfs: {} }, source: "tmpfs", destination: "/tmp", options: value("--tmpfs").split(":")[1].split(",") },
+     { type: { virtiofs: {} }, source: fault === "mount" ? "/other" : f.work, destination: "/work", options: [] },
+    ],
+    initProcess: { executable: "bun", terminal: false, arguments: created.slice(created.indexOf(IMAGE) + 1),
+     user: { id: { uid: 10001, gid: 10001 } }, supplementalGroups: [], rlimits: [{ limit: "RLIMIT_NPROC", soft: 256, hard: 256 }] },
+   }, status: { state: "stopped", networks: [] } }]) };
+  }
+  if (fault === "publication") writeFileSync(value("--publish-socket").split(":")[0], "replacement");
+  if (args[0] !== "start" || fault === "interrupt") throw Error("interrupted");
+  return { code: 0, stdout: WORKER_RESULT_MARKER + " " + JSON.stringify({ status: "ran", exitCode: 0, head: RECORDED_BASE, probe: readyProbe() }) };
+ };
+ const run = (capacityValidUntil = NOW + 30_000) => f.run({ appleLauncher, now: () => time, deadlineMs: NOW + 60_000, capacityValidUntil,
+  startEgress: fault === "proxy" ? () => { throw Error("private startup detail"); }
+   : input => startWorkerEgress({ ...input, dial: "http://127.0.0.1:1" }) });
+ return { f, run, value, calls, slot: join(capacityDirectory, "ranger-active") };
+}
+
+describe("Apple worker isolation", () => {
+ test("a synthetic worker runs only after verification and releases capacity after confirmed deletion", async () => {
+  const { f, run, value, calls, slot } = appleRig();
+  expect(await run()).toMatchObject({ code: 0, cleanupConfirmed: true, workerHead: RECORDED_BASE });
+  expect(f.calls).toEqual([]);
+  expect(calls.map(args => args[0])).toEqual(["image", "create", "inspect", "start", "inspect", "inspect", "delete", "list"]);
+  expect(value("--network")).toBe("none");
+  expect(value("--mount")).toBe(`type=bind,source=${f.work},target=/work`);
+  expect(value("--publish-socket")).toMatch(/\.sock\.vm:\/tmp\/ranger-guest\.sock$/);
+  expect(value("--cpus")).toBe("2");
+  expect(value("--memory")).toBe("1536M");
+  expect(value("--ulimit")).toBe("nproc=256");
+  expect(value("--cap-drop")).toBe("ALL");
+  expect(value("--uid")).toBe("10001");
+  expect(value("--gid")).toBe("10001");
+  expect(calls[1]).toContain("--read-only");
+  expect(calls[1]).toContain("--no-dns");
+  expect(calls[1]).not.toContain("--ssh");
+  expect(existsSync(slot)).toBe(false);
+ });
+
+ test.each(["image", "dns", "network", "mount", "identity", "expiry", "cleanup", "interrupt"] as const)("fails closed for %s", async fault => {
+  const { run, f, calls, slot } = appleRig(fault);
+  const result = await run();
+  expect(result.code).toBe(1);
+  expect(f.calls).toEqual([]);
+  expect(calls.some(([cmd]) => cmd === "start")).toBe(fault === "cleanup" || fault === "interrupt");
+  expect(calls.some(([cmd]) => cmd === "delete")).toBe(fault !== "identity" && fault !== "image");
+  if (fault === "image") expect(existsSync(join(f.work, "prompt.txt"))).toBe(false);
+  if (fault === "expiry") expect(result.refusal).toBe("expired");
+  const held = fault === "identity" || fault === "cleanup";
+  expect(Boolean(result.cleanupFailed)).toBe(held);
+  expect(existsSync(slot)).toBe(held);
+ });
+
+ test("interrupted proxy startup yields an uncertain cleanup receipt and holds capacity", async () => {
+  const { run, calls, slot } = appleRig("proxy");
+  const result = await run();
+  expect(result).toMatchObject({ code: 1, cleanupFailed: true });
+  expect(result.stderr).not.toContain("private startup detail");
+  expect(calls.map(args => args[0])).toEqual(["image"]);
+  expect(existsSync(slot)).toBe(true);
+ });
+
+ test("a foreign publication survives cleanup and holds the shared slot", async () => {
+  const { run, slot, value } = appleRig("publication");
+  expect(await run()).toMatchObject({ code: 1, cleanupFailed: true });
+  expect(fs.readFileSync(value("--publish-socket").split(":")[0], "utf8")).toBe("replacement");
+  expect(existsSync(slot)).toBe(true);
+ });
+
+ test("a non-private work directory is rejected before disclosure", async () => {
+  const { run, f, calls } = appleRig();
+  fs.chmodSync(f.work, 0o755);
+  expect(await run()).toMatchObject({ notLaunched: true, refusal: "policy" });
+  expect(calls).toEqual([]);
+  expect(existsSync(join(f.work, "prompt.txt"))).toBe(false);
+ });
+
+ test("stale capacity refuses before image inspection", async () => {
+  const { run, calls } = appleRig();
+  expect(await run(NOW)).toMatchObject({ refusal: "expired", notLaunched: true });
+  expect(calls).toEqual([]);
+ });
+ test("an unverified Apple runtime refuses before budget, prompt, credential or Podman access", async () => {
+  const f = rig({ runtime: "apple", credentialFile: "/missing/secret", capacityDirectory: fs.realpathSync(tmp()) });
+  const result = await f.run({ capacityValidUntil: NOW + 30_000 });
+  expect(result).toMatchObject({ code: 1, notLaunched: true, refusal: "policy" });
+  expect(result.stderr).toContain("Apple");
+  expect(f.calls).toEqual([]);
+  expect(existsSync(join(f.work, "prompt.txt"))).toBe(false);
  });
 });
 
