@@ -3,7 +3,7 @@ import { link, mkdir, mkdtemp, rename, rm, symlink, writeFile, readFile, stat } 
 import { tmpdir } from "node:os";
 import { withProbeSockets } from "./probes/apple-sockets.ts";
 import { appleProbeCapacity } from "./probes/apple-capacity.ts";
-import { checkGuestLimits, guardedAppleProgram, verifyMarker } from "./probes/apple-guest.ts";
+import { checkGuestLimits, guardedAppleProgram, verifyMarker } from "../src/remote-test/apple-guest.ts";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 
@@ -243,3 +243,23 @@ async function runGuest(scenario: (typeof scenarios)[number]) {
 for (const scenario of scenarios) {
  test(`generated guest gate checks before staging and defers the worker (${scenario})`, () => runGuest(scenario));
 }
+
+test("compiled Ranger embeds the same Apple guest checks without a checkout", async () => {
+ const root = await mkdtemp(join(tmpdir(), "apple-compile-"));
+ try {
+  const entry = join(root, "entry.ts");
+  const executable = join(root, "worker");
+  const module = join(import.meta.dir, "../src/remote-test/apple-guest.ts");
+  await writeFile(entry, `import { guardedAppleProgram } from ${JSON.stringify(module)};
+process.stdout.write(guardedAppleProgram("worker", "nonce"));`);
+  const built = Bun.spawnSync([process.execPath, "build", "--compile", "--minify", entry, "--outfile", executable], { cwd: root });
+  expect(built.stderr.toString()).not.toContain("error:");
+  expect(built.exitCode).toBe(0);
+  const result = Bun.spawnSync([executable], { cwd: root, env: { HOME: root } });
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout.toString()).toBe(guardedAppleProgram("worker", "nonce"));
+ } finally {
+  await rm(root, { recursive: true, force: true });
+ }
+});

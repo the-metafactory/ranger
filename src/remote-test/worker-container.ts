@@ -7,7 +7,8 @@ import type { RangerConfig, RangerMapConfig } from "../config.ts";
 import { BLOCKED_REPORT_FILE, MAX_REPORT_BYTES, validWorkerReport } from "../blocked-report.ts";
 import { runCmd } from "../exec.ts";
 import { hookStopReason } from "../substrate.ts";
-import { privateOperatorPath } from "./baseline.ts";
+import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
+import { WorkerNotLaunched } from "./worker-ledger.ts";
 import { acquireCapacity, capacityDirectorySchema } from "./capacity.ts";
 import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
 import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
@@ -15,11 +16,12 @@ import { readPrivateJson } from "./private-io.ts";
 import { REMOTE_TEST_LIMITS } from "./profiles.ts";
 import { OpenAIProjectIdSchema, WORKER_USER, WorkerTimeoutSchema } from "./worker-contract.ts";
 import { appleWorker } from "./worker-apple.ts";
+import { prepareAppleReceiver, type AppleReceiver } from "./apple-receiver.ts";
 import { appleBridgeProgram, startAppleRelay } from "./worker-apple-relay.ts";
 import { PLACEMENT_MAX_AGE_MS } from "./worker-request.ts";
 import { WorkerPassMeasurementsSchema } from "./worker-pass-receipt.ts";
 import { CODEX_BRIDGE_PLACEHOLDER, containerCodexEnv, prepareContainerCodexWorker } from "./worker-codex.ts";
-import { bridgeModelBaseUrl, bridgeProgram, startWorkerEgress, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
+import { bridgeModelBaseUrl, bridgeProgram, startWorkerEgress, WorkerCredentialSchema, WORKER_EGRESS_UPSTREAMS } from "./worker-egress.ts";
 import { EGRESS_PROBE_EXPECTED, EGRESS_PROBE_FORGE_URL, EGRESS_PROBE_PUBLIC_IP, EGRESS_PROBE_TIMEOUT_MS, egressProbeStatus, probeModelRequest } from "./worker-probe.ts";
 import type { CommitIdentity, ContainerWorkerTransport, ContainerWorkerTransportResult } from "./worker-bundle.ts";
 
@@ -62,6 +64,7 @@ export interface ContainerWorkerOptions {
  launcher?: ExecutorLauncher;
  appleLauncher?: ExecutorLauncher;
  appleFramework?: AppleFrameworkProbe;
+ appleReceiver?: AppleReceiver;
  startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
  deadlineMs?: number;
  capacityValidUntil?: number;
@@ -130,13 +133,15 @@ function message(error: unknown): string {
  return error instanceof Error ? error.message : String(error);
 }
 
-async function readPrivateCredential(path: string): Promise<string> {
+async function readPrivateCredential(path: string, supervised: boolean): Promise<string> {
  const target = await privateOperatorPath(path, true);
  const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
  try {
   const info = await file.stat();
   if (!info.isFile() || info.size > 4096) throw Error("Invalid private worker credential file");
-  return (await file.readFile("utf8")).trim();
+  if (supervised && (target !== path || info.nlink !== 1 || !isOperatorPrivate(info))) throw Error("Unsafe worker credential");
+  const value = (await file.readFile("utf8")).trim();
+  return supervised ? WorkerCredentialSchema.parse(value) : value;
  } finally {
   await file.close();
  }
@@ -308,14 +313,23 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
  return {
   async run({ prompt, sourceBundle, returnBundle, base, recordedBase, fetchedBaseTip, author, opts }) {
    const now = options.now ?? Date.now;
-   const config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile));
+   const receiver = options.appleReceiver;
+   let config: ContainerWorkerConfig;
+   try { config = ContainerWorkerConfigSchema.parse(await readPrivateJson(selection.configFile)); }
+   catch (error) {
+    if (receiver) throw new WorkerNotLaunched("Apple configuration unavailable", { cause: error }, "policy");
+    throw error;
+   }
    const apple = config.runtime === "apple";
-   const framework = options.appleFramework;
+   let framework = options.appleFramework;
    const launcher = apple ? options.appleLauncher : options.launcher ?? podmanLauncher;
-   const validUntil = options.capacityValidUntil ?? 0;
-   if ((!launcher && !framework) || (framework && (!apple || options.appleLauncher)) || (!apple && options.appleLauncher) || (apple && (!options.startEgress ||
-    !Number.isSafeInteger(options.deadlineMs) || !Number.isSafeInteger(options.capacityValidUntil) || validUntil > now() + PLACEMENT_MAX_AGE_MS))) {
-    return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Apple container requires the isolated synthetic probe" };
+   let validUntil = options.capacityValidUntil ?? 0;
+   const synthetic = !!options.startEgress && !!framework !== !!options.appleLauncher;
+   const supervised = !!receiver && !framework && !options.appleLauncher && !options.startEgress;
+   const appleAllowed = (receiver ? supervised : synthetic) && Number.isSafeInteger(options.deadlineMs) &&
+    Number.isSafeInteger(options.capacityValidUntil) && validUntil <= now() + PLACEMENT_MAX_AGE_MS;
+   if (apple ? !appleAllowed : receiver || framework || options.appleLauncher) {
+    return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Apple worker requires supervised admission or the isolated synthetic probe" };
    }
    if (options.capacityValidUntil !== undefined && !config.capacityDirectory) {
     return { notLaunched: true, refusal: "policy", code: 1, stdout: "", stderr: "Worker requires shared capacity" };
@@ -336,6 +350,11 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     return result.stdout;
    };
    const workDir = dirname(returnBundle);
+   if (receiver && options.deadlineMs !== undefined) {
+    const approved = await prepareAppleReceiver(receiver, config, workDir, options.deadlineMs);
+    validUntil = Math.min(validUntil, approved.capacityValidUntil);
+    framework = approved.framework;
+   }
    const socketPath = join(config.socketDirectory, `w-${randomUUID().slice(0, 12)}.sock`);
    const publication = socketPath + ".vm";
    const vm = apple && !framework ? appleWorker(args => runEngine(args, ENGINE_TIMEOUT_MS), config.imageReference, workDir, publication) : undefined;
@@ -367,8 +386,9 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await capacity.release();
     return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
    }
-   const credential = apple ? CODEX_BRIDGE_PLACEHOLDER : await readPrivateCredential(config.credentialFile).catch(async (error: unknown) => {
+   const credential = apple && !receiver ? CODEX_BRIDGE_PLACEHOLDER : await readPrivateCredential(config.credentialFile, !!receiver).catch(async (error: unknown) => {
     await capacity.release();
+    if (receiver) throw new WorkerNotLaunched("Apple proxy credential unavailable", undefined, "unavailable");
     throw error;
    });
    let egress: Awaited<ReturnType<typeof startWorkerEgress>>;

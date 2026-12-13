@@ -1,5 +1,8 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { runAppleProcess } from "./probes/apple-process.ts";
+import { runAppleProcess } from "../src/remote-test/apple-process.ts";
 
 const marker = "RANGER_APPLE_STOPPED";
 const fixture = (script: string, input?: string, timeout = 2000, log?: (chunk: Uint8Array) => void) =>
@@ -49,7 +52,7 @@ test("Apple runner fails closed for missing executables, invalid deadlines and l
 
 test.each(["SIGTERM", "SIGINT"] as const)("Apple runner rejects controller %s in an isolated fixture", async signal => {
  const source = `
-  import { runAppleProcess } from "./probes/apple-process.ts";
+  import { runAppleProcess } from "../src/remote-test/apple-process.ts";
   try {
    await runAppleProcess("/bin/sh", ["-c", "echo start >&2; sleep 1"], undefined, 2000,
     () => process.kill(process.pid, "${signal}"));
@@ -60,4 +63,19 @@ test.each(["SIGTERM", "SIGINT"] as const)("Apple runner rejects controller %s in
  `;
  const child = Bun.spawn([process.execPath, "-e", source], { cwd: import.meta.dir, env: { PATH: "/usr/bin:/bin" } });
  expect(await child.exited).toBe(0);
+});
+
+test("supervised Apple worker retains complete stdout up to 1 MiB and refuses overflow", async () => {
+ const root = await mkdtemp(join(tmpdir(), "supervised-helper-"));
+ try {
+  const helper = join(root, "helper");
+  await writeFile(helper, '#!/bin/sh\nhead -c "$2" /dev/zero\necho RANGER_APPLE_STOPPED >&2\n', { mode: 0o700 });
+  const run = (bytes: number) => runAppleProcess(helper, ["--supervised", String(bytes)], undefined, 2000);
+  const result = await run(1024 ** 2);
+  expect(result.stopped).toBe(true);
+  expect(result.stdout.length).toBe(1024 ** 2);
+  await expect(run(1024 ** 2 + 1)).rejects.toThrow("output limit");
+ } finally {
+  await rm(root, { recursive: true, force: true });
+ }
 });

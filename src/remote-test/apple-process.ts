@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
-import { killProcessGroup } from "../../src/exec.ts";
+import { killProcessGroup } from "../exec.ts";
 
 const marker = Buffer.from("RANGER_APPLE_STOPPED\n");
 const byteLimit = 65536;
@@ -8,6 +8,7 @@ const byteLimit = 65536;
 export async function runAppleProcess(binary: string, argv: string[], input: string | undefined, timeoutMs: number, onLog?: (chunk: Uint8Array) => void): Promise<{ code: number; stdout: string; stopped: boolean }> {
  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) throw Error("Invalid Apple timeout");
  if (!isAbsolute(binary) || Buffer.byteLength(input ?? "") > byteLimit) throw Error("Invalid Apple process request");
+ const stdoutLimit = argv[0] === "--supervised" ? 1024 ** 2 : byteLimit;
  const child = spawn(binary, argv, { detached: true, cwd: "/", env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C" } });
  let tail = Buffer.alloc(0), logged = 0, bytes = 0;
  const chunks: Buffer[] = [];
@@ -26,10 +27,10 @@ export async function runAppleProcess(binary: string, argv: string[], input: str
    child.stderr.destroy();
    reject(error instanceof Error ? error : Error("Apple process failure", { cause: error }));
   };
-  interrupt = () => abort(Error("Apple subprocess interrupted"));
+  interrupt = () => { abort(Error("Apple subprocess interrupted")); };
   process.once("SIGTERM", onTerminate);
   process.once("SIGINT", onInterrupt);
-  timer = setTimeout(() => abort(Error("Apple subprocess timeout")), timeoutMs);
+  timer = setTimeout(() => { abort(Error("Apple subprocess timeout")); }, timeoutMs);
   child.once("error", abort);
   child.once("close", (status, signal) => {
    if (status === null || signal) interrupt?.();
@@ -46,7 +47,7 @@ export async function runAppleProcess(binary: string, argv: string[], input: str
   });
   child.stdout.on("data", (chunk: Buffer) => {
    bytes += chunk.length;
-   if (bytes > byteLimit) abort(Error("Apple subprocess output limit exceeded"));
+   if (bytes > stdoutLimit) abort(Error("Apple subprocess output limit exceeded"));
    else chunks.push(chunk);
   });
   child.stdin.end(input);

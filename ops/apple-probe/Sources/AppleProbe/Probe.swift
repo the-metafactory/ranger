@@ -32,6 +32,29 @@ enum OfflineCheck: String {
     var timeoutSeconds: UInt32 { self == .disks ? 300 : 90 }
 }
 
+struct Invocation {
+    let mode: LaunchMode
+    let path: String
+    let check: OfflineCheck?
+    let image: String?
+
+    init(_ args: [String]) throws {
+        if args.count == 1 {
+            (mode, path, check, image) = (.synthetic, args[0], nil, nil)
+        } else if args.count == 3, let action = OfflineCheck(rawValue: args[0]) {
+            (mode, path, check, image) = (action == .manifest ? .synthetic : .offline, args[1], action, args[2])
+        } else if (args.count == 3 && args[0] == "--supervised") ||
+                    (args.count == 4 && args[0] == "--check-supervised") {
+            guard args[2].wholeMatch(of: /[a-f0-9]{64}/) != nil else { throw Failure.invalidRequest }
+            mode = .supervised(args[2])
+            path = args[1]
+            check = args.count == 4 ? .manifest : nil
+            image = args.count == 4 ? args[3] : nil
+        } else { throw Failure.invalidRequest }
+        guard path.hasPrefix("/") else { throw Failure.unsafePath }
+    }
+}
+
 struct DiskTiming: Encodable {
     let importMs, initMs, rootMs, elapsedMs: Int64
 
@@ -141,31 +164,30 @@ struct Probe {
     }
 
     static func execute() async throws -> Int32? {
-        let args = CommandLine.arguments
-        let path: String
-        let image: String
-        let request: (RunInput, SocketIdentity)?
         let start = ContinuousClock.now
-        let check = args.count == 4 ? OfflineCheck(rawValue: args[1]) : nil
+        let invocation = try Invocation(Array(CommandLine.arguments.dropFirst()))
+        let path = invocation.path
+        let mode = invocation.mode
+        let check = invocation.check
         alarm(check?.timeoutSeconds ?? 90)
-        if let check {
+        let pins: Manifest
+        let request: (RunInput, SocketIdentity, ContinuousClock.Instant)?
+        if let image = invocation.image {
+            pins = try Manifest.load(path: path, image: image, mode: mode)
             if check == .manifest {
-                try Manifest.load(path: args[2], image: args[3]).checkMetadata()
+                try pins.checkMetadata()
                 return nil
             }
-            path = args[2]
-            image = args[3]
             request = nil
-        } else if args.count == 2 {
+        } else {
             let input = try decode(RunInput.self, from: .standardInput)
-            let proxy = try input.validate()
-            alarm(UInt32((input.timeoutMs + 999) / 1000) + 5)
-            path = args[1]
-            image = input.image
-            request = (input, proxy)
-        } else { throw Failure.invalidRequest }
+            let proxy = try input.validate(mode: mode)
+            let budget = try input.budgetMs(mode: mode)
+            alarm(UInt32((budget + 999) / 1000) + 5)
+            pins = try Manifest.load(path: path, image: input.image, mode: mode)
+            request = (input, proxy, start.advanced(by: .milliseconds(budget)))
+        }
 
-        let pins = try Manifest.load(path: path, image: image)
         let name = "ranger-" + UUID().uuidString.lowercased()
         let scratch = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent(name)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -180,12 +202,12 @@ struct Probe {
                     diskCheck = (imported, disks.initialized, .now)
                 }
                 result = nil
-            } else if let (input, proxy) = request {
+            } else if let (input, proxy, deadline) = request {
                 try input.requireFresh()
-                let deadline = start.advanced(by: .milliseconds(input.timeoutMs))
+                guard ContinuousClock.now < deadline else { throw Failure.invalidRequest }
                 let disks = try await images.prepareDisks(scratch: scratch)
                 let guest = try images.container(name: name, disks: disks, input: input)
-                result = try await run(guest, input: input, proxy: proxy, deadline: deadline)
+                result = try await run(guest, input: input, mode: mode, proxy: proxy, deadline: deadline)
             } else { throw Failure.invalidRequest }
         } catch {
             try FileManager.default.removeItem(at: scratch)
@@ -202,9 +224,9 @@ struct Probe {
         return result
     }
 
-    static func run(_ guest: LinuxContainer, input: RunInput, proxy: SocketIdentity, deadline: ContinuousClock.Instant) async throws -> Int32 {
+    static func run(_ guest: LinuxContainer, input: RunInput, mode: LaunchMode, proxy: SocketIdentity, deadline: ContinuousClock.Instant) async throws -> Int32 {
         func checkLaunch() throws {
-            guard try input.validate() == proxy, ContinuousClock.now < deadline else { throw Failure.invalidRequest }
+            guard try input.validate(mode: mode) == proxy, ContinuousClock.now < deadline else { throw Failure.invalidRequest }
             try input.requireFresh()
         }
         try checkLaunch()
@@ -224,6 +246,7 @@ struct Probe {
         try await guest.stop()
         try proxy.check(input.proxySocket)
         guard (0...255).contains(result) else { throw Failure.cleanup }
+        guard ContinuousClock.now < deadline else { throw Failure.invalidRequest }
         return result
     }
 }

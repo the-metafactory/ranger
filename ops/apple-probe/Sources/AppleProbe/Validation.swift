@@ -52,28 +52,57 @@ func openInput(_ path: String, privateFile: Bool = false) throws -> FileHandle {
     return file
 }
 
-func decode<T: Decodable>(_ type: T.Type, from handle: FileHandle) throws -> T {
+private func readBounded(_ handle: FileHandle) throws -> Data {
     var data = Data()
     while let part = try handle.read(upToCount: 65537 - data.count), !part.isEmpty {
         data.append(part)
         guard data.count <= 65536 else { throw Failure.invalidRequest }
     }
-    return try JSONDecoder().decode(type, from: data)
+    return data
+}
+
+func decode<T: Decodable>(_ type: T.Type, from handle: FileHandle) throws -> T {
+    try JSONDecoder().decode(type, from: readBounded(handle))
+}
+
+enum LaunchMode: Equatable {
+    case synthetic, supervised(String), offline
+}
+
+private func hexDigest(_ hash: SHA256.Digest) -> String {
+    hash.map { String(format: "%02x", $0) }.joined()
 }
 
 struct RunInput: Decodable {
     let workDir, proxySocket, program, image: String
     let timeoutMs: Int
     let validUntil: Int64
+    var deadlineMs: Int64?
+
+    func budgetMs(mode: LaunchMode, nowMs: Int64 = Int64(Date.now.timeIntervalSince1970 * 1000)) throws -> Int {
+        switch mode {
+        case .offline:
+            throw Failure.invalidRequest
+        case .synthetic:
+            guard deadlineMs == nil, (1...600_000).contains(timeoutMs) else { throw Failure.invalidRequest }
+            return timeoutMs
+        case .supervised:
+            guard let deadlineMs, (1...7_200_000).contains(timeoutMs) else { throw Failure.invalidRequest }
+            let (remaining, overflow) = deadlineMs.subtractingReportingOverflow(nowMs)
+            guard !overflow, (1...7_200_000).contains(remaining) else { throw Failure.invalidRequest }
+            return min(timeoutMs, Int(remaining))
+        }
+    }
 
     func requireFresh(nowMs: Int64 = Int64(Date.now.timeIntervalSince1970 * 1000)) throws {
         let (remaining, overflow) = validUntil.subtractingReportingOverflow(nowMs)
         guard !overflow, (1...30_000).contains(remaining) else { throw Failure.staleCapacity }
     }
 
-    func validate() throws -> SocketIdentity {
+    func validate(mode: LaunchMode = .synthetic) throws -> SocketIdentity {
         try requireFresh()
-        guard (1...600_000).contains(timeoutMs), !program.isEmpty, !program.utf8.contains(0) else {
+        _ = try budgetMs(mode: mode)
+        guard !program.isEmpty, !program.utf8.contains(0) else {
             throw Failure.invalidRequest
         }
         try privateDirectory(workDir)
@@ -101,7 +130,7 @@ struct Artifact: Decodable {
             try output.write(contentsOf: chunk)
         }
         try output.close()
-        guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else {
+        guard hexDigest(hash.finalize()) == sha256 else {
             throw Failure.digestMismatch
         }
     }
@@ -111,6 +140,7 @@ struct Manifest: Decodable {
     let version: Int
     let image: String
     let kernel, initArchive, workerArchive: Artifact
+    var supervised: Bool?
 
     func checkMetadata() throws {
         for artifact in [kernel, initArchive, workerArchive] {
@@ -118,9 +148,20 @@ struct Manifest: Decodable {
         }
     }
 
-    static func load(path: String, image: String) throws -> Manifest {
+    static func load(path: String, image: String, mode: LaunchMode = .synthetic) throws -> Manifest {
         try privateDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
-        let manifest = try decode(Self.self, from: openInput(path, privateFile: true))
+        let bytes = try readBounded(openInput(path, privateFile: true))
+        if case .supervised(let pin) = mode {
+            guard hexDigest(SHA256.hash(data: bytes)) == pin else { throw Failure.digestMismatch }
+        }
+        let manifest = try JSONDecoder().decode(Self.self, from: bytes)
+        switch mode {
+        case .synthetic:
+            guard manifest.supervised != true else { throw Failure.invalidManifest }
+        case .supervised:
+            guard manifest.supervised == true else { throw Failure.invalidManifest }
+        case .offline: break
+        }
         guard manifest.version == 1, manifest.image == image,
               image.wholeMatch(of: /[a-z0-9][a-z0-9.\/_:\-]*@sha256:[a-f0-9]{64}/) != nil
         else { throw Failure.invalidManifest }

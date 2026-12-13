@@ -41,7 +41,7 @@ On the executor, `receiver.json` selects one private ledger and the container co
 }
 ```
 
-The executor’s `container.json` selects a reviewed image already available to rootless Podman. Replace the example digest, project and paths before activation.
+The default `container.json` selects a reviewed image already available to rootless Podman. Replace the example digest, project and paths before activation. The [Apple receiver](remote-test-worker-apple.md) has separate opt-in, capacity and isolation requirements.
 
 ```json
 {
