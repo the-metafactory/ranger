@@ -4,7 +4,7 @@ import { PlacementHandleSchema } from "./placement-intent.ts";
 import { PlacementCandidateSchema, PlacementSampleSchema, type PlacementCandidate } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
 import { workerBundleDigest } from "./worker-ledger.ts";
-import { WorkerSshTargetSchema } from "./worker-request.ts";
+import { PLACEMENT_MAX_AGE_MS, WorkerSshTargetSchema } from "./worker-request.ts";
 
 const canonical = z.string().max(4096).refine(path => isAbsolute(path) && resolve(path) === path && !/[\0\r\n]/.test(path));
 const local = WorkerSshTargetSchema.pick({ executorId: true, repository: true, timeoutSeconds: true }).extend({
@@ -47,15 +47,24 @@ export function memberFor(pool: WorkerPool, executorId: string) {
  return match;
 }
 
-const reading = PlacementCandidateSchema.pick({ executorId: true, hostId: true, repository: true }).extend({
+export const CapacityReadingSchema = PlacementCandidateSchema.pick({ executorId: true, hostId: true, repository: true }).extend({
  sample: PlacementSampleSchema,
 }).strict();
 
-async function capacity({ endpoint, hostId, capacityFile }: z.infer<typeof member>) {
+export function validateCapacityWindow({ observedAt, validUntil }: Pick<z.infer<typeof PlacementSampleSchema>, "observedAt" | "validUntil">, now: number, earliest = observedAt) {
+ if (!Number.isSafeInteger(now) || observedAt > now || earliest > now || now >= validUntil || validUntil - observedAt > PLACEMENT_MAX_AGE_MS) {
+  throw Error("Invalid capacity proof window");
+ }
+}
+
+export function matchesCapacity(reading: z.infer<typeof CapacityReadingSchema>, { endpoint, hostId }: z.infer<typeof member>) {
+ return reading.executorId === endpoint.executorId && reading.hostId === hostId && reading.repository === endpoint.repository;
+}
+
+async function capacity(target: z.infer<typeof member>) {
  try {
-  const result = reading.safeParse(await readSavedWorkerEvidence(capacityFile));
-  if (result.success && result.data.executorId === endpoint.executorId && result.data.hostId === hostId &&
-      result.data.repository === endpoint.repository) return result.data.sample;
+  const result = CapacityReadingSchema.safeParse(await readSavedWorkerEvidence(target.capacityFile));
+  if (result.success && matchesCapacity(result.data, target)) return result.data.sample;
  } catch (error) {
   if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
  }
