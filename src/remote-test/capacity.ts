@@ -15,6 +15,14 @@ export async function capacitySlot(directory: string): Promise<string> {
  return join(root, "ranger-active");
 }
 
+export async function capacityOccupied(directory: string) {
+ const slot = await capacitySlot(directory);
+ return lstat(slot).then(() => true, (error: unknown) => {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  return false;
+ });
+}
+
 export async function acquireCapacity(directory: string | undefined): Promise<{ release(): Promise<void> } | null> {
  if (directory === undefined) return { release: () => Promise.resolve() };
  const slot = await capacitySlot(directory);

@@ -2,8 +2,7 @@ import { execFileSync } from "node:child_process";
 import { request, type ClientRequest, type IncomingMessage, type RequestOptions } from "node:http";
 import { availableParallelism, loadavg } from "node:os";
 import { PlacementSampleSchema, sampleRefusal } from "./placement.ts";
-import { lstat } from "node:fs/promises";
-import { capacitySlot } from "./capacity.ts";
+import { capacityOccupied } from "./capacity.ts";
 import { WorkerNotLaunched } from "./worker-ledger.ts";
 import { PLACEMENT_MAX_AGE_MS } from "./worker-request.ts";
 
@@ -75,21 +74,22 @@ async function health(url: URL, deps: AppleAdmissionDeps) {
  }
 }
 
+export async function appleMeasurements(healthUrls: readonly string[], deps: AppleAdmissionDeps = { now: Date.now, readHost, request }) {
+ const reading = resources(deps.readHost());
+ const checks = await Promise.all(endpoints(healthUrls).map(url => health(url, deps)));
+ return { ...reading, healthy: checks.every(Boolean) };
+}
+
 export async function appleAdmission(capacityDirectory: string, healthUrls: readonly string[], deps: AppleAdmissionDeps = { now: Date.now, readHost, request }) {
  try {
-  const slot = await capacitySlot(capacityDirectory);
-  const occupied = await lstat(slot).then(() => true, (error: unknown) => {
-   if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-   return false;
-  });
+  const occupied = await capacityOccupied(capacityDirectory);
   if (occupied) throw new WorkerNotLaunched("Apple worker capacity busy", undefined, "busy");
   const observedAt = deps.now();
   const validUntil = observedAt + PLACEMENT_MAX_AGE_MS;
-  const reading = resources(deps.readHost());
-  const checks = await Promise.all(endpoints(healthUrls).map(url => health(url, deps)));
+  const reading = await appleMeasurements(healthUrls, deps);
   const sample = PlacementSampleSchema.parse({
    observedAt, validUntil, ...reading,
-   healthy: checks.every(Boolean), isolated: true, cleanupConfirmed: true, testsIdle: true, available: true,
+   isolated: true, cleanupConfirmed: true, testsIdle: true, available: true,
   });
   const now = deps.now();
   if (!Number.isSafeInteger(now) || sampleRefusal(sample, now)) throw Error("Invalid Apple capacity sample");
