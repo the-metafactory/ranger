@@ -81,7 +81,9 @@ export function ablationGate(report: string): string | undefined {
 
 function gateLine(report: string): string[] {
  const gate = ablationGate(report);
- return gate === undefined ? [] : [gate];
+ if (gate !== undefined) return [gate];
+ const hasHeading = report.split(/\r?\n/).some((l) => l.trim() === "## Gate");
+ return hasHeading ? [] : ["- Gate: not stated (report predates the soma#1375 gate)"];
 }
 
 /** The PR body's Ablation section: the report's per-variant numbers, or a plain note on why there are none. */
@@ -95,8 +97,22 @@ export function ablationSection(report: AblationReport): string[] {
 
 /** Where `bun run ablation` writes its runs: `$SOMA_HOME/evals/ablation`, else `~/.soma/evals/ablation`. */
 export function ablationRoot(env: Record<string, string | undefined> = process.env): string | undefined {
- const home = env.SOMA_HOME !== undefined && env.SOMA_HOME !== "" ? env.SOMA_HOME : env.HOME === undefined || env.HOME === "" ? undefined : join(env.HOME, ".soma");
+ const home = somaHome(env);
  return home === undefined ? undefined : join(home, "evals", "ablation");
+}
+
+function somaHome(env: Record<string, string | undefined>): string | undefined {
+ if (env.SOMA_HOME !== undefined && env.SOMA_HOME !== "") return env.SOMA_HOME;
+ return env.HOME === undefined || env.HOME === "" ? undefined : join(env.HOME, ".soma");
+}
+
+/** Expands a leading `~/`, `$HOME/`, `${HOME}/`, `$SOMA_HOME/` or `${SOMA_HOME}/`; any other path is returned as given. */
+export function expandReportPath(path: string, env: Record<string, string | undefined> = process.env): string {
+ const m = /^(?:~|\$HOME|\$\{HOME\}|\$SOMA_HOME|\$\{SOMA_HOME\})(?=\/|$)(.*)$/.exec(path);
+ if (m === null) return path;
+ const prefix = path.slice(0, path.length - m[1].length);
+ const base = prefix.includes("SOMA_HOME") ? somaHome(env) : env.HOME === undefined || env.HOME === "" ? undefined : env.HOME;
+ return base === undefined ? path : join(base, m[1]);
 }
 
 function within(root: string, path: string): boolean {
@@ -105,12 +121,12 @@ function within(root: string, path: string): boolean {
 }
 
 /** The report the commit messages name, read only from inside the worktree or the ablation root: a regular file, at most 1 MB, checked after realpath. */
-export async function branchAblationReport(worktree: string, messages: string | undefined, root: string | undefined = ablationRoot()): Promise<AblationReport> {
+export async function branchAblationReport(worktree: string, messages: string | undefined, root: string | undefined = ablationRoot(), env: Record<string, string | undefined> = process.env): Promise<AblationReport> {
  if (messages === undefined) return { state: "unreadable", reason: "git could not list the branch's commits" };
  const path = ablationPathFromMessages(messages);
  if (path === undefined) return { state: "none" };
  try {
-  const full = await realpath(resolve(worktree, path));
+  const full = await realpath(resolve(worktree, expandReportPath(path, env)));
   const roots = [await realpath(worktree)];
   if (root !== undefined) {
    try { roots.push(await realpath(root)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
