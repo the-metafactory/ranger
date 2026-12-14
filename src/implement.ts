@@ -83,7 +83,8 @@ import { filedIscLine } from "./vsa-gate.ts";
 import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { FencedError, type EventKind, type ImplementPhase, type Journal } from "./journal.ts";
 import { assembleImplementPrompt } from "./prompt.ts";
-import { branchDefaults, defaultsFromBody, defaultsSection } from "./defaults.ts";
+import { ablationSection, branchAblationReport } from "./ablation.ts";
+import { branchMessages, defaultsFromBody, defaultsFromMessages, defaultsSection } from "./defaults.ts";
 import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
@@ -2132,7 +2133,8 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
 
  // ---- ready → awaiting merge ----
  fence("mark ready");
- const body = refuseClosingKeyword(ctx, `the ready ${changeRequestNoun(repo)} description`, readyBody(ctx, final, reviewRounds(reviews), probe, await branchDefaults(worktree, map.base)));
+ const messages = await branchMessages(worktree, map.base);
+ const body = refuseClosingKeyword(ctx, `the ready ${changeRequestNoun(repo)} description`, readyBody(ctx, final, reviewRounds(reviews), probe, defaultsFromMessages(messages ?? ""), ablationSection(await branchAblationReport(worktree, messages))));
  await github.updatePrBody(repo, open.iid, body, token);
  await github.markReady(repo, await github.getPr(repo, open.iid, token), token);
  journal.updateWorker(nodeId, ctx.map.repo, {
@@ -4549,6 +4551,7 @@ export function readyBody(
  rounds: number,
  probe?: RecordedProbe,
  defaults: readonly string[] = [],
+ ablation: readonly string[] = [],
 ): string {
  const noun = changeRequestNoun(ctx.map.repo);
  const ratify = ctx.map.autoMerge
@@ -4568,12 +4571,18 @@ export function readyBody(
   // GitLab's merge method may add its own merge commit beside the squash one.
   `${forgeName(ctx.map.repo) === "GitLab" ? "Squash-merge lands the node's commits as one squash commit; the project's merge method may add a merge commit beside it." : "Squash-merge keeps one commit per node."} The node is not referenced with a closing keyword on purpose: the close goes through the graph's gate.`,
   ...defaultsSection(defaults),
+  ...ablation,
  ].join("\n");
 }
 
 function defaultsReceipt(body: string | undefined): string[] {
- const defaults = defaultsFromBody(body);
- return defaults.length === 0 ? [] : [`- Defaults taken (${defaults.length}), listed on the PR:`, ...defaults.map((d) => `  - ${d}`)];
+ const { listed, dropped } = defaultsFromBody(body);
+ if (listed.length === 0) return [];
+ return [
+  `- Defaults taken (${listed.length + dropped}), ${dropped === 0 ? "" : `${listed.length} of them `}listed on the PR:`,
+  ...listed.map((d) => `  - ${d}`),
+  ...(dropped === 0 ? [] : [`  - ${dropped} more not listed; see the commit messages.`]),
+ ];
 }
 
 function unfixedFindingsLine(ctx: ImplementContext, pr: ChangeRequest, final: RecordedReview | undefined, review: ScribeFilings["review"]): string {

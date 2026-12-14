@@ -206,7 +206,11 @@ const DEFAULT_CHOICES = `- Open choices: when the node leaves a choice open that
   (what is allowed, matched or trusted), and a contract another repository consumes.`;
 const DEFAULTS_RULE = `${DEFAULT_CHOICES}
   When you cannot tell whether a choice is one of those, treat it as one: report it
-  as blocked and name the kind you suspect on the \`Gap: ruling\` line.`;
+  as blocked and name the kind you suspect on the \`Gap: ruling\` line.
+- Ablation: when the node ran an ablation, name the report where \`bun run ablation\` wrote it,
+  as a commit-message line \`Ablation: <path to report.md>\`. Never copy or commit the report
+  or its inputs into the repository. The supervisor copies the per-variant means, run
+  counts, cost and gate verdict onto the pull request.`;
 
 /**
  * A worker that cannot do the node reports it instead of committing a note
