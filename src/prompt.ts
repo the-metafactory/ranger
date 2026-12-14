@@ -207,9 +207,10 @@ const DEFAULT_CHOICES = `- Open choices: when the node leaves a choice open that
 const DEFAULTS_RULE = `${DEFAULT_CHOICES}
   When you cannot tell whether a choice is one of those, treat it as one: report it
   as blocked and name the kind you suspect on the \`Gap: ruling\` line.
-- Ablation: when the node ran an ablation, name its report in the commit message as a
-  line \`Ablation: <path to report.md>\`; the supervisor copies the per-variant means,
-  run counts and cost onto the pull request.`;
+- Ablation: when the node ran an ablation, name the report where \`bun run ablation\` wrote it,
+  as a commit-message line \`Ablation: <path to report.md>\`. Never copy or commit the report
+  or its inputs into the repository. The supervisor copies the per-variant means, run
+  counts, cost and gate verdict onto the pull request.`;
 
 /**
  * A worker that cannot do the node reports it instead of committing a note

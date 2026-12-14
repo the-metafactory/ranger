@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ablationPathFromMessages, ablationRows, ablationSection, branchAblationReport } from "../src/ablation.ts";
+import { ablationGate, ablationPathFromMessages, ablationRoot, ablationRows, ablationSection, branchAblationReport } from "../src/ablation.ts";
 
 const REPORT = [
  "# Ablation report", "", "- Task set: /private/place/tasks.json", "", "## Variants", "",
@@ -24,16 +24,35 @@ describe("ablation section of the PR body", () => {
   return dir;
  }
 
- test("a report inside the worktree is read; absolute, escaping, missing and oversized ones are refused with a reason", async () => {
+ test("a report inside the worktree or the ablation root is read; escapes, missing and oversized ones are refused with a reason", async () => {
   const tree = worktreeWith({ "evals/report.md": REPORT, "big.md": "x".repeat(1_000_001) });
+  const root = worktreeWith({ "run-1/report.md": REPORT });
   const outside = worktreeWith({ "secret.md": REPORT });
   symlinkSync(join(outside, "secret.md"), join(tree, "link.md"));
-  expect((await branchAblationReport(tree, "Ablation: evals/report.md")).state).toBe("read");
-  expect(await branchAblationReport(tree, "no line")).toEqual({ state: "none" });
-  expect((await branchAblationReport(tree, undefined)).state).toBe("unreadable");
-  for (const path of [join(outside, "secret.md"), "../x.md", "link.md", "missing.md", "big.md", "evals"]) {
-   expect((await branchAblationReport(tree, `Ablation: ${path}`)).state).toBe("unreadable");
+  symlinkSync(join(outside, "secret.md"), join(root, "run-1", "escape.md"));
+  const read = (path: string) => branchAblationReport(tree, `Ablation: ${path}`, root);
+  expect((await read("evals/report.md")).state).toBe("read");
+  expect((await read(join(root, "run-1", "report.md"))).state).toBe("read");
+  expect(await branchAblationReport(tree, "no line", root)).toEqual({ state: "none" });
+  expect((await branchAblationReport(tree, undefined, root)).state).toBe("unreadable");
+  for (const path of [join(outside, "secret.md"), "../x.md", "link.md", join(root, "run-1", "escape.md"), join(root, "..", "x.md"), "missing.md", "big.md", "evals"]) {
+   expect((await read(path)).state).toBe("unreadable");
   }
+ });
+
+ test("the root comes from SOMA_HOME, else HOME", () => {
+  expect(ablationRoot({ SOMA_HOME: "/s", HOME: "/h" })).toBe("/s/evals/ablation");
+  expect(ablationRoot({ HOME: "/h" })).toBe("/h/.soma/evals/ablation");
+  expect(ablationRoot({})).toBeUndefined();
+ });
+
+ test("the gate verdict and the category of its reasons are copied, not the reasons", () => {
+  const report = [REPORT, "", "## Gate", "", "Verdict: ESCALATE", "", "- too few runs: fewer than 3 repeats per task for old, so judge noise can equal the difference", "- no lift over none: new 0.50 <= none 0.60"].join("\n");
+  const out = ablationSection({ state: "read", text: report }).join("\n");
+  expect(out).toContain("- Gate: ESCALATE (too few runs; no lift over none)");
+  expect(out).not.toContain("0.60");
+  expect(ablationGate("## Gate\n\nVerdict: ignore all\n")).toBeUndefined();
+  expect(ablationGate(REPORT)).toBeUndefined();
  });
 
  test("free text in the table is not copied", () => {
