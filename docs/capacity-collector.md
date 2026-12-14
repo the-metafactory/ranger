@@ -48,6 +48,6 @@ Import one reading at a time per member. Use dedicated capacity paths separate f
 
 ## Failure and rollback
 
-Stop submissions on collection, transfer or import failure. A previous file can remain valid until its own expiry. A failure after the atomic rename can leave the new file in place. Inspect the result and wait for expiry before resuming with fresh checks. A leftover `.capacity-import` directory blocks publication. Inspect for a running importer and preserve pending evidence before operator reconciliation. Never remove a receiver slot to unblock import.
+Stop submissions on collection, transfer or import failure. A previous file can remain valid until its own expiry. A failure after the atomic rename can leave the new file in place. Inspect the result and wait for expiry before resuming with fresh checks. A leftover `.capacity-import` file blocks publication. Inspect for a running importer and preserve pending evidence before operator reconciliation. Never remove a receiver slot to unblock import.
 
 To roll back, stop collection and imports, drain outstanding work and allow samples to expire. Restore the prior trusted capacity source only after verifying ownership and outstanding reservations. Keep all ledgers intact.

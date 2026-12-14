@@ -1,5 +1,5 @@
-import { lstat, mkdir, rename, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { lstat, rename, unlink } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { privateDirectory, syncDirectory } from "./artifacts.ts";
 import { privateOperatorPath } from "./baseline.ts";
@@ -24,6 +24,14 @@ async function receive(input: AsyncIterable<Uint8Array>) {
  return CapacityReadingSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, length))));
 }
 
+const pendingPath = (path: string) => path + ".capacity-import";
+
+function conflicts(left: string, right: string) {
+ const key = (name: string) => resolve(name).normalize("NFD").toLowerCase();
+ const overlaps = (a: string, b: string) => a === b || a.startsWith(b + "/") || a === pendingPath(b) || a.startsWith(pendingPath(b) + "/");
+ return overlaps(key(left), key(right)) || overlaps(key(right), key(left));
+}
+
 async function destination(poolFile: string, pool: WorkerPool, target: WorkerPool["targets"][number]) {
  const path = target.capacityFile;
  if (await privateOperatorPath(path) !== path) throw Error("Noncanonical capacity file");
@@ -33,11 +41,10 @@ async function destination(poolFile: string, pool: WorkerPool, target: WorkerPoo
   if (member !== target) reserved.push(member.capacityFile);
   if ("transport" in member.endpoint) reserved.push(member.endpoint.connector, member.endpoint.socketPath);
  }
- const key = (name: string) => resolve(name).normalize("NFD").toLowerCase();
  for (const name of reserved) {
-  if (key(name) === key(path)) throw Error("Conflicting capacity file");
+  if (conflicts(name, path)) throw Error("Conflicting capacity file");
   try {
-   if (key(await privateOperatorPath(name)) === key(path) || (await lstat(name)).isSymbolicLink()) throw Error("Aliased worker path");
+   if (conflicts(await privateOperatorPath(name), path) || (await lstat(name)).isSymbolicLink()) throw Error("Aliased worker path");
   } catch (error) {
    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -63,16 +70,16 @@ export async function importCapacity(poolFile: string, handle: string, input: As
  const start = now();
  validateCapacityWindow(reading.sample, start);
  const path = await destination(poolFile, pool, target);
- const lock = path + ".capacity-import";
- await mkdir(lock, { mode: 0o700 });
+ const pending = pendingPath(path);
+ await saveJob(pending, reading);
+ let published = false;
  try {
   const saved = await previous(path);
   if (saved && (!matchesCapacity(saved, target) || reading.sample.observedAt <= saved.sample.observedAt)) throw Error("Conflicting or replayed capacity reading");
-  const pending = join(lock, "pending");
-  await saveJob(pending, reading);
   if (!isDeepStrictEqual(pool, await readWorkerConfig(poolFile))) throw Error("Worker pool changed");
   validateCapacityWindow(reading.sample, now(), start);
   await rename(pending, path);
+  published = true;
   await syncDirectory(dirname(path));
- } finally { await rm(lock, { recursive: true }); }
+ } finally { if (!published) await unlink(pending); }
 }

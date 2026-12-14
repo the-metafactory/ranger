@@ -73,7 +73,12 @@ test("the reading binds every identity, allowed field, exact handle and observat
 test("bounded UTF-8 input must contain a single complete reading", async () => {
  const f = await fixture();
  const padded = Buffer.concat([f.bytes, Buffer.alloc(8192 - f.bytes.length, 32)]);
- for (const input of [Buffer.alloc(0), Buffer.concat([f.bytes, f.bytes]), Buffer.concat([padded, Buffer.from(" ")]), Buffer.from([255])]) {
+ const malformed = Buffer.from(f.bytes);
+ const index = malformed.indexOf(f.value.repository);
+ expect(index).toBeGreaterThan(0);
+ malformed[index] = 255;
+ await expect(importCapacity(f.configFile, f.handle, pipe(malformed), () => f.now)).rejects.toMatchObject({ code: "ERR_ENCODING_INVALID_ENCODED_DATA" });
+ for (const input of [Buffer.alloc(0), Buffer.concat([f.bytes, f.bytes]), Buffer.concat([padded, Buffer.from(" ")])]) {
   await expect(importCapacity(f.configFile, f.handle, pipe(input), () => f.now)).rejects.toThrow();
  }
  expect(await f.read()).toEqual(f.original);
@@ -101,6 +106,23 @@ test("the importer protects the pool and every other configured destination", as
   await expect(f.send()).rejects.toThrow();
  }
  expect(await f.read()).toEqual(f.original);
+});
+
+test("neither pool member can publish into another member's lock path", async () => {
+ const f = await fixture();
+ const [first, second] = f.targets;
+ const lock = f.path + ".capacity-import";
+ for (const capacityFile of [lock, join(lock, "other.json")]) {
+  await f.configure({ targets: [first, { ...second, capacityFile }] });
+  await expect(f.send()).rejects.toThrow("Conflicting");
+  expect(await f.read()).toEqual(f.original);
+ }
+ const siblingLock = second.capacityFile + ".capacity-import";
+ await mkdir(siblingLock, { mode: 0o700 });
+ const nested = join(siblingLock, "other.json");
+ await f.configure({ targets: [{ ...first, capacityFile: nested }, second] });
+ await expect(f.send()).rejects.toThrow("Conflicting");
+ await expect(stat(nested)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 test("unsafe files and directories cannot be replaced by a capacity reading", async () => {
