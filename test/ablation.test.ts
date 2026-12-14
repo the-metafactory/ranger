@@ -30,7 +30,7 @@ describe("ablation section of the PR body", () => {
   symlinkSync(join(outside, "secret.md"), join(tree, "link.md"));
   expect((await branchAblationReport(tree, "Ablation: evals/report.md")).state).toBe("read");
   expect(await branchAblationReport(tree, "no line")).toEqual({ state: "none" });
-  expect(await branchAblationReport(tree, undefined)).toEqual({ state: "none" });
+  expect((await branchAblationReport(tree, undefined)).state).toBe("unreadable");
   for (const path of [join(outside, "secret.md"), "../x.md", "link.md", "missing.md", "big.md", "evals"]) {
    expect((await branchAblationReport(tree, `Ablation: ${path}`)).state).toBe("unreadable");
   }

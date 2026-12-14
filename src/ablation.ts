@@ -62,7 +62,8 @@ export function ablationSection(report: AblationReport): string[] {
 
 /** The report the commit messages name, read only from inside the worktree: a regular file, at most 1 MB. */
 export async function branchAblationReport(worktree: string, messages: string | undefined): Promise<AblationReport> {
- const path = messages === undefined ? undefined : ablationPathFromMessages(messages);
+ if (messages === undefined) return { state: "unreadable", reason: "git could not list the branch's commits" };
+ const path = ablationPathFromMessages(messages);
  if (path === undefined) return { state: "none" };
  if (isAbsolute(path)) return { state: "unreadable", reason: "the path is absolute; name it relative to the worktree" };
  try {
