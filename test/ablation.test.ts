@@ -40,6 +40,25 @@ describe("ablation section of the PR body", () => {
   }
  });
 
+ test("a report named with ~, $HOME or $SOMA_HOME is read when under the root; one outside is refused", async () => {
+  const tree = worktreeWith({});
+  const home = worktreeWith({ ".soma/evals/ablation/run-1/report.md": REPORT, "other/secret.md": REPORT });
+  const somaHome = join(home, ".soma");
+  const root = join(somaHome, "evals", "ablation");
+  const env = { HOME: home, SOMA_HOME: somaHome };
+  const read = (path: string) => branchAblationReport(tree, `Ablation: ${path}`, root, env);
+  for (const path of ["~/.soma/evals/ablation/run-1/report.md", "$HOME/.soma/evals/ablation/run-1/report.md", "${HOME}/.soma/evals/ablation/run-1/report.md", "$SOMA_HOME/evals/ablation/run-1/report.md", "${SOMA_HOME}/evals/ablation/run-1/report.md"]) {
+   expect((await read(path)).state).toBe("read");
+  }
+  expect(await read("~/other/secret.md")).toEqual({ state: "unreadable", reason: "the path is outside the worktree and the ablation root" });
+  expect((await read("$HOME/other/secret.md")).state).toBe("unreadable");
+  expect((await read("~/.soma/evals/ablation/missing.md")).state).toBe("unreadable");
+ });
+
+ test("a report without a Gate section says the gate is not stated", () => {
+  expect(ablationSection({ state: "read", text: REPORT }).join("\n")).toContain("- Gate: not stated (report predates the soma#1375 gate)");
+ });
+
  test("the root comes from SOMA_HOME, else HOME", () => {
   expect(ablationRoot({ SOMA_HOME: "/s", HOME: "/h" })).toBe("/s/evals/ablation");
   expect(ablationRoot({ HOME: "/h" })).toBe("/h/.soma/evals/ablation");
