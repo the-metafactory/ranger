@@ -6,8 +6,16 @@ try {
  if (args.length === 2 && args[0] === "collect") {
   process.stdout.write(JSON.stringify(await collectCapacity(args[1])) + "\n");
  } else if (args.length === 3 && args[0] === "import") {
-  try { await importCapacity(args[1], args[2], process.stdin); }
-  finally { process.stdin.destroy(); }
+  const reader = Bun.stdin.stream().getReader();
+  async function* input() {
+   for (;;) {
+    const next = await reader.read();
+    if (next.done) return;
+    yield next.value;
+   }
+  }
+  try { await importCapacity(args[1], args[2], input()); }
+  finally { await reader.cancel(); reader.releaseLock(); }
  } else throw Error("Invalid arguments");
 } catch (error) {
  if (!(error instanceof Error)) throw error;
