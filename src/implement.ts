@@ -83,7 +83,8 @@ import { filedIscLine } from "./vsa-gate.ts";
 import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { FencedError, type EventKind, type ImplementPhase, type Journal } from "./journal.ts";
 import { assembleImplementPrompt } from "./prompt.ts";
-import { ablationSection, branchAblationReport, branchDefaults, defaultsFromBody, defaultsSection } from "./defaults.ts";
+import { ablationSection, branchAblationReport } from "./ablation.ts";
+import { branchMessages, defaultsFromBody, defaultsFromMessages, defaultsSection } from "./defaults.ts";
 import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
@@ -2132,7 +2133,8 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
 
  // ---- ready → awaiting merge ----
  fence("mark ready");
- const body = refuseClosingKeyword(ctx, `the ready ${changeRequestNoun(repo)} description`, readyBody(ctx, final, reviewRounds(reviews), probe, await branchDefaults(worktree, map.base), ablationSection(await branchAblationReport(worktree, map.base))));
+ const messages = await branchMessages(worktree, map.base);
+ const body = refuseClosingKeyword(ctx, `the ready ${changeRequestNoun(repo)} description`, readyBody(ctx, final, reviewRounds(reviews), probe, defaultsFromMessages(messages ?? ""), ablationSection(await branchAblationReport(worktree, messages))));
  await github.updatePrBody(repo, open.iid, body, token);
  await github.markReady(repo, await github.getPr(repo, open.iid, token), token);
  journal.updateWorker(nodeId, ctx.map.repo, {
