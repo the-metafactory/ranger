@@ -25,7 +25,7 @@ function scriptSessions(r: Rig, script: Session[]): string[] {
   if (session === undefined) throw new Error("no worker session expected");
   if (session === "die") return { code: 1, stdout: "", stderr: "session lost" };
   if (session !== "commit") return runCmd(implementWorker, [session, prompt], opts);
-  writeFileSync(join(opts.cwd as string, "src", "ruled.ts"), "export const ruled = true;\n");
+  writeFileSync(join(opts.cwd ?? "", "src", "ruled.ts"), "export const ruled = true;\n");
   await runCmd("git", ["add", "src/ruled.ts"], opts);
   return runCmd("git", ["commit", "-q", "-m", "fix: apply the ruling"], opts);
  };
@@ -46,7 +46,7 @@ describe("a resume on an open PR whose worker left a blocked report (ranger issu
   const parked = await runNode("20", r.ctx);
   expect(parked.status).toBe("parked");
   expect(parked.detail).toContain(REASON);
-  const worktree = r.journal.getWorker("20", REPO)?.worktree as string;
+  const worktree = r.journal.getWorker("20", REPO)?.worktree ?? "";
   const note = join(worktree, ".ranger-blocked.md");
   expect(existsSync(note)).toBe(true);
   reclaim(r);
@@ -119,4 +119,18 @@ describe("a resume on an open PR whose worker left a blocked report (ranger issu
   expect(prompts).toHaveLength(1);
   expect(existsSync(join(worktree, "principal.txt"))).toBe(true);
  }, 60_000);
+
+	test("a report committed on the branch is not one a session left: no worker runs for it", async () => {
+		const r = await rig({});
+		cleanup.push(r.dir);
+		expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
+		const worktree = r.journal.getWorker("20", REPO)?.worktree ?? "";
+		writeFileSync(join(worktree, ".ranger-blocked.md"), "# committed by mistake\n");
+		await git(["add", ".ranger-blocked.md"], worktree);
+		expect((await git(["commit", "-q", "-m", "docs: a note"], worktree)).code).toBe(0);
+		const prompts = scriptSessions(r, []);
+		reclaim(r);
+		expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+		expect(prompts).toHaveLength(0);
+	}, 60_000);
 });

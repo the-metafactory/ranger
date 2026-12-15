@@ -6,7 +6,8 @@ import type { ImplementContext } from "./implement.ts";
 import type { ChangeRequest } from "./forge.ts";
 import { FencedError, type Journal, type WorkerRow } from "./journal.ts";
 import { ParkSignal } from "./signals.ts";
-import { assertNoClosingKeywords, commitsAhead, dirtyFiles, fetchBranch, fetchRemoteBranch, gitCredential, hasCommit, headSha, isAncestor, safeGit, vettedPush } from "./git-ops.ts";
+import { changesBesideReport } from "./blocked-report.ts";
+import { assertNoClosingKeywords, commitsAhead, fetchBranch, fetchRemoteBranch, gitCredential, hasCommit, headSha, isAncestor, safeGit, vettedPush } from "./git-ops.ts";
 import { recordKnownGood, trustedSnapshot } from "./git-trust.ts";
 import { mapKey } from "./maps.ts";
 import { changeRequestHeadRef } from "./forge-text.ts";
@@ -183,7 +184,7 @@ async function adoptExternalReplay(ctx: ReplayContext, checkpoint: NodeCheckpoin
  if (saved === remote || recordedProgressRebase(ctx, saved, remote) || !(await hasCommit(ctx.worktree, saved))) return false;
  if (await isAncestor(ctx.worktree, saved, remote) || await isAncestor(ctx.worktree, remote, saved)) return false;
  if (!(await containsCheckpointReplay(ctx, checkpoint, remote))) return false;
- if ((await dirtyFiles(ctx.worktree)).length > 0) throw new ProgressConflict("worktree has uncommitted changes; reconcile before adopting the rebased checkpoint");
+ if ((await changesBesideReport(ctx.worktree)).length > 0) throw new ProgressConflict("worktree has uncommitted changes; reconcile before adopting the rebased checkpoint");
  ctx.journal.assertGeneration(ctx.node.ref.id, ctx.map.repo, ctx.generation, "adopt verified checkpoint replay");
  if (await headSha(ctx.worktree) !== here) throw new ProgressConflict("worktree moved while verifying the checkpoint replay");
  if (here !== remote) {
@@ -207,7 +208,7 @@ export async function reconcileNodeProgress(ctx: ReplayContext, remote: string |
   await adoptExternalReplay(ctx, previous, here, remote)) return;
  if (queued) {
   if (saved === undefined || remote === null || !(await isAncestor(ctx.worktree, saved, remote)) ||
-   !(await isAncestor(ctx.worktree, here, remote)) || (await dirtyFiles(ctx.worktree)).length > 0) {
+   !(await isAncestor(ctx.worktree, here, remote)) || (await changesBesideReport(ctx.worktree)).length > 0) {
    throw new ProgressConflict(`queued checkpoint replay could not reproduce saved work ${saved} in a clean tree at ${remote}; inspect both histories`);
   }
   const refusal = await operatorPushRefusal(ctx, saved, remote);
@@ -235,7 +236,7 @@ export async function reconcileNodeProgress(ctx: ReplayContext, remote: string |
   await checkpointNode(ctx, { sha: here, ...(remote === null ? {} : { preservedSha: remote }) });
  }
  async function align(target: string): Promise<void> {
-  if ((await dirtyFiles(ctx.worktree)).length > 0) throw new ProgressConflict(`worktree ${here} has uncommitted changes and checkpoint head is ${target}; commit or reconcile ${ctx.worktree} before resuming`);
+  if ((await changesBesideReport(ctx.worktree)).length > 0) throw new ProgressConflict(`worktree ${here} has uncommitted changes and checkpoint head is ${target}; commit or reconcile ${ctx.worktree} before resuming`);
   ctx.journal.assertGeneration(ctx.node.ref.id, ctx.map.repo, ctx.generation, "recover committed progress");
   const moved = await safeGit(["merge", "--ff-only", target], { cwd: ctx.worktree, timeoutMs: 60_000 });
   if (moved.code !== 0) throw new ProgressConflict(`cannot recover ${target} into ${ctx.worktree}: ${moved.stderr.trim()}`);
