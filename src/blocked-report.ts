@@ -18,7 +18,7 @@
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
-import { safeGit } from "./git-ops.ts";
+import { dirtyFiles, GitSafetyError, safeGit } from "./git-ops.ts";
 import { BLOCKED_REPORT_FILE } from "./outcomes.ts";
 
 export { BLOCKED_REPORT_FILE };
@@ -141,6 +141,20 @@ function readRegularFile(path: string): string | null {
  } finally {
   closeSync(fd);
  }
+}
+
+/** The text of a blocked report an earlier session left uncommitted in `worktree`, or null: a committed one is the note-only check's. */
+export async function leftBlockedReport(worktree: string): Promise<string | null> {
+ const text = readRegularFile(join(worktree, BLOCKED_REPORT_FILE));
+ if (text === null) return null;
+ const tracked = await safeGit(["ls-files", "--", BLOCKED_REPORT_FILE], { cwd: worktree, timeoutMs: 10_000 });
+ if (tracked.code !== 0) throw new GitSafetyError(`cannot tell whether ${BLOCKED_REPORT_FILE} is committed in ${worktree}: ${tracked.stderr.trim()}`);
+ return tracked.stdout.trim().length === 0 ? text : null;
+}
+
+/** Uncommitted or untracked files in `worktree`, leaving out an untracked blocked report. */
+export async function changesBesideReport(worktree: string): Promise<string[]> {
+ return (await dirtyFiles(worktree)).filter((l) => l !== `?? ${BLOCKED_REPORT_FILE}`);
 }
 
 /** The worker's blocked report in `worktree`, or null when it wrote none. */

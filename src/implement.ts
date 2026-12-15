@@ -85,7 +85,7 @@ import { FencedError, type EventKind, type ImplementPhase, type Journal } from "
 import { assembleImplementPrompt } from "./prompt.ts";
 import { ablationSection, branchAblationReport } from "./ablation.ts";
 import { branchMessages, defaultsFromBody, defaultsFromMessages, defaultsSection } from "./defaults.ts";
-import { BLOCKED_REPORT_FILE, blockerNoteBranch, discardBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
+import { blockerNoteBranch, changesBesideReport, discardBlockedReport, leftBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
 import {
@@ -1873,6 +1873,17 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   await prepareWorktree(ctx, { at: "pr-head", prNumber: open.iid, prHead: live.headSha });
   baseMerges = Math.max(baseMerges, await landedBaseMerges(worktree, recordedBaseMerges(await github.listComments(repo, open.iid, token), botIdentity), live.headSha));
   const cap = capNow();
+  const report = await unansweredBlock(ctx);
+  if (report !== null) {
+   const rulings = principalRulings(await github.listComments(repo, open.iid, token), principalLoginForRepo(config, repo));
+   const answered = await answerBlock(ctx, testCommand, { report, rulings });
+   workerExit = answered.workerExit;
+   if (answered.failure !== undefined) return answered.failure;
+   if (answered.unchanged !== true) {
+    await publishPass(ctx, github, open.iid, answered, "push the answer to the block", `block answer pass @ ${answered.sha.slice(0, 8)}`);
+    continue;
+   }
+  }
   const here = await headSha(worktree);
   if (here !== live.headSha) {
    const checked = checkedResume?.sha === here ? checkedResume : await checkOnCurrentBase(ctx, testCommand, { label: "resumed worktree", mergeFirst: true, mergesLeft: () => Promise.resolve(MAX_BASE_MERGES - baseMerges), recordMerge: recordMachineMerge(ctx, github, open.iid) });
@@ -2620,7 +2631,7 @@ async function syncWorktreeToHead(ctx: ImplementContext, prNumber: number, prHea
   );
  }
  if (await isAncestor(worktree, prHead, here)) return;
- const dirty = await dirtyFiles(worktree);
+ const dirty = await changesBesideReport(worktree);
  const dirtyNote = dirty.length === 0 ? "" : `; uncommitted: ${dirty.slice(0, 20).map((l) => l.trim()).join(", ")}${dirty.length > 20 ? ` (+${dirty.length - 20} more)` : ""}`;
  if (!(await isAncestor(worktree, here, prHead))) {
   const from = await recordedRebaseFrom({ worktree, here, prHead, rebases: journal.listRebases(repo, nodeId) });
@@ -2672,7 +2683,7 @@ async function catchUpWithBase(ctx: ImplementContext, testCommand: string): Prom
  const baseSha = await fetchBaseTrusted(ctx);
  const behind = await commitsBehind(worktree, base);
  if (behind === 0) return undefined;
- const dirty = (await dirtyFiles(worktree)).filter((l) => l !== `?? ${BLOCKED_REPORT_FILE}`);
+ const dirty = await changesBesideReport(worktree);
  if (dirty.length > 0) {
   journal.recordEvent("worktree-prepared", {
    nodeId,
@@ -2921,13 +2932,14 @@ export function refusesRulingPark(spec: WorkerPassSpec, report: BlockedReport): 
  return spec.kind === "build" && spec.refusedPark === undefined && report.ruling === true && report.rulingClass === undefined;
 }
 
-/** What a worker session is for: the build, a fix pass answering a sage round, a red CI or failed probes, or a base merge. */
+/** What a worker session is for: the build, a fix pass answering a sage round, a red CI or failed probes, the answer to a block, or a base merge. */
 type WorkerPassSpec =
  | { kind: "build"; refusedPark?: string; adoptionFailure?: string }
  | { kind: "fix"; round: number; body: string; rulings: string[]; adoptionFailure?: string }
  | { kind: "finish-fix"; round: number; red: string; body: string; rulings: string[] }
  | { kind: "ci-fix"; red: string; reason: string; log: string; rulings: string[] }
  | { kind: "probe-fix"; red: string; failed: string[]; summary: string[]; rulings: string[] }
+ | { kind: "block-answer"; red: string; report: string; rulings: string[] }
  | ({ kind: "base-merge" } & BaseMergeInput);
 
 /** The pass's name in logs, events and outcomes. */
@@ -2943,6 +2955,8 @@ function passLabel(spec: WorkerPassSpec): string {
    return "CI fix pass";
   case "probe-fix":
    return "probe fix pass";
+  case "block-answer":
+   return "block answer pass";
   case "base-merge":
    return "base merge pass";
  }
@@ -2964,9 +2978,36 @@ function nothingCommitted(spec: WorkerPassSpec): string {
    return `CI fix pass committed nothing — CI stays red at ${spec.red.slice(0, 8)}`;
   case "probe-fix":
    return `probe fix pass committed nothing — the probes stay red at ${spec.red.slice(0, 8)}`;
+  case "block-answer":
+   return `block answer pass committed nothing and left ${spec.red.slice(0, 8)} with uncommitted changes`;
   case "base-merge":
    return `base merge pass committed nothing — the conflict with origin/${spec.base} stands`;
  }
+}
+
+const unansweredBlockKey = (ctx: ImplementContext) => `unanswered-block:${ctx.map.repo}#${ctx.node.ref.id}`;
+
+async function unansweredBlock(ctx: ImplementContext): Promise<string | null> {
+ const left = await leftBlockedReport(ctx.worktree);
+ if (left !== null) return left;
+ const recorded = ctx.journal.getHealth(unansweredBlockKey(ctx));
+ return recorded === "" ? null : recorded;
+}
+
+async function answerBlock(ctx: ImplementContext, testCommand: string, block: { report: string; rulings: string[] }): Promise<PassResult> {
+ const { worktree, journal, map } = ctx;
+ const red = await headSha(worktree);
+ journal.recordEvent("reviewed", {
+  nodeId: ctx.node.ref.id,
+  repo: map.repo,
+  detail: `the worktree at ${red.slice(0, 8)} has an unanswered blocked report from an earlier session: a worker answers it before any test or review`,
+ });
+ journal.setHealth(unansweredBlockKey(ctx), block.report);
+ const pass = await workerPass(ctx, testCommand, { kind: "block-answer", red, ...block });
+ if (pass.failure !== undefined) return pass;
+ journal.assertGeneration(ctx.node.ref.id, map.repo, ctx.generation, "record the block as answered");
+ journal.setHealth(unansweredBlockKey(ctx), "");
+ return pass;
 }
 
 /**
@@ -3044,6 +3085,7 @@ async function checkedWorkerPass(
    : {}),
   ...(spec.kind === "ci-fix" ? { ciFix: { head: spec.red, reason: spec.reason, log: spec.log, base: map.base }, rulings: spec.rulings } : {}),
   ...(spec.kind === "probe-fix" ? { probeFix: { head: spec.red, failed: spec.failed, summary: spec.summary }, rulings: spec.rulings } : {}),
+  ...(spec.kind === "block-answer" ? { answeredBlock: spec.report, rulings: spec.rulings } : {}),
   ...(spec.kind === "build" && spec.refusedPark !== undefined ? { refusedPark: spec.refusedPark } : {}),
   ...(spec.kind === "base-merge" ? { baseMerge: { base: spec.base, files: spec.files, ...(spec.stale === undefined ? {} : { stale: spec.stale }) } } : {}),
   probeTier: map.commands.probe !== undefined,
@@ -3132,7 +3174,7 @@ async function checkedWorkerPass(
  const sha = await headSha(worktree);
  // A CI fix pass may find the red is not the branch's (a flaky test, a
  // runner outage): it commits nothing, and that is an answer, not a failure.
- const optionalFix = spec.kind === "ci-fix" || spec.kind === "probe-fix" || spec.kind === "finish-fix";
+ const optionalFix = spec.kind === "ci-fix" || spec.kind === "probe-fix" || spec.kind === "finish-fix" || spec.kind === "block-answer";
  if (optionalFix && sha === spec.red && (await dirtyFiles(worktree)).length === 0) {
   return { workerExit: result.code, snapshot, sha, unchanged: true };
  }
