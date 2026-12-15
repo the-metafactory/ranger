@@ -1,0 +1,122 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runCmd } from "../src/exec.ts";
+import { runNode } from "../src/worker.ts";
+import { GIT_ENV } from "./support.ts";
+import { implementWorker, restoreEnv, rig, type Rig } from "./implement-rig.ts";
+
+const REPO = "acme/widgets";
+const BRANCH = "node/20-add-the-feature-module";
+const REASON = "The node does not say who may read the export.";
+
+type Session = "build" | "ruling-security" | "commit" | "noop" | "die";
+
+function reclaim(r: Rig): void {
+ r.journal.updateWorker("20", REPO, { status: "claimed", startedAt: null, pid: null });
+}
+
+function scriptSessions(r: Rig, script: Session[]): string[] {
+ const prompts: string[] = [];
+ delete r.ctx.workerCommand;
+ r.ctx.worker = async (prompt, opts) => {
+  prompts.push(prompt);
+  const session = script.shift();
+  if (session === undefined) throw new Error("no worker session expected");
+  if (session === "die") return { code: 1, stdout: "", stderr: "session lost" };
+  if (session !== "commit") return runCmd(implementWorker, [session, prompt], opts);
+  writeFileSync(join(opts.cwd as string, "src", "ruled.ts"), "export const ruled = true;\n");
+  await runCmd("git", ["add", "src/ruled.ts"], opts);
+  return runCmd("git", ["commit", "-q", "-m", "fix: apply the ruling"], opts);
+ };
+ return prompts;
+}
+
+describe("a resume on an open PR whose worker left a blocked report (ranger issue #690)", () => {
+ const cleanup: string[] = [];
+ afterEach(() => {
+  for (const d of cleanup.splice(0)) rmSync(d, { recursive: true, force: true });
+  restoreEnv();
+ });
+
+ const blockedOnFixPass = async (blockers = [1, 0]) => {
+  const r = await rig({ blockers });
+  cleanup.push(r.dir);
+  scriptSessions(r, ["build", "ruling-security"]);
+  const parked = await runNode("20", r.ctx);
+  expect(parked.status).toBe("parked");
+  expect(parked.detail).toContain(REASON);
+  const worktree = r.journal.getWorker("20", REPO)?.worktree as string;
+  const note = join(worktree, ".ranger-blocked.md");
+  expect(existsSync(note)).toBe(true);
+  reclaim(r);
+  return { r, worktree, note };
+ };
+ const git = (args: string[], cwd: string) => runCmd("git", args, { cwd, env: { ...process.env, ...GIT_ENV } });
+
+ test("a worker reads the report before anything is tested or reviewed, and its commit is pushed and reviewed", async () => {
+  const { r, worktree, note } = await blockedOnFixPass();
+  const prompts = scriptSessions(r, ["commit"]);
+  const reviewsBefore = r.calls.length;
+  const outcome = await runNode("20", r.ctx);
+  expect(outcome).toMatchObject({ status: "awaiting-merge" });
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain("## Resumed after a block");
+  expect(prompts[0]).toContain(REASON);
+  expect(r.calls).toHaveLength(reviewsBefore + 1);
+  expect(existsSync(note)).toBe(false);
+  const head = (await git(["rev-parse", "HEAD"], worktree)).stdout.trim();
+  expect(await r.github.sha(BRANCH)).toBe(head);
+  expect((await git(["show", "HEAD:src/ruled.ts"], worktree)).code).toBe(0);
+ }, 60_000);
+
+ test("commits the blocked session left unpushed reach a worker before they are pushed", async () => {
+  const { r, worktree } = await blockedOnFixPass();
+  writeFileSync(join(worktree, "src", "half.ts"), "export const half = true;\n");
+  await git(["add", "src/half.ts"], worktree);
+  expect((await git(["commit", "-q", "-m", "fix: half of the answer"], worktree)).code).toBe(0);
+  const local = (await git(["rev-parse", "HEAD"], worktree)).stdout.trim();
+  const prompts = scriptSessions(r, ["noop"]);
+  expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain(REASON);
+  expect(await r.github.sha(BRANCH)).toBe(local);
+ }, 60_000);
+
+ test("a session that dies puts the report back, so the next resume still reaches a worker", async () => {
+  const { r, note } = await blockedOnFixPass();
+  const text = readFileSync(note, "utf8");
+  scriptSessions(r, ["die"]);
+  const reviewsBefore = r.calls.length;
+  expect((await runNode("20", r.ctx)).status).toBe("failed");
+  expect(readFileSync(note, "utf8")).toBe(text);
+  expect(r.calls).toHaveLength(reviewsBefore);
+  reclaim(r);
+  const prompts = scriptSessions(r, ["commit"]);
+  expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+  expect(prompts[0]).toContain(REASON);
+ }, 60_000);
+
+ test("a worker that is still blocked parks the node again", async () => {
+  const { r, note } = await blockedOnFixPass();
+  scriptSessions(r, ["ruling-security"]);
+  const outcome = await runNode("20", r.ctx);
+  expect(outcome.status).toBe("parked");
+  expect(outcome.detail).toContain(REASON);
+  expect(existsSync(note)).toBe(true);
+ }, 60_000);
+
+ test("the report does not stop the worktree from following a PR head that moved", async () => {
+  const { r, worktree } = await blockedOnFixPass();
+  const clone = join(r.dir, "outside");
+  expect((await git(["clone", "-q", "--branch", BRANCH, r.origin, clone], r.dir)).code).toBe(0);
+  writeFileSync(join(clone, "principal.txt"), "from outside\n");
+  await git(["add", "principal.txt"], clone);
+  await git(["commit", "-q", "-m", "chore: principal push"], clone);
+  expect((await git(["push", "-q", "origin", `HEAD:refs/heads/${BRANCH}`], clone)).code).toBe(0);
+  const prompts = scriptSessions(r, ["commit"]);
+  expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+  expect(prompts).toHaveLength(1);
+  expect(existsSync(join(worktree, "principal.txt"))).toBe(true);
+ }, 60_000);
+});
