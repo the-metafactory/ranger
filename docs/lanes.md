@@ -43,7 +43,7 @@ This applies to adoption and to the tests after a worker pass. No worker session
 
 `ranger resume-node <id>` puts a parked or failed node back in motion. Its row returns to `claimed`, and a detached `run-node` resumes it. The implement lane resumes from its PR. Use `--map owner/name#root` when the id is ambiguous.
 
-When a worker parked the node on a blocked report after its PR was open, the resume starts a worker before any test or review. That worker gets the report, the node body with its `## Rulings`, and the principal's comments on the PR. It commits the change the answer asks for, commits nothing when the answer accepts the branch as it stands, or reports the block again (ranger issue #690). If the session fails, the report stays for the next resume.
+When a worker parked the node on a blocked report after its PR was open, the resume starts a worker before any test or review. That worker gets the report, the node body with its `## Rulings`, and the principal's comments on the PR. It commits the change the answer asks for, commits nothing when the answer accepts the branch as it stands, or reports the block again (ranger issue #690). The journal keeps the report until a session has answered it, so a session that fails or is killed leaves it for the next resume.
 
 `ranger resume-node <id> --when-free` resumes at once when the node's lane is free and no other resume waits in that lane. Otherwise, it adds a lasting first-in, first-out entry to the queue. Research resumes, and resumes that only close a node, start at once.
 

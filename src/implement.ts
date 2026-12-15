@@ -85,7 +85,7 @@ import { FencedError, type EventKind, type ImplementPhase, type Journal } from "
 import { assembleImplementPrompt } from "./prompt.ts";
 import { ablationSection, branchAblationReport } from "./ablation.ts";
 import { branchMessages, defaultsFromBody, defaultsFromMessages, defaultsSection } from "./defaults.ts";
-import { blockerNoteBranch, changesBesideReport, discardBlockedReport, leftBlockedReport, parseBlockedReport, readBlockedReport, restoreBlockedReport, type BlockedReport } from "./blocked-report.ts";
+import { blockerNoteBranch, changesBesideReport, discardBlockedReport, leftBlockedReport, parseBlockedReport, readBlockedReport, type BlockedReport } from "./blocked-report.ts";
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
 import {
@@ -1873,7 +1873,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   await prepareWorktree(ctx, { at: "pr-head", prNumber: open.iid, prHead: live.headSha });
   baseMerges = Math.max(baseMerges, await landedBaseMerges(worktree, recordedBaseMerges(await github.listComments(repo, open.iid, token), botIdentity), live.headSha));
   const cap = capNow();
-  const report = await leftBlockedReport(worktree);
+  const report = await unansweredBlock(ctx);
   if (report !== null) {
    const rulings = principalRulings(await github.listComments(repo, open.iid, token), principalLoginForRepo(config, repo));
    const answered = await answerBlock(ctx, testCommand, { report, rulings });
@@ -2985,22 +2985,29 @@ function nothingCommitted(spec: WorkerPassSpec): string {
  }
 }
 
+const unansweredBlockKey = (ctx: ImplementContext) => `unanswered-block:${ctx.map.repo}#${ctx.node.ref.id}`;
+
+async function unansweredBlock(ctx: ImplementContext): Promise<string | null> {
+ const left = await leftBlockedReport(ctx.worktree);
+ if (left !== null) return left;
+ const recorded = ctx.journal.getHealth(unansweredBlockKey(ctx));
+ return recorded === "" ? null : recorded;
+}
+
 async function answerBlock(ctx: ImplementContext, testCommand: string, block: { report: string; rulings: string[] }): Promise<PassResult> {
  const { worktree, journal, map } = ctx;
  const red = await headSha(worktree);
  journal.recordEvent("reviewed", {
   nodeId: ctx.node.ref.id,
   repo: map.repo,
-  detail: `the worktree at ${red.slice(0, 8)} holds the blocked report of an earlier session: a worker answers it before any test or review`,
+  detail: `the worktree at ${red.slice(0, 8)} has an unanswered blocked report from an earlier session: a worker answers it before any test or review`,
  });
- try {
-  const pass = await workerPass(ctx, testCommand, { kind: "block-answer", red, ...block });
-  if (pass.failure !== undefined) restoreBlockedReport(worktree, block.report);
-  return pass;
- } catch (error) {
-  if (!(error instanceof FencedError)) restoreBlockedReport(worktree, block.report);
-  throw error;
- }
+ journal.setHealth(unansweredBlockKey(ctx), block.report);
+ const pass = await workerPass(ctx, testCommand, { kind: "block-answer", red, ...block });
+ if (pass.failure !== undefined) return pass;
+ journal.assertGeneration(ctx.node.ref.id, map.repo, ctx.generation, "record the block as answered");
+ journal.setHealth(unansweredBlockKey(ctx), "");
+ return pass;
 }
 
 /**

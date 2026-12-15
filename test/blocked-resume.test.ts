@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCmd } from "../src/exec.ts";
+import { FencedError } from "../src/journal.ts";
+import { principalLoginForRepo } from "../src/config.ts";
 import { runNode } from "../src/worker.ts";
 import { GIT_ENV } from "./support.ts";
 import { implementWorker, restoreEnv, rig, type Rig } from "./implement-rig.ts";
@@ -10,7 +12,9 @@ const REPO = "acme/widgets";
 const BRANCH = "node/20-add-the-feature-module";
 const REASON = "The node does not say who may read the export.";
 
-type Session = "build" | "ruling-security" | "commit" | "noop" | "die";
+const NODE_RULING = "- 2026-12-14 (alice): the owner reads the export.";
+
+type Session = "build" | "ruling-security" | "commit" | "noop" | "die" | "fenced";
 
 function reclaim(r: Rig): void {
  r.journal.updateWorker("20", REPO, { status: "claimed", startedAt: null, pid: null });
@@ -23,6 +27,7 @@ function scriptSessions(r: Rig, script: Session[]): string[] {
   prompts.push(prompt);
   const session = script.shift();
   if (session === undefined) throw new Error("no worker session expected");
+  if (session === "fenced") throw new FencedError("superseded");
   if (session === "die") return { code: 1, stdout: "", stderr: "session lost" };
   if (session !== "commit") return runCmd(implementWorker, [session, prompt], opts);
   writeFileSync(join(opts.cwd ?? "", "src", "ruled.ts"), "export const ruled = true;\n");
@@ -40,7 +45,7 @@ describe("a resume on an open PR whose worker left a blocked report (ranger issu
  });
 
  const blockedOnFixPass = async (blockers = [1, 0]) => {
-  const r = await rig({ blockers });
+  const r = await rig({ blockers, body: () => `## Task\n\nAdd src/feature.ts and its test.\n\n## Rulings\n\n${NODE_RULING}` });
   cleanup.push(r.dir);
   scriptSessions(r, ["build", "ruling-security"]);
   const parked = await runNode("20", r.ctx);
@@ -83,18 +88,38 @@ describe("a resume on an open PR whose worker left a blocked report (ranger issu
   expect(await r.github.sha(BRANCH)).toBe(local);
  }, 60_000);
 
- test("a session that dies puts the report back, so the next resume still reaches a worker", async () => {
-  const { r, note } = await blockedOnFixPass();
-  const text = readFileSync(note, "utf8");
-  scriptSessions(r, ["die"]);
-  const reviewsBefore = r.calls.length;
-  expect((await runNode("20", r.ctx)).status).toBe("failed");
-  expect(readFileSync(note, "utf8")).toBe(text);
-  expect(r.calls).toHaveLength(reviewsBefore);
-  reclaim(r);
+ for (const end of ["die", "fenced"] as const) {
+  test(`a session that ends without an answer (${end}) leaves the block for the next resume`, async () => {
+   const { r, note } = await blockedOnFixPass();
+   scriptSessions(r, [end]);
+   const reviewsBefore = r.calls.length;
+   const ended = await runNode("20", r.ctx).then((o) => o.status, (error: unknown) => String(error));
+   expect(ended).not.toBe("awaiting-merge");
+   expect(existsSync(note)).toBe(false);
+   expect(r.calls).toHaveLength(reviewsBefore);
+   reclaim(r);
+   const prompts = scriptSessions(r, ["commit"]);
+   expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+   expect(prompts).toHaveLength(1);
+   expect(prompts[0]).toContain(REASON);
+   reclaim(r);
+   const later = scriptSessions(r, []);
+   expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+   expect(later).toHaveLength(0);
+  }, 60_000);
+ }
+
+ test("the worker gets the node's rulings and the principal's PR comments, and no one else's", async () => {
+  const { r } = await blockedOnFixPass();
+  const principal = principalLoginForRepo(r.ctx.config, REPO) ?? "";
+  const comments = r.github.comments.get(1) ?? [];
+  comments.push({ id: comments.length + 1, author: principal, body: "Ruling: only the owner may read it." });
+  comments.push({ id: comments.length + 1, author: "drive-by", body: "Ruling: everyone may read it." });
   const prompts = scriptSessions(r, ["commit"]);
   expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
-  expect(prompts[0]).toContain(REASON);
+  expect(prompts[0]).toContain(NODE_RULING);
+  expect(prompts[0]).toContain("Ruling: only the owner may read it.");
+  expect(prompts[0]).not.toContain("everyone may read it");
  }, 60_000);
 
  test("a worker that is still blocked parks the node again", async () => {
@@ -120,17 +145,17 @@ describe("a resume on an open PR whose worker left a blocked report (ranger issu
   expect(existsSync(join(worktree, "principal.txt"))).toBe(true);
  }, 60_000);
 
-	test("a report committed on the branch is not one a session left: no worker runs for it", async () => {
-		const r = await rig({});
-		cleanup.push(r.dir);
-		expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
-		const worktree = r.journal.getWorker("20", REPO)?.worktree ?? "";
-		writeFileSync(join(worktree, ".ranger-blocked.md"), "# committed by mistake\n");
-		await git(["add", ".ranger-blocked.md"], worktree);
-		expect((await git(["commit", "-q", "-m", "docs: a note"], worktree)).code).toBe(0);
-		const prompts = scriptSessions(r, []);
-		reclaim(r);
-		expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
-		expect(prompts).toHaveLength(0);
-	}, 60_000);
+ test("a report committed on the branch is not one a session left: no worker runs for it", async () => {
+  const r = await rig({});
+  cleanup.push(r.dir);
+  expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
+  const worktree = r.journal.getWorker("20", REPO)?.worktree ?? "";
+  writeFileSync(join(worktree, ".ranger-blocked.md"), "# committed by mistake\n");
+  await git(["add", ".ranger-blocked.md"], worktree);
+  expect((await git(["commit", "-q", "-m", "docs: a note"], worktree)).code).toBe(0);
+  const prompts = scriptSessions(r, []);
+  reclaim(r);
+  expect(await runNode("20", r.ctx)).toMatchObject({ status: "awaiting-merge" });
+  expect(prompts).toHaveLength(0);
+ }, 60_000);
 });

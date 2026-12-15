@@ -16,7 +16,7 @@
  * and folded to one line before it reaches the journal or a card.
  */
 
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { dirtyFiles, GitSafetyError, safeGit } from "./git-ops.ts";
 import { BLOCKED_REPORT_FILE } from "./outcomes.ts";
@@ -150,12 +150,6 @@ export async function leftBlockedReport(worktree: string): Promise<string | null
  const tracked = await safeGit(["ls-files", "--", BLOCKED_REPORT_FILE], { cwd: worktree, timeoutMs: 10_000 });
  if (tracked.code !== 0) throw new GitSafetyError(`cannot tell whether ${BLOCKED_REPORT_FILE} is committed in ${worktree}: ${tracked.stderr.trim()}`);
  return tracked.stdout.trim().length === 0 ? text : null;
-}
-
-/** Put a report back that a session took and did not answer; one the session wrote itself stays. */
-export function restoreBlockedReport(worktree: string, text: string): void {
- const path = join(worktree, BLOCKED_REPORT_FILE);
- if (!existsSync(path)) writeFileSync(path, text, { flag: "wx" });
 }
 
 /** Uncommitted or untracked files in `worktree`, leaving out an untracked blocked report. */
