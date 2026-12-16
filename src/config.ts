@@ -9,7 +9,7 @@ import { parseForgeRef, repoIdentity, validReadTokenPrefix } from "./forge-ref.t
 import { workerEnvPasses } from "./untrusted-env.ts";
 import { HOST_PATTERN, HOST_SESSIONS } from "./remote-job.ts";
 import { DEFAULT_SAGE_LENS_TIMEOUT_SEC, SAGE_REVIEW_WAIT_MS } from "./sage-timeout.ts";
-import { SUBSTRATE_NAMES } from "./store/schema.ts";
+import { REVIEW_SUBSTRATE_NAMES, SUBSTRATE_NAMES } from "./store/schema.ts";
 import { GitHubApiBaseUrlSchema } from "./github-api-base.ts";
 export { REPO_PATTERN } from "./forge-ref.ts";
 
@@ -411,6 +411,14 @@ const ClaudeSubstrateSchema = z.object({
  session: ClaudeSessionSchema.optional(),
 });
 
+const AntigravitySubstrateSchema = z.object({
+ reachable: z.string().url().optional(),
+ model: z.string().regex(/^gemini-[A-Za-z0-9._-]+$/, "a Gemini model slug from `agy models`").default("gemini-4-carbon-high"),
+ readDirs: z.array(z.string().min(1).refine(p => isAbsolute(expandHome(p)), "an absolute path (or ~/…)")).default([]).describe(
+  "Folders a session may read besides its own, such as the real folder behind symlinked skills.",
+ ),
+});
+
 export const SubstratesSchema = z.object({
  /** 5-hour reserve at window start: eligible below this, rising toward 100% at reset (default 70). */
  fiveHourMaxUsedPct: z.number().min(0).max(100).default(70),
@@ -421,11 +429,15 @@ export const SubstratesSchema = z.object({
  /** Codex reading max age, minutes (default 5). */
  codexReadMaxAgeMin: z.number().int().positive().default(5),
  builds: z.array(z.enum(SUBSTRATE_NAMES)).min(1).optional().describe(
-  "Substrates node builds and fix passes may run on (absent: all three). Without pi, a build with no eligible Claude or Codex quota waits for it instead of falling back to Pi. A job's own substrates list still runs Pi.",
+  "Substrates node builds and fix passes may run on (absent: claude, codex and pi; antigravity only when listed). Without pi, a build with no eligible Claude or Codex quota waits for it instead of falling back to Pi. A job's own substrates list still runs Pi.",
+ ),
+ reviews: z.array(z.enum(REVIEW_SUBSTRATE_NAMES)).min(1).optional().describe(
+  "Substrates Sage reviews may run on (absent: claude and codex). antigravity needs a Sage release that has it.",
  ),
  claude: ClaudeSubstrateSchema.default({}),
  /** Codex substrate configuration: the model and reasoning effort a worker runs. */
  codex: CodexSubstrateSchema.default({}),
+ antigravity: AntigravitySubstrateSchema.default({}),
  /** Pi substrate configuration. */
  pi: PiSubstrateSchema.default({}),
 });
@@ -504,7 +516,7 @@ const StudioJobSchema = z.object({
  dailyRuns: z.object({ local: z.number().int().nonnegative(), cloud: z.number().int().nonnegative() }),
 });
 
-const JobSchema = z.object({
+export const JobSchema = z.object({
  reachable: z.string().url().optional(),
  studio: StudioJobSchema.optional(),
  /** The name `ranger job enqueue` takes and the run ledger reports as `ran.ref`. */
@@ -545,6 +557,7 @@ const JobSchema = z.object({
  }).strict().optional(),
 })
  .refine(job => job.pi === undefined || (job.substrates.length === 1 && job.substrates[0] === "pi"), { message: "a job that pins a pi model runs on pi only: substrates must be [pi]", path: ["substrates"] })
+ .refine(job => job.host === undefined || !job.substrates.includes("antigravity"), { message: "a job on another host cannot run on antigravity", path: ["substrates"] })
  .refine(job => job.hostSession === undefined || job.host !== undefined, { message: "hostSession needs a host", path: ["hostSession"] });
 
 const RangerConfigSchema = z.object({
@@ -560,7 +573,7 @@ const RangerConfigSchema = z.object({
  intake: IntakeSchema.default({}),
  substrates: SubstratesSchema.default({}),
  selection: z.object({
-  substrates: z.array(z.enum(SUBSTRATE_NAMES)),
+  substrates: z.array(z.enum(["claude", "codex", "pi"])),
  }).strict().optional(),
  serve: ServeSchema.optional(),
  bus: BusSchema.optional(),

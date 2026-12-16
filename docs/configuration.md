@@ -30,12 +30,31 @@ Ranger passes the chosen path, made absolute, to every ranger process it starts,
 | `workers` | Spawn cap, lane slots, job slots, wall clock, attempts, dead-man threshold, review rounds, the per-lens Sage timeout, base drift, CI grace, host load, and probe requeues. |
 | `auth` | `readOnlyTokens` and `writeTokens` name environment variables by repo prefix. The longest prefix wins. `sageApp` optionally configures a dedicated GitHub App for review. |
 | `budget` | GitHub GraphQL floor, the cooldown after a secondary rate limit, and the frontier's maximum age. |
-| `substrates` | Quota thresholds and the Claude, Codex, and Pi worker models. |
+| `substrates` | Quota thresholds, the substrates `builds` and `reviews` may use, and the Claude, Codex, Antigravity, and Pi worker models. See [Antigravity](#antigravity). |
 | `ratify`, `intake` | Proposal reads per tick, and the intake drafter's model. See [the walk](walk.md) and [observation intake](intake.md). |
 | `serve` | The dashboard's `port` (default 7311, bound to 127.0.0.1), `refreshSec`, and `extraMaps`, which the dashboard shows and nothing else reads. See [the dashboard](serve.md). |
 | `jobs` | Scheduled jobs. See [scheduled jobs](jobs.md). |
 | `bus` | The tick run ledger. See [Tick run ledger](#tick-run-ledger). |
 | `checkReporter`, `prHeadSubmitter` | The ci-test check reporter (node #351) and PR head submitter. See [the remote-test bus](remote-test-bus.md). |
+
+## Antigravity
+
+Antigravity (`agy`) is opt-in. Ranger calls it only where you list it:
+
+```yaml
+substrates:
+  builds: [claude, codex, antigravity]
+  reviews: [claude, codex, antigravity]
+  antigravity:
+    model: gemini-4-carbon-high
+    readDirs: []
+```
+
+- **Setup.** Sign in once with `agy` on the machine that runs ranger. Reviews also need a Sage release with `--substrate antigravity`; Sage 0.5.0 does not have it.
+- **Quota.** Ranger reads the 5-hour and weekly Gemini limits from `agy usage --json`, which spends no tokens. Only Gemini models are accepted, so a review on Antigravity is never Claude reviewing Claude.
+- **Permissions.** A worker runs in `agy`'s sandbox with `--mode auto`. It may write its worktree and the repository's `.git` directory, but not `.git/hooks` or `.git/config`.
+- **Symlinked skills.** `agy` refuses to read a skill whose symlink leads outside `~/.gemini` and `~/.soma`, and a refused read can end the whole turn. List the real folder in `readDirs`. A turn that ends without a response counts as failed.
+- **Jobs.** A job runs on Antigravity when its own `substrates` lists it. A job with a `host` cannot.
 
 ## Credentials
 

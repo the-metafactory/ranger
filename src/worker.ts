@@ -384,7 +384,7 @@ const failingRead = (): Promise<QuotaReading> =>
  */
 function resolveReaders(ctx: RunNodeContext): SubstrateReaders | undefined {
  if (ctx.substrateReaders !== undefined) return ctx.substrateReaders;
- return injected(ctx) ? { claude: failingRead, codex: failingRead } : undefined;
+ return injected(ctx) ? { claude: failingRead, codex: failingRead, antigravity: failingRead } : undefined;
 }
 
 /**

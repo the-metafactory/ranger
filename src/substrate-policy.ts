@@ -8,19 +8,25 @@ import type { RangerConfig } from "./config.ts";
 import type { SubstrateReading } from "./journal.ts";
 import type { SubstrateName } from "./store/schema.ts";
 
-export const STRONG_SUBSTRATES: SubstrateName[] = ["claude", "codex"];
+export const STRONG_SUBSTRATES: ("claude" | "codex")[] = ["claude", "codex"];
 
 /** Substrates with a reading to share builds by: the strong two, and Pi by its OpenRouter key's monthly allowance. */
-export const QUOTA_SUBSTRATES: SubstrateName[] = [...STRONG_SUBSTRATES, "pi"];
+export const QUOTA_SUBSTRATES: SubstrateName[] = [...STRONG_SUBSTRATES, "antigravity", "pi"];
 
 /** Max age of a Pi credit reading, minutes. */
 export const PI_CREDIT_MAX_AGE_MIN = 10;
 
-export type SubstrateConfig = Omit<RangerConfig["substrates"], "claude" | "pi" | "codex">;
+export const ANTIGRAVITY_READ_MAX_AGE_MIN = 5;
 
-/** The quota substrates `substrates.builds` lets a build run on; all of them when unset. */
+export type SubstrateConfig = Omit<RangerConfig["substrates"], "claude" | "pi" | "codex" | "antigravity">;
+
+/** The quota substrates `substrates.builds` lets a build run on; all but Antigravity, which is opt-in, when unset. */
 export function buildSubstrates(config: SubstrateConfig): SubstrateName[] {
- return QUOTA_SUBSTRATES.filter((name) => config.builds?.includes(name) ?? true);
+ return QUOTA_SUBSTRATES.filter((name) => config.builds?.includes(name) ?? name !== "antigravity");
+}
+
+export function reviewSubstrates(config: SubstrateConfig): SubstrateName[] {
+ return config.reviews ?? STRONG_SUBSTRATES;
 }
 
 export interface SelectionInput {
@@ -57,6 +63,7 @@ export function effectiveThreshold(
 
 export function maxReadingAgeMs(name: SubstrateName, config: SubstrateConfig): number {
  if (name === "pi") return PI_CREDIT_MAX_AGE_MIN * 60_000;
+ if (name === "antigravity") return ANTIGRAVITY_READ_MAX_AGE_MIN * 60_000;
  return (name === "claude" ? config.claudeProbeMaxAgeMin : config.codexReadMaxAgeMin) * 60_000;
 }
 
@@ -143,7 +150,7 @@ export function selectForBuild(input: SelectionInput): SubstrateName | null {
 }
 
 export function selectForReview(input: SelectionInput, authorSubstrate: SubstrateName): SubstrateName | null {
- const eligible = eligibleStrong(input);
+ const eligible = eligibleAmong(reviewSubstrates(input.config), input);
  return eligible.find((e) => e.name !== authorSubstrate)?.name ?? eligible.find((e) => e.name === authorSubstrate)?.name ?? null;
 }
 
@@ -151,7 +158,7 @@ export function selectForReview(input: SelectionInput, authorSubstrate: Substrat
 export function describeReadings(readings: SubstrateReading[], now: Date, config: SubstrateConfig): string {
  const parts = QUOTA_SUBSTRATES.flatMap((name) => {
   const r = readings.find((x) => x.substrate === name);
-  if (r === undefined) return name === "pi" ? [] : [`${name} unread`];
+  if (r === undefined) return name === "pi" || name === "antigravity" ? [] : [`${name} unread`];
   const age = readingAgeMin(r, now);
   const windows = (["five_hour", "seven_day"] as const).flatMap((window) => {
    const used = window === "five_hour" ? r.fiveHourUsedPct : r.sevenDayUsedPct;

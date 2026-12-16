@@ -1044,7 +1044,7 @@ async function runHeldAction(
   }
  } else {
   const substrate = sessionSubstrate(body.substrate);
-  if (substrate === null) return refusal(400, "substrate must be claude, codex or pi");
+  if (substrate === null) return refusal(400, "substrate must be claude, codex, antigravity or pi");
   if (!entry.actions.session.offered) return refusal(409, entry.actions.session.why);
   const cwd = entry.actions.session.cwd;
   if (!deps.exists(cwd)) return refusal(409, `${cwd} no longer exists`);

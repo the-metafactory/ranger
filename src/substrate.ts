@@ -47,6 +47,7 @@ export interface SubstrateReaders {
  codex?: () => Promise<QuotaReading>;
  claude?: () => Promise<QuotaReading>;
  pi?: () => Promise<QuotaReading>;
+ antigravity?: () => Promise<QuotaReading>;
 }
 
 const OpenRouterKeySchema = z.object({
@@ -251,6 +252,55 @@ export function readCodexQuota(opts: { timeoutMs?: number } = {}): Promise<Quota
   send({ jsonrpc: "2.0", method: "initialized", params: {} });
   send({ jsonrpc: "2.0", id: CODEX_RATE_LIMITS_ID, method: "account/rateLimits/read", params: {} });
  });
+}
+
+const AntigravityUsageSchema = z.object({
+ command: z.object({
+  data: z.object({
+   groups: z.array(z.object({
+    buckets: z.array(z.object({
+     id: z.string(),
+     remaining_fraction: z.number().min(0).max(1).default(0),
+     reset_time: z.string().datetime({ offset: true }).optional(),
+    })),
+   })),
+  }),
+ }),
+});
+
+const ANTIGRAVITY_WINDOWS = [["five_hour", "gemini-5h"], ["seven_day", "gemini-weekly"]] as const;
+
+export function parseAntigravityQuota(usage: unknown, now = new Date()): QuotaReading {
+ const buckets = AntigravityUsageSchema.parse(usage).command.data.groups.flatMap((group) => group.buckets);
+ const windows = ANTIGRAVITY_WINDOWS.map(([kind, id]): QuotaWindow => {
+  const bucket = buckets.find((candidate) => candidate.id === id);
+  if (bucket === undefined) throw new Error(`agy usage reports no ${id} limit`);
+  return {
+   kind,
+   usedPct: Math.round((1 - bucket.remaining_fraction) * 100),
+   ...(bucket.reset_time === undefined ? {} : { resetsAt: Math.floor(Date.parse(bucket.reset_time) / 1000) }),
+  };
+ });
+ const spent = buckets.filter((bucket) => ANTIGRAVITY_WINDOWS.some(([, id]) => id === bucket.id) && bucket.remaining_fraction === 0);
+ const resets = spent.flatMap((bucket) => bucket.reset_time === undefined ? [] : [Math.floor(Date.parse(bucket.reset_time) / 1000)]);
+ return {
+  substrate: "antigravity",
+  readAt: now,
+  windows,
+  capped: spent.length > 0,
+  cappedUntil: resets.length === 0 ? null : Math.max(...resets),
+ };
+}
+
+export async function readAntigravityQuota(opts: { timeoutMs?: number } = {}): Promise<QuotaReading> {
+ const scratch = mkdtempSync(join(tmpdir(), "ranger-agy-"));
+ try {
+  const result = await runCmd("agy", ["usage", "--json"], { cwd: scratch, env: workerHostEnv(), timeoutMs: opts.timeoutMs ?? 30_000 });
+  if (result.code !== 0) throw new Error(`agy usage failed (exit ${result.code}): ${(result.stderr || result.stdout).trim().slice(-300)}`);
+  return parseAntigravityQuota(JSON.parse(result.stdout));
+ } finally {
+  rmSync(scratch, { recursive: true, force: true });
+ }
 }
 
 // ---- Claude quota parser ----
@@ -499,12 +549,24 @@ export function workerModelFor(substrate: SubstrateName, config: RangerConfig): 
    return { model: config.substrates.codex.model, reasoningEffort: config.substrates.codex.reasoningEffort };
   case "pi":
    return { model: config.substrates.pi.model };
+  case "antigravity":
+   return { model: config.substrates.antigravity.model };
  }
 }
 
 /** "gpt-6.1-sol, high": a worker model as the journal names it. */
 export function describeWorkerModel(model: WorkerModel): string {
  return model.reasoningEffort === undefined ? model.model : `${model.model}, ${model.reasoningEffort}`;
+}
+
+function antigravitySettings(readDirs: string[], gitDir: string | undefined): string[] {
+ if (readDirs.length === 0 && gitDir === undefined) return [];
+ const git = gitDir === undefined ? { allow: [], deny: [] } : {
+  allow: ["read_file(.git)", `write_file(${gitDir})`],
+  deny: [`write_file(${join(gitDir, "hooks")})`, `write_file(${join(gitDir, "config")})`],
+ };
+ const allow = [...git.allow, ...readDirs.map((dir) => `read_file(${expandHome(dir)})`)];
+ return ["--settings", JSON.stringify({ permissions: { allow, deny: git.deny } })];
 }
 
 export function codexModelArgs(config: Pick<RangerConfig, "substrates">): string[] {
@@ -558,6 +620,13 @@ export function workerCommandFor(
    ];
   case "pi":
    return ["pi", "-p", "--provider", config.substrates.pi.provider, "--model", config.substrates.pi.model];
+  case "antigravity":
+   return [
+    "agy", "--output-format", "stream-json", "--sandbox", "--mode", "auto",
+    ...antigravitySettings(config.substrates.antigravity.readDirs, opts.writableGitDir),
+    "--model", config.substrates.antigravity.model,
+    "-p",
+   ];
  }
 }
 
@@ -602,6 +671,50 @@ const CLAUDE_STREAM_OUTPUT: WorkerOutput = {
  },
 };
 
+const AntigravityResultSchema = z.object({
+ event: z.literal("result"),
+ result: z.object({
+  status: z.string(),
+  response: z.string().default(""),
+  error: z.string().optional(),
+  finished_reason: z.string().optional(),
+  denied_actions: z.array(z.object({ action: z.string() }).passthrough()).nullish(),
+ }),
+});
+
+const ANTIGRAVITY_STREAM_OUTPUT: WorkerOutput = {
+ runOptions: { keepStdoutLine: (line) => line.includes('"event":"result"') },
+ read(raw) {
+  const final = raw.stdout.split("\n").flatMap((line) => {
+   const record = AntigravityResultSchema.safeParse(tryParseJson(line));
+   return record.success ? [record.data.result] : [];
+  }).at(-1);
+  const refused = (final?.denied_actions ?? []).map((denied) => denied.action);
+  const rejected = final === undefined
+   ? "no final result"
+   : final.status !== "SUCCESS" || final.finished_reason !== undefined
+    ? final.error ?? final.finished_reason ?? final.status
+    : final.response.trim() === ""
+     ? `it ended without a response${refused.length === 0 ? "" : ` after a refused ${refused.join(", ")}`}`
+     : null;
+  const stdout = [
+   final?.response ?? raw.stdoutTail ?? raw.stdout,
+   ...(refused.length === 0 ? [] : [`Antigravity refused: ${refused.join(", ")}`]),
+  ].join("\n");
+  if (rejected === null) return { result: { ...raw, stdout } };
+  const evidence = `Antigravity did not finish: ${rejected}`;
+  return {
+   result: {
+    ...raw,
+    stdout,
+    stderr: [raw.stderr, evidence].filter((text) => text !== "").join("\n"),
+    code: raw.code === 0 ? 1 : raw.code,
+    ...(raw.code === 0 ? { outcome: { kind: "unknown" as const, operation: "model-protocol", evidence, action: "inspect the worker log before resuming" } } : {}),
+   },
+  };
+ },
+};
+
 /** A node worker's command: the only caller that takes `substrates.claude.session`, so a job never inherits a workers' skill set. The map's own session wins over it. */
 export function nodeWorkerCommandFor(substrate: SubstrateName, config: RangerConfig, writableGitDir: string, mapSession?: ClaudeSession): string[] {
  const claudeSession = mapSession ?? config.substrates.claude.session;
@@ -610,6 +723,7 @@ export function nodeWorkerCommandFor(substrate: SubstrateName, config: RangerCon
 
 /** The output reader for a substrate; an unlabelled run is plain text. */
 export function workerOutputFor(substrate: SubstrateName | undefined): WorkerOutput {
+ if (substrate === "antigravity") return ANTIGRAVITY_STREAM_OUTPUT;
  return substrate === "claude" ? CLAUDE_STREAM_OUTPUT : PLAIN_OUTPUT;
 }
 
@@ -619,6 +733,10 @@ function readerFor(substrate: SubstrateName, readers: SubstrateReaders | undefin
  if (substrate === "pi") {
   if (readers !== undefined) return readers.pi ?? (() => Promise.reject(new Error("no Pi credit reader injected")));
   return () => readOpenRouterCredit(process.env.OPENROUTER_API_KEY);
+ }
+ if (substrate === "antigravity") {
+  if (readers !== undefined) return readers.antigravity ?? (() => Promise.reject(new Error("no Antigravity quota reader injected")));
+  return () => readAntigravityQuota();
  }
  return substrate === "codex"
   ? (readers?.codex ?? (() => readCodexQuota()))

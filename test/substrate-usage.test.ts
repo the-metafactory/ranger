@@ -462,6 +462,6 @@ describe("the panel: sessions", () => {
    now: NOW,
    substrates,
   });
-  expect(state.substrates.map((s) => s.substrate)).toEqual(["claude", "codex", "pi"]);
+  expect(state.substrates.map((s) => s.substrate)).toEqual(["claude", "codex", "antigravity", "pi"]);
  });
 });

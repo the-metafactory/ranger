@@ -45,7 +45,7 @@ function lensFailureMessage(commitId: string, lenses: SageLensFailure["lenses"],
 
 const FAILED_LENS_SECTION = /^### (.+) — DID NOT RUN\n([\s\S]*?)(?=^### |^---\s*$|(?![\s\S]))/gm;
 const LENS_RUNTIME_RATIONALE = /^- \*\*\[important\]\*\* `\(lens (?:output|runtime)\):0` — \*\*[^\n]+\*\*\n {2}([^\n]+)/m;
-const LENS_EXECUTION_FAILURE = /^(?:codex|claude|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/;
+const LENS_EXECUTION_FAILURE = /^(?:codex|claude|antigravity|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/;
 const FINDINGS_SUMMARY_PREFIX = /^\d+ finding\(s\): \d+ (?:blocker|important|suggestion|nit)(?:, \d+ (?:blocker|important|suggestion|nit))*; $/;
 
 function incompleteLensFailure(verdict: ReviewVerdict): SageLensFailure | null {

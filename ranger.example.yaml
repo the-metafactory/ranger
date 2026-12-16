@@ -227,8 +227,10 @@ substrates:
   # Substrates implement sessions and fix passes may run on. Leave out pi and a
   # build with no eligible Claude or Codex quota waits (row failed, resume
   # queued) instead of falling back to Pi. A job's own substrates list still runs Pi.
-  # Absent: all three.
+  # Absent: claude, codex and pi. antigravity builds only when listed.
   # builds: [claude, codex]
+  # Substrates Sage reviews may run on. Absent: claude and codex.
+  # reviews: [claude, codex]
   # Claude probe reading max age, minutes. A stale reading triggers a haiku probe.
   claudeProbeMaxAgeMin: 15
   # Codex reading max age, minutes. A stale reading triggers an app-server read.
@@ -246,6 +248,11 @@ substrates:
   codex:
     model: gpt-6.1-sol          # a plain model name: [A-Za-z0-9._-]
     reasoningEffort: high       # low | medium | high
+  # Antigravity worker model, a Gemini slug from `agy models`. Used only when
+  # builds, reviews or a job lists antigravity (docs/configuration.md).
+  antigravity:
+    model: gemini-4-carbon-high
+    readDirs: []              # folders a session may also read, e.g. the real folder behind symlinked skills
   # Pi substrate configuration.
   pi:
     provider: spark

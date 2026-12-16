@@ -89,7 +89,7 @@ export interface WorkerRow {
  verdictSha: string | null;
  verdictBlockers: number | null;
  mergeMessageId: string | null;
- /** The substrate the worker ran on (claude | codex | pi). */
+ /** The substrate the worker ran on (claude | codex | antigravity | pi). */
  substrate: SubstrateName | null;
  /** The proposal comment `close --propose` posted (node #246, D8); null when unknown. */
  proposalCommentId: string | null;

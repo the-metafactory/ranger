@@ -97,7 +97,7 @@ import {
  type SubstrateName,
  type SubstrateReaders,
 } from "./substrate.ts";
-import { selectForReview } from "./substrate-policy.ts";
+import { reviewSubstrates, selectForReview } from "./substrate-policy.ts";
 import { failedSessionOutcome, recordSession, type SessionOutcome } from "./substrate-usage.ts";
 import { commitAuthorFor, workerEnv } from "./worker-env.ts";
 import { recordedRebaseFrom } from "./worktree-head.ts";
@@ -2899,6 +2899,12 @@ interface PassResult {
  refusedRuling?: string;
 }
 
+const REVIEWER_LABELS: Record<SubstrateName, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", pi: "Pi" };
+
+function reviewQuotaNames(config: RangerConfig): string {
+ return reviewSubstrates(config.substrates).map((name) => REVIEWER_LABELS[name]).join(" or ");
+}
+
 async function selectReviewSubstrate(
  ctx: ImplementContext,
  headSha: string,
@@ -2909,10 +2915,11 @@ async function selectReviewSubstrate(
   excluded: ctx.excludedSubstrates ?? new Set<SubstrateName>(),
   readers: ctx.substrateReaders,
   pick: (input) => selectForReview(input, author),
+  refresh: reviewSubstrates(ctx.config.substrates),
  });
  if (substrate === null) {
   ctx.journal.updateWorker(ctx.node.ref.id, ctx.map.repo, { phase: "awaiting-review" });
-  throw new ParkSignal(`Review waiting for Claude or Codex quota; Pi cannot run reviews (${chosenOn})`);
+  throw new ParkSignal(`Review waiting for ${reviewQuotaNames(ctx.config)} quota; Pi cannot run reviews (${chosenOn})`);
  }
  return { substrate, chosenOn: ` on ${substrate} (head by ${author}; ${chosenOn})` };
 }

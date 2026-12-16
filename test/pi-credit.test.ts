@@ -81,9 +81,9 @@ describe("Pi in the build share", () => {
    reading("pi", { sevenDayUsedPct: 50 }),
   ];
   expect(readings.map((r) => isEligible(r, CONFIG, NOW)?.headroom)).toEqual([10, 20, 30]);
-  const recentBuilds = { claude: 0, codex: 0, pi: 0 };
+  const recentBuilds = { claude: 0, codex: 0, antigravity: 0, pi: 0 };
   for (let i = 0; i < 60; i++) recentBuilds[selectForBuild({ readings, now: NOW, config: CONFIG, recentBuilds })!] += 1;
-  expect(recentBuilds).toEqual({ claude: 10, codex: 20, pi: 30 });
+  expect(recentBuilds).toEqual({ claude: 10, codex: 20, antigravity: 0, pi: 30 });
  });
 
  test("Pi past its reserve gets no share while claude or codex has room, and stays the fallback", () => {
@@ -170,12 +170,12 @@ describe("what a selection reads", () => {
   journal.upsertWorker({ root: 1, nodeId: "7", repo: "acme/widgets", status: "claimed" });
   const generation = journal.getWorker("7", "acme/widgets")!.generation;
   const select = defaultNodeSelector(rangerConfig("spark"), journal, { claude: quota("claude"), codex: quota("codex") });
-  const picks = { claude: 0, codex: 0, pi: 0 };
+  const picks = { claude: 0, codex: 0, antigravity: 0, pi: 0 };
   for (let i = 0; i < 10; i++) {
    const substrate = (await select({} as RangerMapConfig, "implement"))!;
    picks[substrate] += 1;
    journal.startSubstrateSession({ substrate, kind: "worker", repo: "acme/widgets", nodeId: "7", generation });
   }
-  expect(picks).toEqual({ claude: 5, codex: 5, pi: 0 });
+  expect(picks).toEqual({ claude: 5, codex: 5, antigravity: 0, pi: 0 });
  }));
 });

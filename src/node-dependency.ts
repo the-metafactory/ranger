@@ -5,6 +5,7 @@ import type { RangerConfig, RangerMapConfig } from "./config.ts";
 import type { Journal, SubstrateReading, WorkerRow } from "./journal.ts";
 import { requireEndpoint, requireReachable, type EndpointLookup, type EndpointProbe, type DependencyCheck } from "./endpoint.ts";
 import { buildQuotaSubstrates, freshReadings, selectSubstrate, type SubstrateName, type SubstrateReaders } from "./substrate.ts";
+import { SUBSTRATE_NAMES } from "./store/schema.ts";
 import { BUILD_SHARE_WINDOW_MS, buildSubstrates, selectForBuild } from "./substrate-policy.ts";
 
 export interface NodePreflightResult { substrate?: SubstrateName; checks: DependencyCheck[] }
@@ -59,7 +60,7 @@ export function workerPreflight(row: Pick<WorkerRow, "worktree" | "phase" | "lan
   selector: deps.nodeSelector, probe: deps.endpointProbe, lookup: deps.endpointLookup });
 }
 
-const pinnedSchema = z.object({ generation: z.number().int(), substrate: z.enum(["claude", "codex", "pi"]) });
+const pinnedSchema = z.object({ generation: z.number().int(), substrate: z.enum(SUBSTRATE_NAMES) });
 const key = (repo: string, nodeId: string) => `dispatch-substrate:${repo}#${nodeId}`;
 export function pinNodeSubstrate(journal: Journal, owner: { nodeId: string; repo: string; generation: number }, substrate: SubstrateName): boolean {
  return journal.recoveryTransaction(owner, () => {

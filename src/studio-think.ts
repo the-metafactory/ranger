@@ -107,7 +107,7 @@ export function studioLimit(snapshot: StudioSnapshot, studio: StudioJob, runs: r
 }
 
 export async function studioSubstrates(job: RangerJobConfig, config: RangerConfig, policy: StudioPolicy): Promise<SubstrateName[]> {
- if (policy === "cloud") return job.substrates.filter(s => s !== "pi");
+ if (policy === "cloud") return job.substrates.filter(s => s === "claude" || s === "codex");
  const studio = job.studio;
  if (!studio || !job.substrates.includes("pi") || config.substrates.pi.provider !== studio.localProvider) return [];
  try {
