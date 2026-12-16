@@ -87,7 +87,7 @@ describe("Antigravity worker", () => {
   mkdirSync(join(gitDir, "worktrees", "node-7"), { recursive: true });
   const command = nodeWorkerCommandFor("antigravity", rangerConfig(), gitDir);
   expect(JSON.parse(command[command.indexOf("--settings") + 1])).toEqual({ permissions: {
-   allow: ["read_file(.git)", `write_file(${gitDir})`],
+   allow: ["read_file(.git)", `read_file(${gitDir})`, ...["objects", "refs", "logs", "lfs", "packed-refs", "packed-refs.lock", "packed-refs.new", "worktrees/node-7"].map((path) => `write_file(${gitDir}/${path})`)],
    deny: ["hooks", "config", "config.worktree", "commondir", "modules", "worktrees/node-7/commondir", "worktrees/node-7/config.worktree"]
     .map((path) => `write_file(${gitDir}/${path})`),
   } });

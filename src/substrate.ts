@@ -568,20 +568,22 @@ function linkedWorktrees(gitDir: string): string[] {
  }
 }
 
-function gitPathsThatRunCodeOrRedirectGit(gitDir: string): string[] {
- return [
-  ...["hooks", "config", "config.worktree", "commondir", "modules"],
-  ...linkedWorktrees(gitDir).flatMap((name) => [join("worktrees", name, "commondir"), join("worktrees", name, "config.worktree")]),
- ].map((path) => join(gitDir, path));
+function gitWriteRules(gitDir: string): { allow: string[]; deny: string[] } {
+ const worktrees = linkedWorktrees(gitDir).map((name) => join("worktrees", name));
+ const rules = (paths: string[]) => paths.map((path) => `write_file(${join(gitDir, path)})`);
+ return {
+  allow: rules(["objects", "refs", "logs", "lfs", "packed-refs", "packed-refs.lock", "packed-refs.new", ...worktrees]),
+  deny: rules([
+   ...["hooks", "config", "config.worktree", "commondir", "modules"],
+   ...worktrees.flatMap((worktree) => [join(worktree, "commondir"), join(worktree, "config.worktree")]),
+  ]),
+ };
 }
 
 function antigravitySettings(readDirs: string[], gitDir: string | undefined): string[] {
  if (readDirs.length === 0 && gitDir === undefined) return [];
- const git = gitDir === undefined ? { allow: [], deny: [] } : {
-  allow: ["read_file(.git)", `write_file(${gitDir})`],
-  deny: gitPathsThatRunCodeOrRedirectGit(gitDir).map((path) => `write_file(${path})`),
- };
- const allow = [...git.allow, ...readDirs.map((dir) => `read_file(${expandHome(dir)})`)];
+ const git = gitDir === undefined ? { allow: [], deny: [] } : gitWriteRules(gitDir);
+ const allow = [...(gitDir === undefined ? [] : ["read_file(.git)", `read_file(${gitDir})`]), ...git.allow, ...readDirs.map((dir) => `read_file(${expandHome(dir)})`)];
  return ["--settings", JSON.stringify({ permissions: { allow, deny: git.deny } })];
 }
 
@@ -698,6 +700,14 @@ const AntigravityResultSchema = z.object({
  }),
 });
 
+function antigravityFailure(final: z.infer<typeof AntigravityResultSchema>["result"] | undefined, refused: string[]): string | null {
+ if (final === undefined) return "no final result";
+ if (final.status !== "SUCCESS" || final.finished_reason !== undefined) return final.error ?? final.finished_reason ?? final.status;
+ if (final.response.trim() !== "") return null;
+ const cause = refused.length === 0 ? "" : ` after a refused ${refused.join(", ")}`;
+ return `it ended without a response${cause}`;
+}
+
 const ANTIGRAVITY_STREAM_OUTPUT: WorkerOutput = {
  runOptions: { keepStdoutLine: (line) => line.includes('"event":"result"') },
  read(raw) {
@@ -706,13 +716,7 @@ const ANTIGRAVITY_STREAM_OUTPUT: WorkerOutput = {
    return record.success ? [record.data.result] : [];
   }).at(-1);
   const refused = (final?.denied_actions ?? []).map((denied) => denied.action);
-  const rejected = final === undefined
-   ? "no final result"
-   : final.status !== "SUCCESS" || final.finished_reason !== undefined
-    ? final.error ?? final.finished_reason ?? final.status
-    : final.response.trim() === ""
-     ? `it ended without a response${refused.length === 0 ? "" : ` after a refused ${refused.join(", ")}`}`
-     : null;
+  const rejected = antigravityFailure(final, refused);
   const stdout = [
    final?.response ?? raw.stdoutTail ?? raw.stdout,
    ...(refused.length === 0 ? [] : [`Antigravity refused: ${refused.join(", ")}`]),

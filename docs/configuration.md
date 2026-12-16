@@ -52,7 +52,7 @@ substrates:
 
 - **Setup.** Sign in once with `agy` on the machine that runs ranger. Reviews also need a Sage release with `--substrate antigravity`; Sage 0.5.0 does not have it.
 - **Quota.** Ranger reads the 5-hour and weekly Gemini limits from `agy usage --json`, which spends no tokens. Only Gemini models are accepted, and ranger hands the same model to Sage, so a review on Antigravity is never Claude reviewing Claude.
-- **Permissions.** A worker runs in `agy`'s sandbox with `--mode auto`. It may write its worktree and the repository's `.git` directory, but not the paths there that run code or redirect Git: `hooks`, `config`, `config.worktree`, `commondir` and `modules`, nor the `commondir` and `config.worktree` of each linked worktree.
+- **Permissions.** A worker runs in `agy`'s sandbox with `--mode auto`. It may write its worktree and the parts of the repository's `.git` directory that a commit needs: objects, refs, logs, LFS files and the entries of the worktrees that exist when it starts. It may not write `hooks`, `config` or `modules`, nor the `commondir` and `config.worktree` files that redirect Git.
 - **Symlinked skills.** `agy` refuses to read a skill whose symlink leads outside `~/.gemini` and `~/.soma`, and a refused read can end the whole turn. List the real folder in `readDirs`. A turn that ends without a response counts as failed.
 - **Jobs.** A job runs on Antigravity when its own `substrates` lists it. A Studio job or a job with a `host` cannot.
 
