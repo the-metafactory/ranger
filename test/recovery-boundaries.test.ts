@@ -219,9 +219,9 @@ test("a dispatch pass shares builds between claude and codex by headroom", async
   codex: async () => { reads++; return reading("codex", 10)(); },
   claude: async () => { reads++; return reading("claude", 10)(); },
  });
- const picks = { claude: 0, codex: 0, pi: 0 };
+ const picks = { claude: 0, codex: 0, antigravity: 0, pi: 0 };
  for (let i = 0; i < 6; i++) picks[(await select(r.ctx.map, "implement"))!] += 1;
- expect(picks).toEqual({ claude: 3, codex: 3, pi: 0 });
+ expect(picks).toEqual({ claude: 3, codex: 3, antigravity: 0, pi: 0 });
  expect(reads).toBe(2);
 });
 

@@ -1006,7 +1006,7 @@ export function createHandler(ctx: HandlerContext): (req: Request) => Promise<Re
    return json(200, { nodeId: node.id, exitCode: run.code, tail: run.tail });
   }
   const substrate = sessionSubstrate(body.substrate);
-  if (substrate === null) return refuse(400, "substrate must be claude, codex or pi");
+  if (substrate === null) return refuse(400, "substrate must be claude, codex, antigravity or pi");
   const grilling: (GrillingView | DecisionView) | undefined =
    map.grillings.find((g) => g.id === body.id) ?? map.decisions.find((d) => d.id === body.id);
   if (grilling === undefined) {
@@ -1184,7 +1184,7 @@ function jobTime(iso) {
 // One pill per fact, each once: status and phase are often the same word.
 function jobTags(j) {
  if (j.stale) return [tag("stale: process gone", "stale")];
- const name = (sub) => ({ claude: "Claude", codex: "Codex", pi: "Pi" }[sub] || "unknown");
+ const name = (sub) => ({ claude: "Claude", codex: "Codex", antigravity: "Antigravity", pi: "Pi" }[sub] || "unknown");
  const doing = { worker: "build", "fix-pass": "fix pass", review: "review" };
  const running = j.session ? (doing[j.session.kind] || j.session.kind) + " on " + name(j.session.substrate) : "substrate: " + name(j.substrate);
  const parts = [j.resourceLane || j.lane, j.status, j.phase, running, j.prLabel || "", j.reviewRound && !j.suspicious ? "round " + j.reviewRound : ""];
@@ -1373,7 +1373,7 @@ function actionButton(text, title, enabled, run) {
  return b;
 }
 function sessionControls(id, text, enabled, title, run) {
- const labels = { claude: "Claude", codex: "Codex", pi: "Pi" };
+ const labels = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", pi: "Pi" };
  const key = "ranger.session-substrate/" + id;
  let selected = "claude";
  try { const saved = localStorage.getItem(key); if (Object.hasOwn(labels, saved)) selected = saved; } catch {}

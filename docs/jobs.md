@@ -14,7 +14,7 @@ jobs:
     lane: visual               # visual | headless
     wallClockMin: 90           # past it, the session's process group is killed
     cwd: ~/work/far-between/shorts
-    substrates: [claude]       # optional; default all three, picked by quota
+    substrates: [claude]       # optional; default claude, codex and pi, picked by quota
     requireResult: true        # optional; a clean exit with no result fails
     claudeSession:             # optional; a smaller startup on Claude
       settings: ~/work/far-between/shorts/install/daily-short-job.settings.json

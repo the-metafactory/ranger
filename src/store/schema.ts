@@ -11,8 +11,10 @@ import { sql } from "drizzle-orm";
 import { RESUME_REASONS } from "../resume-priority.ts";
 
 /** The substrates a worker session or review runs on (node #45). */
-export const SUBSTRATE_NAMES = ["claude", "codex", "pi"] as const;
+export const SUBSTRATE_NAMES = ["claude", "codex", "antigravity", "pi"] as const;
 export type SubstrateName = (typeof SUBSTRATE_NAMES)[number];
+export const REVIEW_SUBSTRATE_NAMES = ["claude", "codex", "antigravity"] as const satisfies readonly SubstrateName[];
+export const PARSER_SUBSTRATE_NAMES = ["claude", "codex", "pi"] as const satisfies readonly SubstrateName[];
 
 /**
  * Ranger journal schema (design §8) — SQLite at `~/.config/ranger/state.sqlite`.
@@ -42,7 +44,7 @@ export const workers = sqliteTable("workers", {
  messageId: text("message_id"),
  /** research | implement — the §3 lane the node was claimed into. */
  lane: text("lane"),
- /** The substrate the worker session ran on (claude | codex | pi). */
+ /** The substrate the worker session ran on (claude | codex | antigravity | pi). */
  substrate: text("substrate", { enum: SUBSTRATE_NAMES }),
  /**
   * Occupant generation (the OpenRig occupant-generation pattern, #23
@@ -239,7 +241,7 @@ export const escalationDestinations = sqliteTable(
  * every read. `ranger serve` and successive ticks share them through SQLite.
  */
 export const substrateReadings = sqliteTable("substrate_readings", {
- /** claude | codex | pi */
+ /** claude | codex | antigravity | pi */
  substrate: text("substrate", { enum: SUBSTRATE_NAMES }).primaryKey(),
  /** ISO timestamp of the reading. */
  readAt: text("read_at").notNull(),
@@ -307,7 +309,7 @@ export const headSubstrates = sqliteTable(
   repo: text("repo").notNull(),
   sha: text("sha").notNull(),
   nodeId: text("node_id").notNull(),
-  /** claude | codex | pi */
+  /** claude | codex | antigravity | pi */
   substrate: text("substrate", { enum: SUBSTRATE_NAMES }).notNull(),
   recordedAt: text("recorded_at").notNull(),
  },

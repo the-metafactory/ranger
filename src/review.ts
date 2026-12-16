@@ -45,7 +45,7 @@ function lensFailureMessage(commitId: string, lenses: SageLensFailure["lenses"],
 
 const FAILED_LENS_SECTION = /^### (.+) — DID NOT RUN\n([\s\S]*?)(?=^### |^---\s*$|(?![\s\S]))/gm;
 const LENS_RUNTIME_RATIONALE = /^- \*\*\[important\]\*\* `\(lens (?:output|runtime)\):0` — \*\*[^\n]+\*\*\n {2}([^\n]+)/m;
-const LENS_EXECUTION_FAILURE = /^(?:codex|claude|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/;
+const LENS_EXECUTION_FAILURE = /^(?:codex|claude|antigravity|pi(?:\.dev)?) (?:substrate timed out(?: after \d+ms)?$|extraction failed \(|extraction recovered JSON but it is not lens-shaped )/;
 const FINDINGS_SUMMARY_PREFIX = /^\d+ finding\(s\): \d+ (?:blocker|important|suggestion|nit)(?:, \d+ (?:blocker|important|suggestion|nit))*; $/;
 
 function incompleteLensFailure(verdict: ReviewVerdict): SageLensFailure | null {
@@ -134,15 +134,19 @@ export async function sageReview(
  repo: string,
  prNumber: number,
  readOnlyToken: string,
- opts: { command?: string; timeoutMs?: number; lensTimeoutSec?: number; substrate: SubstrateName; nice?: number; reviewAuthor?: string; tokenSource?: string; retry?: Pick<TransientRetryOptions, "sleep"> },
+ opts: { command?: string; timeoutMs?: number; lensTimeoutSec?: number; substrate: SubstrateName; antigravityModel?: string; nice?: number; reviewAuthor?: string; tokenSource?: string; retry?: Pick<TransientRetryOptions, "sleep"> },
 ): Promise<ReviewVerdict> {
  if (opts.substrate === "pi") throw new ReviewError("Pi cannot run reviews");
+ if (opts.substrate === "antigravity" && opts.antigravityModel === undefined) throw new ReviewError("an Antigravity review needs its Gemini model named");
  // Ranger posts each round as a PR comment under its machine account, not as
  // a review under the read-only token's login. Naming that account is what lets
  // sage read its own earlier rounds back (sage#134): without it every
  // round is a first round, so sage re-reviews the whole PR, re-raises what it
  // already said, and never scopes a lens to the delta.
- const extra = opts.reviewAuthor === undefined ? {} : { SAGE_REVIEW_AUTHOR_LOGIN: opts.reviewAuthor };
+ const extra = {
+  ...(opts.reviewAuthor === undefined ? {} : { SAGE_REVIEW_AUTHOR_LOGIN: opts.reviewAuthor }),
+  ...(opts.antigravityModel === undefined ? {} : { ANTIGRAVITY_MODEL: opts.antigravityModel }),
+ };
  const gated = gatedEnv(readOnlyToken, extra, workerHostEnv());
  const source = opts.tokenSource ?? READ_ONLY_TOKEN_SOURCE;
  const app = source.startsWith(SAGE_APP_SOURCE_PREFIX);

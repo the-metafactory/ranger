@@ -39,7 +39,7 @@ export function sessionSubstrate(value: unknown): SubstrateName | null {
 
 export function sessionCommand(prompt: string, substrate: SubstrateName = "claude"): string {
  if (sessionSubstrate(substrate) === null) throw new Error("invalid session substrate");
- return `${substrate} ${shellQuote(prompt)}`;
+ return `${substrate === "antigravity" ? "agy -i" : substrate} ${shellQuote(prompt)}`;
 }
 
 /**
