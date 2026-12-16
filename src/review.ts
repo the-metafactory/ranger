@@ -134,15 +134,19 @@ export async function sageReview(
  repo: string,
  prNumber: number,
  readOnlyToken: string,
- opts: { command?: string; timeoutMs?: number; lensTimeoutSec?: number; substrate: SubstrateName; nice?: number; reviewAuthor?: string; tokenSource?: string; retry?: Pick<TransientRetryOptions, "sleep"> },
+ opts: { command?: string; timeoutMs?: number; lensTimeoutSec?: number; substrate: SubstrateName; antigravityModel?: string; nice?: number; reviewAuthor?: string; tokenSource?: string; retry?: Pick<TransientRetryOptions, "sleep"> },
 ): Promise<ReviewVerdict> {
  if (opts.substrate === "pi") throw new ReviewError("Pi cannot run reviews");
+ if (opts.substrate === "antigravity" && opts.antigravityModel === undefined) throw new ReviewError("an Antigravity review needs its Gemini model named");
  // Ranger posts each round as a PR comment under its machine account, not as
  // a review under the read-only token's login. Naming that account is what lets
  // sage read its own earlier rounds back (sage#134): without it every
  // round is a first round, so sage re-reviews the whole PR, re-raises what it
  // already said, and never scopes a lens to the delta.
- const extra = opts.reviewAuthor === undefined ? {} : { SAGE_REVIEW_AUTHOR_LOGIN: opts.reviewAuthor };
+ const extra = {
+  ...(opts.reviewAuthor === undefined ? {} : { SAGE_REVIEW_AUTHOR_LOGIN: opts.reviewAuthor }),
+  ...(opts.antigravityModel === undefined ? {} : { ANTIGRAVITY_MODEL: opts.antigravityModel }),
+ };
  const gated = gatedEnv(readOnlyToken, extra, workerHostEnv());
  const source = opts.tokenSource ?? READ_ONLY_TOKEN_SOURCE;
  const app = source.startsWith(SAGE_APP_SOURCE_PREFIX);

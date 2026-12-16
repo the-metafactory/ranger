@@ -1,13 +1,12 @@
 import { z } from "zod";
 import type { RangerConfig } from "./config.ts";
 import type { Journal } from "./journal.ts";
-import type { SubstrateName } from "./store/schema.ts";
+import { PARSER_SUBSTRATE_NAMES, type SubstrateName } from "./store/schema.ts";
 import { eligibleStrong, isCappedAt, isFresh, STRONG_SUBSTRATES, type SelectionInput } from "./substrate-policy.ts";
 import { ensureFreshReading, type SubstrateReaders } from "./substrate.ts";
 
-const PARSER_SUBSTRATES = ["claude", "codex", "pi"] as const satisfies readonly SubstrateName[];
-type ParserSubstrate = (typeof PARSER_SUBSTRATES)[number];
-const Substrates = z.array(z.enum(PARSER_SUBSTRATES)).max(PARSER_SUBSTRATES.length);
+type ParserSubstrate = (typeof PARSER_SUBSTRATE_NAMES)[number];
+const Substrates = z.array(z.enum(PARSER_SUBSTRATE_NAMES)).max(PARSER_SUBSTRATE_NAMES.length);
 
 export const SelectionRequestSchema = z.object({
  version: z.literal(1),
@@ -38,9 +37,9 @@ function restriction(name: ParserSubstrate, configured: SubstrateName[], request
 }
 
 function decide(request: SelectionRequest, configured: SubstrateName[], input: SelectionInput): SelectionResult {
- const permitted: SubstrateName[] = PARSER_SUBSTRATES.filter(name => restriction(name, configured, request) === null);
+ const permitted: SubstrateName[] = PARSER_SUBSTRATE_NAMES.filter(name => restriction(name, configured, request) === null);
  const eligible = eligibleStrong({ ...input, readings: input.readings.filter(reading => permitted.includes(reading.substrate)) });
- const candidates = PARSER_SUBSTRATES.map((substrate): Candidate => {
+ const candidates = PARSER_SUBSTRATE_NAMES.map((substrate): Candidate => {
   const restricted = restriction(substrate, configured, request);
   if (restricted !== null) return { substrate, reason: restricted };
   if (substrate === "pi" || eligible.some(candidate => candidate.name === substrate)) return { substrate, reason: "eligible" };

@@ -14,6 +14,7 @@ import { RESUME_REASONS } from "../resume-priority.ts";
 export const SUBSTRATE_NAMES = ["claude", "codex", "antigravity", "pi"] as const;
 export type SubstrateName = (typeof SUBSTRATE_NAMES)[number];
 export const REVIEW_SUBSTRATE_NAMES = ["claude", "codex", "antigravity"] as const satisfies readonly SubstrateName[];
+export const PARSER_SUBSTRATE_NAMES = ["claude", "codex", "pi"] as const satisfies readonly SubstrateName[];
 
 /**
  * Ranger journal schema (design §8) — SQLite at `~/.config/ranger/state.sqlite`.

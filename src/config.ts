@@ -9,7 +9,7 @@ import { parseForgeRef, repoIdentity, validReadTokenPrefix } from "./forge-ref.t
 import { workerEnvPasses } from "./untrusted-env.ts";
 import { HOST_PATTERN, HOST_SESSIONS } from "./remote-job.ts";
 import { DEFAULT_SAGE_LENS_TIMEOUT_SEC, SAGE_REVIEW_WAIT_MS } from "./sage-timeout.ts";
-import { REVIEW_SUBSTRATE_NAMES, SUBSTRATE_NAMES } from "./store/schema.ts";
+import { PARSER_SUBSTRATE_NAMES, REVIEW_SUBSTRATE_NAMES, SUBSTRATE_NAMES } from "./store/schema.ts";
 import { GitHubApiBaseUrlSchema } from "./github-api-base.ts";
 export { REPO_PATTERN } from "./forge-ref.ts";
 
@@ -573,7 +573,7 @@ const RangerConfigSchema = z.object({
  intake: IntakeSchema.default({}),
  substrates: SubstratesSchema.default({}),
  selection: z.object({
-  substrates: z.array(z.enum(["claude", "codex", "pi"])),
+  substrates: z.array(z.enum(PARSER_SUBSTRATE_NAMES)),
  }).strict().optional(),
  serve: ServeSchema.optional(),
  bus: BusSchema.optional(),

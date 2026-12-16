@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { JobSchema, SubstratesSchema, type RangerConfig } from "../src/config.ts";
 import type { SubstrateReading } from "../src/journal.ts";
 import { sessionCommand } from "../src/launch.ts";
+import { sageReview } from "../src/review.ts";
 import { nodeWorkerCommandFor, parseAntigravityQuota, workerCommandFor, workerOutputFor } from "../src/substrate.ts";
 import { buildSubstrates, describeReadings, reviewSubstrates, selectForBuild, selectForReview } from "../src/substrate-policy.ts";
 import type { Journal } from "../src/journal.ts";
@@ -78,15 +82,27 @@ describe("Antigravity is opt-in", () => {
 });
 
 describe("Antigravity worker", () => {
- test("a node worker may read its .git file and write the repository's git dir, but not its hooks or config", () => {
-  const command = nodeWorkerCommandFor("antigravity", rangerConfig(), "/repos/widgets/.git");
+ test("a node worker may commit, but not write the .git paths that run code or redirect git", () => {
+  const gitDir = join(mkdtempSync(join(tmpdir(), "ranger-agy-test-")), ".git");
+  mkdirSync(join(gitDir, "worktrees", "node-7"), { recursive: true });
+  const command = nodeWorkerCommandFor("antigravity", rangerConfig(), gitDir);
   expect(JSON.parse(command[command.indexOf("--settings") + 1])).toEqual({ permissions: {
-   allow: ["read_file(.git)", "write_file(/repos/widgets/.git)"],
-   deny: ["write_file(/repos/widgets/.git/hooks)", "write_file(/repos/widgets/.git/config)"],
+   allow: ["read_file(.git)", `write_file(${gitDir})`],
+   deny: ["hooks", "config", "config.worktree", "commondir", "modules", "worktrees/node-7/commondir", "worktrees/node-7/config.worktree"]
+    .map((path) => `write_file(${gitDir}/${path})`),
   } });
   expect(command).toContain("--sandbox");
   expect(command).not.toContain("--dangerously-skip-permissions");
   expect(command.at(-1)).toBe("-p");
+ });
+
+ test("a review hands Sage the configured Gemini model, and refuses to run without one", async () => {
+  const sage = join(mkdtempSync(join(tmpdir(), "ranger-agy-test-")), "sage");
+  const verdict = { verdict: "approved", summary: "SUMMARY", github_review_id: 0, github_review_url: "", submitted_at: "2026-12-16T15:00:00Z", commit_id: "a".repeat(40), findings: { blockers: 0, majors: 0, nits: 0 }, inline_comments: 0 };
+  writeFileSync(sage, `#!/bin/sh\nprintf '\`\`\`json\\n%s\\n\`\`\`\\n' '${JSON.stringify(verdict)}' | sed "s/SUMMARY/$ANTIGRAVITY_MODEL/"\n`, { mode: 0o755 });
+  const opts = { command: sage, substrate: "antigravity" as const };
+  expect((await sageReview("acme/widgets", 7, "t", { ...opts, antigravityModel: "gemini-4-carbon-high" })).summary).toBe("gemini-4-carbon-high");
+  await expect(sageReview("acme/widgets", 7, "t", opts)).rejects.toThrow("needs its Gemini model named");
  });
 
  test("a job gets no extra grant unless readDirs names one", () => {

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expandHome, type ClaudeSession, type RangerConfig } from "./config.ts";
@@ -272,21 +272,21 @@ const ANTIGRAVITY_WINDOWS = [["five_hour", "gemini-5h"], ["seven_day", "gemini-w
 
 export function parseAntigravityQuota(usage: unknown, now = new Date()): QuotaReading {
  const buckets = AntigravityUsageSchema.parse(usage).command.data.groups.flatMap((group) => group.buckets);
- const windows = ANTIGRAVITY_WINDOWS.map(([kind, id]): QuotaWindow => {
+ const limits = ANTIGRAVITY_WINDOWS.map(([kind, id]) => {
   const bucket = buckets.find((candidate) => candidate.id === id);
   if (bucket === undefined) throw new Error(`agy usage reports no ${id} limit`);
   return {
    kind,
-   usedPct: Math.round((1 - bucket.remaining_fraction) * 100),
+   remaining: bucket.remaining_fraction,
    ...(bucket.reset_time === undefined ? {} : { resetsAt: Math.floor(Date.parse(bucket.reset_time) / 1000) }),
   };
  });
- const spent = buckets.filter((bucket) => ANTIGRAVITY_WINDOWS.some(([, id]) => id === bucket.id) && bucket.remaining_fraction === 0);
- const resets = spent.flatMap((bucket) => bucket.reset_time === undefined ? [] : [Math.floor(Date.parse(bucket.reset_time) / 1000)]);
+ const spent = limits.filter((limit) => limit.remaining === 0);
+ const resets = spent.flatMap((limit) => limit.resetsAt === undefined ? [] : [limit.resetsAt]);
  return {
   substrate: "antigravity",
   readAt: now,
-  windows,
+  windows: limits.map(({ remaining, ...window }): QuotaWindow => ({ ...window, usedPct: Math.round((1 - remaining) * 100) })),
   capped: spent.length > 0,
   cappedUntil: resets.length === 0 ? null : Math.max(...resets),
  };
@@ -559,11 +559,27 @@ export function describeWorkerModel(model: WorkerModel): string {
  return model.reasoningEffort === undefined ? model.model : `${model.model}, ${model.reasoningEffort}`;
 }
 
+function linkedWorktrees(gitDir: string): string[] {
+ try {
+  return readdirSync(join(gitDir, "worktrees"));
+ } catch (error) {
+  if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+  throw error;
+ }
+}
+
+function gitPathsThatRunCodeOrRedirectGit(gitDir: string): string[] {
+ return [
+  ...["hooks", "config", "config.worktree", "commondir", "modules"],
+  ...linkedWorktrees(gitDir).flatMap((name) => [join("worktrees", name, "commondir"), join("worktrees", name, "config.worktree")]),
+ ].map((path) => join(gitDir, path));
+}
+
 function antigravitySettings(readDirs: string[], gitDir: string | undefined): string[] {
  if (readDirs.length === 0 && gitDir === undefined) return [];
  const git = gitDir === undefined ? { allow: [], deny: [] } : {
   allow: ["read_file(.git)", `write_file(${gitDir})`],
-  deny: [`write_file(${join(gitDir, "hooks")})`, `write_file(${join(gitDir, "config")})`],
+  deny: gitPathsThatRunCodeOrRedirectGit(gitDir).map((path) => `write_file(${path})`),
  };
  const allow = [...git.allow, ...readDirs.map((dir) => `read_file(${expandHome(dir)})`)];
  return ["--settings", JSON.stringify({ permissions: { allow, deny: git.deny } })];
