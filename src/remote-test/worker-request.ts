@@ -34,12 +34,13 @@ export const WorkerRequestSchema = z.object({
  deadlineMs: job.deadline,
  acceptsBlockedReport: z.literal(true).optional(),
  requiresSharedSlot: z.literal(true).optional(),
+ capacityProofDigest: Sha256Schema.optional(),
  capacityObservedAt: z.number().int().nonnegative().safe().optional(),
  capacityValidUntil: z.number().int().positive().safe().optional(),
 }).strict().refine(r => r.requiresSharedSlot
  ? r.capacityValidUntil !== undefined && r.capacityObservedAt !== undefined && r.capacityValidUntil > r.capacityObservedAt &&
   r.capacityValidUntil - r.capacityObservedAt <= PLACEMENT_MAX_AGE_MS
- : r.capacityValidUntil === undefined && r.capacityObservedAt === undefined, "Invalid shared slot policy")
+ : r.capacityValidUntil === undefined && r.capacityObservedAt === undefined && r.capacityProofDigest === undefined, "Invalid shared slot policy")
  .refine(request => Buffer.byteLength(JSON.stringify(request)) + 1 <= SSH_LIMITS.headerBytes,
  "Worker request exceeds SSH header limit");
 export type WorkerRequest = z.infer<typeof WorkerRequestSchema>;

@@ -92,15 +92,16 @@ export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unkn
     config: { substrates }, deadlineMs: request.deadlineMs, capacityValidUntil: request.capacityValidUntil,
     ...(!apple && request.requiresSharedSlot && { verifyLinuxCapacity: async (capacityDirectory: string) => {
      const { capacityObservedAt: observedAt, capacityValidUntil: validUntil } = request;
-     if (!linuxCapacity || observedAt === undefined || validUntil === undefined) throw Error("Linux capacity proof required");
+     if (!linuxCapacity || !request.capacityProofDigest || observedAt === undefined || validUntil === undefined) throw Error("Linux capacity proof required");
      await verifyLinuxAdmission(linuxCapacity.proofFile, {
-      hostId: linuxCapacity.hostId, executorId, repository, capacityDirectory, observedAt, validUntil,
+      hostId: linuxCapacity.hostId, executorId, repository, capacityDirectory, observedAt, validUntil, proofDigest: request.capacityProofDigest,
      });
     } }),
     ...(apple && { appleReceiver: { policy: apple, executorId, deps } }),
    });
    pass = await runRecordedPass(stateRoot, request, async () => {
     if (linuxCapacity && !request.requiresSharedSlot) throw new WorkerNotLaunched("Linux pool placement required", undefined, "policy");
+    if (apple && request.capacityProofDigest) throw new WorkerNotLaunched("Unexpected Linux proof", undefined, "policy");
     return execute(stateRoot, request, source, runner);
    });
   }

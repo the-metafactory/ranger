@@ -1,4 +1,4 @@
-import { cpuList } from "./linux-cpu-list.ts";
+import { countCpus, cpuList } from "./linux-cpu-list.ts";
 import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { dirname } from "node:path";
@@ -63,8 +63,7 @@ function cpuCounts(read: LinuxResourceDeps["read"]) {
  if (allowed.some(range => !online.some(cpu => cpu.first <= range.first && range.end <= cpu.end))) {
   throw Error("Worker CPU affinity outside online set");
  }
- const count = (ranges: typeof online) => ranges.reduce((n, range) => n + range.end - range.first + 1, 0);
- return { host: count(online), worker: count(allowed), changed: () => state().some((value, i) => value !== initial[i]) };
+ return { host: countCpus(online), worker: countCpus(allowed), changed: () => state().some((value, i) => value !== initial[i]) };
 }
 
 export function linuxResources(policy: LinuxResourcePolicy, { platform, arch, uid, cores, read }: LinuxResourceDeps = {

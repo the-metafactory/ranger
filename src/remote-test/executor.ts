@@ -61,8 +61,7 @@ export function controllerCheck(budget: ContainerBudget, role: "worker" | "test"
  ${cpuListSource()}
  const status = await fs.promises.readFile("/proc/self/status", "utf8");
  const allowed = status.split("\\n").filter(line => line.startsWith("Cpus_allowed_list:"));
- if (allowed.length !== 1 || cpuList(allowed[0].slice("Cpus_allowed_list:".length).trim())
-     .reduce((n, range) => n + range.end - range.first + 1, 0) < ${budget.cpuCores}) throw Error("Insufficient worker CPU affinity");` : "";
+ if (allowed.length !== 1 || countCpus(cpuList(allowed[0].slice("Cpus_allowed_list:".length).trim())) < ${budget.cpuCores}) throw Error("Insufficient worker CPU affinity");` : "";
  return `${affinity}
  const value = async name => (await ${worker ? "fs.promises" : "fs"}.readFile("/sys/fs/cgroup/"+name,"utf8")).trim();
  const fields = (await value("cpu.max")).split(/\\s+/);

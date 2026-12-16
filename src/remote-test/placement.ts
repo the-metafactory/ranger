@@ -346,7 +346,7 @@ export function advancePlacement(root: string, owner: PlacementOwner, revision: 
 }
 
 export const PlacementSampleSchema = z.object({
- linux: z.object({ workerFreeCores: stamp, workerFreeMemoryBytes: stamp }).strict().optional(),
+ linux: z.object({ proofDigest: Sha256Schema, workerFreeCores: stamp, workerFreeMemoryBytes: stamp }).strict().optional(),
  observedAt: stamp, validUntil: stamp, healthy: z.boolean(), isolated: z.boolean(),
  freeMemoryBytes: stamp, freeCores: z.number().finite().nonnegative(), available: z.boolean(),
  cleanupConfirmed: z.boolean(), testsIdle: z.boolean(),
@@ -461,7 +461,10 @@ export async function admitPlacement(root: string, input: Omit<WorkerRequest, "e
    }
    const { observedAt } = sample;
    const validUntil = Math.min(sample.validUntil, observedAt + PLACEMENT_MAX_AGE_MS);
-   const request = WorkerRequestSchema.parse({ ...template, executorId, deadlineMs, requiresSharedSlot: true, capacityObservedAt: observedAt, capacityValidUntil: validUntil });
+   const request = WorkerRequestSchema.parse({
+    ...template, executorId, deadlineMs, requiresSharedSlot: true, capacityObservedAt: observedAt, capacityValidUntil: validUntil,
+    ...(sample.linux && { capacityProofDigest: sample.linux.proofDigest }),
+   });
    const selected = { executorId, alias, observedAt, validUntil, decision: "selected" } as const;
    const result = reserve(db, request, { attemptId, sessionId, mode, targets: [...rejected, selected] });
    if (!result) return { kind: "conflict" };

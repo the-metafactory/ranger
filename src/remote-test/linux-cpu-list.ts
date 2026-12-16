@@ -9,3 +9,7 @@ export function cpuList(data: string) {
   return { first, end };
  });
 }
+
+export function countCpus(ranges: ReturnType<typeof cpuList>) {
+ return ranges.reduce((n, range) => n + range.end - range.first + 1, 0);
+}

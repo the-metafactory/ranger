@@ -5,6 +5,7 @@ import { capacityDirectorySchema, capacityOccupied } from "./capacity.ts";
 import { linuxResources, type LinuxResourcePolicy } from "./linux-resources.ts";
 import { sampleRefusal } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
+import { workerBundleDigest } from "./worker-ledger.ts";
 import { CapacityReadingSchema, validateCapacityWindow } from "./worker-pool.ts";
 
 const base = CapacityReadingSchema.omit({ sample: true }).extend({
@@ -37,6 +38,7 @@ interface Collector {
 const defaults: Collector = { now: Date.now, apple: appleMeasurements, linux: linuxResources };
 
 export interface LinuxAdmission {
+ proofDigest: string;
  hostId: string;
  executorId: string;
  repository: string;
@@ -59,8 +61,9 @@ async function measure(file: string, deps: Collector, held?: LinuxAdmission) {
  const { observedAt, validUntil, capacityDirectory, hostId, executorId, repository, isolated, cleanupConfirmed } = proof;
  const start = deps.now();
  validateCapacityWindow(proof, start);
+ const proofDigest = workerBundleDigest(Buffer.from(JSON.stringify(proof)));
  if (held && (proof.topology !== "linux-shared" || !isDeepStrictEqual(held, {
-  hostId, executorId, repository, capacityDirectory, observedAt, validUntil,
+  hostId, executorId, repository, capacityDirectory, observedAt, validUntil, proofDigest,
  }))) throw Error("Linux capacity evidence mismatch");
  const before = await capacityOccupied(capacityDirectory);
  const measured = proof.topology === "apple-worker-only" ? await deps.apple(proof.healthUrls) : deps.linux(proof.worker);
@@ -74,7 +77,7 @@ async function measure(file: string, deps: Collector, held?: LinuxAdmission) {
   sample: {
    observedAt, validUntil, isolated, cleanupConfirmed, healthy: proof.healthy && (!("healthy" in measured) || measured.healthy),
    ...("workerFreeCores" in measured && { linux: {
-    workerFreeCores: measured.workerFreeCores, workerFreeMemoryBytes: measured.workerFreeMemoryBytes,
+    proofDigest, workerFreeCores: measured.workerFreeCores, workerFreeMemoryBytes: measured.workerFreeMemoryBytes,
    } }),
    freeCores: Math.max(0, measured.freeCores), freeMemoryBytes: Math.max(0, measured.freeMemoryBytes),
    available, testsIdle: proof.topology === "apple-worker-only" || available,

@@ -31,7 +31,7 @@ async function fixture(run: (file: string, directory: string, change: (delta: ob
 
 test("Linux preserves proof expiry and the test slot", () => fixture(async (file, directory) => {
  const result = await collectCapacity(file, deps);
- expect(result).toEqual({ ...identity, sample: { ...resources, linux, observedAt: 1000, validUntil: 9000, healthy: true,
+ expect(result).toEqual({ ...identity, sample: { ...resources, linux: { ...linux, proofDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/) }, observedAt: 1000, validUntil: 9000, healthy: true,
   isolated: true, cleanupConfirmed: true, testsIdle: true, available: true } });
  const slot = await acquireCapacity(directory);
  expect(sampleRefusal((await collectCapacity(file, deps)).sample, 2000)).toBe("busy");
@@ -93,11 +93,15 @@ test("Linux evidence must cover overhead, competition, actual hierarchy and enfo
 }));
 
 test("the receiver remeasures against the held slot and exact proof without extending it", () => fixture(async (file, directory, change) => {
- const held = { ...identity, capacityDirectory: directory, observedAt: 1000, validUntil: 9000 };
+ const proofDigest = (await collectCapacity(file, deps)).sample.linux!.proofDigest;
+ const held = { ...identity, capacityDirectory: directory, observedAt: 1000, validUntil: 9000, proofDigest };
  await expect(verifyLinuxAdmission(file, held, deps)).rejects.toThrow();
  const slot = await acquireCapacity(directory);
  try {
   await verifyLinuxAdmission(file, held, deps);
+  await change({ worker: { ...worker, workerOverheadBytes: 0 } });
+  await expect(verifyLinuxAdmission(file, held, deps)).rejects.toThrow("mismatch");
+  await change({});
   for (const patch of [{ hostId: "other" }, { executorId: "other" }, { repository: "github:github.com/org/other" },
    { observedAt: 1001 }, { validUntil: 8999 }, { capacityDirectory: directory + "/other" }]) {
    await expect(verifyLinuxAdmission(file, { ...held, ...patch }, deps)).rejects.toThrow("mismatch");

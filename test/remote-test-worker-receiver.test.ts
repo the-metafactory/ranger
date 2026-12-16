@@ -183,7 +183,7 @@ for (const proof of ["unconfigured", "missing", "invalid"]) {
    projectId, credentialFile, socketDirectory: join(stateRoot, "s"),
    budgetCommand: [process.execPath, "-e", "console.log(" + JSON.stringify(JSON.stringify(budget)) + ")"], timeoutSeconds: 60,
   }), { mode: 0o600 });
-  const header = Buffer.from(JSON.stringify({ ...request, requiresSharedSlot: true, capacityObservedAt: now, capacityValidUntil: now + 30000 }) + "\n");
+  const header = Buffer.from(JSON.stringify({ ...request, requiresSharedSlot: true, capacityProofDigest: hash(source), capacityObservedAt: now, capacityValidUntil: now + 30000 }) + "\n");
   async function* input(submit: boolean) {
    yield header;
    if (submit) yield source;

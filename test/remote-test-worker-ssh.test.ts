@@ -525,6 +525,7 @@ test("the private pool honors the default, exact and automatic choices with rele
   expect((await transport.run(f.input)).code).toBe(0);
   const [request] = f.submissions;
   expect(request).toMatchObject({ executorId: placement ? "executor-1" : "executor-0", requiresSharedSlot: true });
+  expect(request.capacityProofDigest).toBe("sha256:" + "d".repeat(64));
   expect(JSON.stringify(request)).not.toMatch(/Birch|Atlas|host-|capacityFile/);
   const saved = await lookupPlacement(f.context.stateRoot, request.jobId);
   expect(saved?.targets.at(-1)).toMatchObject({ alias: placement ? "Birch" : "Atlas", decision: "selected" });
