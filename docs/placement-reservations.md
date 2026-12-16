@@ -47,6 +47,8 @@ A pool map uses `workerBackend.kind: ssh` and `workerBackend.pool: true`. All su
 
 A trusted operator supplies a capacity file bound to the same `hostId`, `executorId` and `repository`. Its `sample` holds epoch milliseconds `observedAt` and `validUntil`, booleans `healthy`, `isolated`, `available`, `cleanupConfirmed` and `testsIdle`, and numeric `freeCores` and `freeMemoryBytes`. Require all five checks, two free cores and 2.5 GiB available, leaving 1 GiB beyond the worker allowance. Samples expire after at most 30 seconds. Align clocks. Missing or uncertain readings cannot authorize a start. The executor needs a private `capacityDirectory`. Share it with any colocated test service. On a worker-only host, independently confirm remote tests are disabled before reporting `testsIdle`. An uncertain cleanup holds admission pending reconciliation. Never clear a pending row on a timeout alone.
 
+Linux SSH members additionally require a proof digest in `sample.linux.proofDigest` and readings in `sample.linux.workerFreeCores` and `sample.linux.workerFreeMemoryBytes` for two worker cores and 1.5 GiB headroom. The 1 GiB reserve applies on the physical host. See [Linux verification and migration](capacity-collector.md#linux-host-and-worker-checks) before upgrading either side. Apple over SSH requires the member setting `"capacityKind":"apple"`.
+
 The [one-shot collector](capacity-collector.md) can measure host resources and publish a private reading from independently verified operator evidence. No background polling runs by default.
 
 ### Confirmation and recovery

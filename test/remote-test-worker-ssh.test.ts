@@ -525,6 +525,7 @@ test("the private pool honors the default, exact and automatic choices with rele
   expect((await transport.run(f.input)).code).toBe(0);
   const [request] = f.submissions;
   expect(request).toMatchObject({ executorId: placement ? "executor-1" : "executor-0", requiresSharedSlot: true });
+  expect(request.capacityProofDigest).toBe("sha256:" + "d".repeat(64));
   expect(JSON.stringify(request)).not.toMatch(/Birch|Atlas|host-|capacityFile/);
   const saved = await lookupPlacement(f.context.stateRoot, request.jobId);
   expect(saved?.targets.at(-1)).toMatchObject({ alias: placement ? "Birch" : "Atlas", decision: "selected" });
@@ -539,7 +540,7 @@ test("legacy endpoints, pool exclusions and mismatched or stale evidence cannot 
  await f.configure({ exclude: ["first"] });
  await expect(request()).rejects.toThrow("No eligible worker executor (excluded)");
  await f.configure();
- await f.sample(0, { observedAt: Date.now() - 50_000, validUntil: Date.now() - 10_000 });
+ await f.sample(0, { observedAt: Date.now() - 35_000, validUntil: Date.now() - 10_000 });
  await expect(request()).rejects.toThrow("No eligible worker executor (stale)");
  await f.sample(0);
  await f.configure({ targets: [{ ...f.members[0], capacityFile: f.members[1].capacityFile }] });
@@ -723,7 +724,9 @@ async function mixedPool() {
  };
  const configure = (change = {}) => f.configure({ targets: [{ ...f.members[0], endpoint: { ...endpoint, ...change } }, f.members[1]] });
  await configure();
- return { ...f, endpoint, configure };
+ const sample = () => f.sample(0, { linux: undefined });
+ await sample();
+ return { ...f, endpoint, configure, sample };
 }
 
 test("a mixed pool keeps SSH placement and rejects ambiguous local endpoints", async () => {
@@ -788,7 +791,7 @@ fi
   await chmod(binary, 0o500);
   const pins = { connector: binary, socketPath: socket, receiverUid: uid, connectorSha256: createHash("sha256").update(await readFile(binary)).digest("hex") };
   await f.configure(pins);
-  await f.sample(0);
+  await f.sample();
   const transport = await configuredWorkerTransport(f.config, f.context);
   await expect(transport.run(f.input)).rejects.toThrow(WorkerSubmissionPending);
   const bytes = await readFile(config + ".submit");

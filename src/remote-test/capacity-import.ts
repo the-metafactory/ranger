@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { privateDirectory, syncDirectory } from "./artifacts.ts";
 import { privateOperatorPath } from "./baseline.ts";
 import { readSavedWorkerEvidence, saveJob } from "./private-io.ts";
-import { CapacityReadingSchema, matchesCapacity, readWorkerConfig, validateCapacityWindow, type WorkerPool } from "./worker-pool.ts";
+import { CapacityReadingSchema, matchesCapacity, matchesIdentity, readWorkerConfig, validateCapacityWindow, type WorkerPool } from "./worker-pool.ts";
 
 async function receive(input: AsyncIterable<Uint8Array>) {
  const body = Buffer.alloc(8192);
@@ -75,7 +75,7 @@ export async function importCapacity(poolFile: string, handle: string, input: As
  let published = false;
  try {
   const saved = await previous(path);
-  if (saved && (!matchesCapacity(saved, target) || reading.sample.observedAt <= saved.sample.observedAt)) throw Error("Conflicting or replayed capacity reading");
+  if (saved && (!matchesIdentity(saved, target) || reading.sample.observedAt <= saved.sample.observedAt)) throw Error("Conflicting or replayed capacity reading");
   if (!isDeepStrictEqual(pool, await readWorkerConfig(poolFile))) throw Error("Worker pool changed");
   validateCapacityWindow(reading.sample, now(), start);
   await rename(pending, path);

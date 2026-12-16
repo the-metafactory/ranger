@@ -20,6 +20,7 @@ export type WorkerEndpoint = z.infer<typeof WorkerEndpointSchema>;
 
 const member = PlacementCandidateSchema.pick({ handle: true, alias: true, hostId: true }).extend({
  endpoint: WorkerEndpointSchema,
+ capacityKind: z.literal("apple").optional(),
  manualOnly: z.boolean().default(false),
  capacityFile: z.string().max(4096).refine(isAbsolute),
 }).strict();
@@ -57,14 +58,22 @@ export function validateCapacityWindow({ observedAt, validUntil }: Pick<z.infer<
  }
 }
 
-export function matchesCapacity(reading: z.infer<typeof CapacityReadingSchema>, { endpoint, hostId }: z.infer<typeof member>) {
+export function matchesIdentity(reading: z.infer<typeof CapacityReadingSchema>, { endpoint, hostId }: z.infer<typeof member>) {
  return reading.executorId === endpoint.executorId && reading.hostId === hostId && reading.repository === endpoint.repository;
+}
+
+export function matchesCapacity(reading: z.infer<typeof CapacityReadingSchema>, target: z.infer<typeof member>) {
+ const apple = "transport" in target.endpoint || target.capacityKind === "apple";
+ return matchesIdentity(reading, target) && apple === (reading.sample.linux === undefined);
 }
 
 async function capacity(target: z.infer<typeof member>) {
  try {
   const result = CapacityReadingSchema.safeParse(await readSavedWorkerEvidence(target.capacityFile));
-  if (result.success && matchesCapacity(result.data, target)) return result.data.sample;
+  if (result.success && matchesCapacity(result.data, target)) {
+   const { observedAt, validUntil } = result.data.sample;
+   if (validUntil > observedAt && validUntil - observedAt <= PLACEMENT_MAX_AGE_MS) return result.data.sample;
+  }
  } catch (error) {
   if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
  }

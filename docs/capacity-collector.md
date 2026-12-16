@@ -20,15 +20,41 @@ Supply one private JSON proof per observation. This example has deliberately exp
   "cleanupConfirmed": true,
   "healthy": true,
   "topology": "linux-shared",
-  "sharedTestSlotVerified": true
+  "sharedTestSlotVerified": true,
+  "worker": {
+    "workerCgroup": "/example.slice/worker.scope",
+    "hostOverheadBytes": 268435456,
+    "workerOverheadBytes": 134217728,
+    "workerBusyCores": 0,
+    "hierarchyVerified": true,
+    "limitsVerified": true
+  }
 }
 ```
 
 Match the pool member and the actual receiver directory. Start the clock at the earliest underlying check in epoch milliseconds. Limit validity to 30 seconds from that time or the earliest evidence expiry, whichever comes first. Synchronize clocks. Issue a new observation only after rechecking all facts. Never refresh timestamps on a saved proof.
 
 - Confirm the approved isolation and limits, service readiness and absence of unresolved teardown or ledger uncertainty. Report a failed check as false. Stop on unknown evidence.
-- For Linux verify every test and worker ingress shares that exact physical slot. Run in the worker's effective cgroup hierarchy with the full cgroup v2 mount visible. The reader bounds available CPU parallelism and memory by ancestor quotas and headroom under both memory limits, then subtracts rounded-up one-minute load from CPU capacity. Missing controls or a changed membership prevent collection.
-- For Apple remove `sharedTestSlotVerified`, use `"topology": "apple-worker-only"` and supply `"remoteTestsDisabled": true` and `"healthUrls": ["http://127.0.0.1:4001/", "http://127.0.0.1:4001/ready"]` with the two actual approved loopback routes. First [verify independent test exclusion](remote-worker-ssh.md#verify-local-ingress). A free slot cannot establish that fact. The collector repeats the receiver's health probes, free-page reading and CPU and VM overhead deductions.
+- For Linux verify every test and worker ingress shares that exact physical slot. Verify the hierarchy, limits and usage below independently for each observation. The example numbers are illustrative and grant no capacity.
+- For Apple remove `worker` and `sharedTestSlotVerified`, use `"topology": "apple-worker-only"` and supply `"remoteTestsDisabled": true` and `"healthUrls": ["http://127.0.0.1:4001/", "http://127.0.0.1:4001/ready"]` with the two actual approved loopback routes. First [verify independent test exclusion](remote-worker-ssh.md#verify-local-ingress). A free slot cannot establish that fact. The collector repeats the receiver's health probes, free-page reading and CPU and VM overhead deductions.
+
+## Linux host and worker checks
+
+Run the collector and receiver under the same non-root account in the exact cgroup v2 path reported by `/proc/self/cgroup` after `0::`. Record that path in `workerCgroup`. Check the full mount and effective CPU sets. Independently verify that the receiver, runtime helpers and actual Podman workload are subject to the measured constraints. A login session, a sibling scope or an unverified runtime parent cannot establish this. If the deployment cannot establish the relationship, withhold the proof.
+
+Measure additional peak memory needed to start and supervise the worker. Include all incremental overhead in `hostOverheadBytes` and the portion charged within the worker hierarchy in `workerOverheadBytes`. Existing charges already enter the readings. Use a conservative upper bound on competing CPU use across the worker hierarchy, including support processes, for `workerBusyCores`. Report zero only with independent evidence. Leave the worker unavailable if any bound, effective limit or placement is uncertain.
+
+- The host must have two online cores left after rounded-up one-minute load. The smaller of `MemFree` and `MemAvailable` must cover the additional overhead, 1.5 GiB allocation and 1 GiB reserve. Cached pages earn no extra credit.
+- The worker must separately have two cores after affinity, parallelism, each ancestor quota and rounded-up competition. At each level the smaller of `memory.high` and `memory.max` less `memory.current` must cover 1.5 GiB and incremental worker overhead. A 1.5 GiB parent already carrying other charges cannot fit the full allocation.
+- Set `hierarchyVerified` and `limitsVerified` only after independently confirming the execution path and enforcement, including two cores, 1.5 GiB, zero swap and 256 PIDs for the container. The worker bootstrap checks container-visible limits again before cloning. It cannot see all parent constraints.
+
+For a placed Podman worker add `"linuxCapacity": {"hostId":"host-one","proofFile":"/private/worker/proof.json"}` to the private receiver configuration alongside `executorId`. Use the same private proof as collection. After acquiring the slot, the receiver requires matching identity, directory, timestamps and SHA-256 digest of the parsed proof and repeats the resource check before reading the model credential. The private request carries only the digest and timing of the proof. The digest binds the independently supplied bounds and policy to that observation. Keep proof contents stable through that check. A changed observation requires fresh placement. Completed result lookup does not require a current proof.
+
+An explicitly configured Linux pool receiver refuses new unplaced submissions. Existing ledger lookups remain available.
+
+## Migration
+
+Drain pending work before upgrading the collector, importer, coordinator and receiver together. SSH pool members default to Linux and require `workerFreeCores`, `workerFreeMemoryBytes` and `proofDigest` in `sample.linux`. Older host-only files are ineligible. A newer matching observation can replace an older file. For a verified Apple SSH member set `"capacityKind":"apple"` on the pool member. Unix members already use Apple readings. Leave the Linux receiver field out of Apple configuration. Keep standalone placement defaults and endpoint pins unchanged.
 
 ## Collect and import
 

@@ -5,6 +5,7 @@ import { SubstratesSchema } from "../config.ts";
 import { hookStopReason } from "../substrate.ts";
 import { AppleReceiverSchema, type AppleReceiverDeps } from "./apple-receiver.ts";
 import { NameSchema, RepositoryIdSchema } from "./contract.ts";
+import { verifyLinuxAdmission } from "./collect-capacity.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { readBundleSnapshot } from "./ssh-client.ts";
 import { readSshHeader } from "./ssh-server.ts";
@@ -20,8 +21,9 @@ const ReceiverSchema = z.object({
  stateRoot: absolute,
  configFile: absolute,
  apple: AppleReceiverSchema.optional(),
+ linuxCapacity: z.object({ hostId: NameSchema, proofFile: absolute }).strict().optional(),
  substrates: SubstratesSchema.default({}),
-}).strict();
+}).strict().refine(r => !(r.apple && r.linuxCapacity));
 
 async function execute(root: string, request: WorkerRequest, source: Buffer, transport: ContainerWorkerTransport): Promise<RecordedPass> {
  const dir = await mkdtemp(join(root, "pass-"));
@@ -59,7 +61,7 @@ async function execute(root: string, request: WorkerRequest, source: Buffer, tra
 export type ReceiverMode = "standard" | "worker-only" | "unix";
 
 export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unknown, transport?: ContainerWorkerTransport, deps?: AppleReceiverDeps, mode: ReceiverMode = "standard") {
- const { executorId, repository, stateRoot, configFile, substrates, apple } = ReceiverSchema.parse(config);
+ const { executorId, repository, stateRoot, configFile, substrates, apple, linuxCapacity } = ReceiverSchema.parse(config);
  const expected = apple && "workerOnly" in apple ? apple.transport ?? "worker-only" : "standard";
  if (mode !== expected) throw Error("Apple receiver mode mismatch");
  const { iterator, header, rest } = await readSshHeader(input);
@@ -88,9 +90,20 @@ export async function serveWorker(input: AsyncIterable<Uint8Array>, config: unkn
    if (count !== request.sourceBytes || workerBundleDigest(source) !== request.sourceDigest) throw Error("Invalid worker source");
    const runner = transport ?? createContainerWorkerTransport({ kind: "container", configFile, stateRoot }, {
     config: { substrates }, deadlineMs: request.deadlineMs, capacityValidUntil: request.capacityValidUntil,
+    ...(!apple && request.requiresSharedSlot && { verifyLinuxCapacity: async (capacityDirectory: string) => {
+     const { capacityObservedAt: observedAt, capacityValidUntil: validUntil } = request;
+     if (!linuxCapacity || !request.capacityProofDigest || observedAt === undefined || validUntil === undefined) throw Error("Linux capacity proof required");
+     await verifyLinuxAdmission(linuxCapacity.proofFile, {
+      hostId: linuxCapacity.hostId, executorId, repository, capacityDirectory, observedAt, validUntil, proofDigest: request.capacityProofDigest,
+     });
+    } }),
     ...(apple && { appleReceiver: { policy: apple, executorId, deps } }),
    });
-   pass = await runRecordedPass(stateRoot, request, () => execute(stateRoot, request, source, runner));
+   pass = await runRecordedPass(stateRoot, request, async () => {
+    if (linuxCapacity && !request.requiresSharedSlot) throw new WorkerNotLaunched("Linux pool placement required", undefined, "policy");
+    if (apple && request.capacityProofDigest) throw new WorkerNotLaunched("Unexpected Linux proof", undefined, "policy");
+    return execute(stateRoot, request, source, runner);
+   });
   }
   if (!pass) throw Error("Worker result unavailable");
   return { receipt: pass.receipt, bundle: pass.bundle?.toString("base64") ?? null };

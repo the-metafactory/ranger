@@ -2,8 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { appleMeasurements } from "./apple-admission.ts";
 import { capacityDirectorySchema, capacityOccupied } from "./capacity.ts";
-import { linuxResources } from "./linux-resources.ts";
+import { linuxResources, type LinuxResourcePolicy } from "./linux-resources.ts";
+import { sampleRefusal } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
+import { workerBundleDigest } from "./worker-ledger.ts";
 import { CapacityReadingSchema, validateCapacityWindow } from "./worker-pool.ts";
 
 const base = CapacityReadingSchema.omit({ sample: true }).extend({
@@ -17,31 +19,66 @@ const proofSchema = z.discriminatedUnion("topology", [
   topology: z.literal("apple-worker-only"), remoteTestsDisabled: z.literal(true),
   healthUrls: z.tuple([z.string(), z.string()]),
  }).strict(),
- base.extend({ topology: z.literal("linux-shared"), sharedTestSlotVerified: z.literal(true) }).strict(),
+ base.extend({
+  topology: z.literal("linux-shared"), sharedTestSlotVerified: z.literal(true),
+  worker: z.object({
+   workerCgroup: z.string().min(2).max(4096), hierarchyVerified: z.literal(true), limitsVerified: z.literal(true),
+   hostOverheadBytes: z.number().int().safe().nonnegative(), workerOverheadBytes: z.number().int().safe().nonnegative(),
+   workerBusyCores: z.number().finite().nonnegative(),
+  }).strict().refine(w => w.workerOverheadBytes <= w.hostOverheadBytes),
+ }).strict(),
 ]);
 
 interface Collector {
  now(): number;
  apple(urls: readonly string[]): ReturnType<typeof appleMeasurements>;
- linux(): ReturnType<typeof linuxResources>;
+ linux(policy: LinuxResourcePolicy): ReturnType<typeof linuxResources>;
 }
 
-export async function collectCapacity(file: string, deps: Collector = { now: Date.now, apple: appleMeasurements, linux: linuxResources }) {
+const defaults: Collector = { now: Date.now, apple: appleMeasurements, linux: linuxResources };
+
+export interface LinuxAdmission {
+ proofDigest: string;
+ hostId: string;
+ executorId: string;
+ repository: string;
+ capacityDirectory: string;
+ observedAt: number;
+ validUntil: number;
+}
+
+export function collectCapacity(file: string, deps: Collector = defaults) {
+ return measure(file, deps);
+}
+
+export async function verifyLinuxAdmission(file: string, held: LinuxAdmission, deps: Collector = defaults) {
+ const { sample } = await measure(file, deps, held);
+ if (!sample.linux || sampleRefusal(sample, deps.now())) throw Error("Linux worker unavailable");
+}
+
+async function measure(file: string, deps: Collector, held?: LinuxAdmission) {
  const proof = proofSchema.parse(await readSavedWorkerEvidence(file));
  const { observedAt, validUntil, capacityDirectory, hostId, executorId, repository, isolated, cleanupConfirmed } = proof;
  const start = deps.now();
  validateCapacityWindow(proof, start);
- const occupied = await capacityOccupied(capacityDirectory);
- const measured = proof.topology === "apple-worker-only"
-  ? await deps.apple(proof.healthUrls) : { ...deps.linux(), healthy: proof.healthy };
- const available = !occupied && !await capacityOccupied(capacityDirectory);
+ const proofDigest = workerBundleDigest(Buffer.from(JSON.stringify(proof)));
+ if (held && (proof.topology !== "linux-shared" || !isDeepStrictEqual(held, {
+  hostId, executorId, repository, capacityDirectory, observedAt, validUntil, proofDigest,
+ }))) throw Error("Linux capacity evidence mismatch");
+ const before = await capacityOccupied(capacityDirectory);
+ const measured = proof.topology === "apple-worker-only" ? await deps.apple(proof.healthUrls) : deps.linux(proof.worker);
+ const after = await capacityOccupied(capacityDirectory);
+ const available = before === !!held && after === !!held;
  const latest = proofSchema.parse(await readSavedWorkerEvidence(file));
  validateCapacityWindow(proof, deps.now(), start);
  if (!isDeepStrictEqual(proof, latest)) throw Error("Capacity proof changed");
  return CapacityReadingSchema.parse({
   hostId, executorId, repository,
   sample: {
-   observedAt, validUntil, isolated, cleanupConfirmed, healthy: proof.healthy && measured.healthy,
+   observedAt, validUntil, isolated, cleanupConfirmed, healthy: proof.healthy && (!("healthy" in measured) || measured.healthy),
+   ...("workerFreeCores" in measured && { linux: {
+    proofDigest, workerFreeCores: measured.workerFreeCores, workerFreeMemoryBytes: measured.workerFreeMemoryBytes,
+   } }),
    freeCores: Math.max(0, measured.freeCores), freeMemoryBytes: Math.max(0, measured.freeMemoryBytes),
    available, testsIdle: proof.topology === "apple-worker-only" || available,
   },
