@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { REMOTE_TEST_LIMITS } from "./profiles.ts";
 import { privateDirectory } from "./artifacts.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { NameSchema, RemoteTestJobSchema, RepositoryIdSchema, Sha256Schema } from "./contract.ts";
@@ -345,6 +346,7 @@ export function advancePlacement(root: string, owner: PlacementOwner, revision: 
 }
 
 export const PlacementSampleSchema = z.object({
+ linux: z.object({ workerFreeCores: stamp, workerFreeMemoryBytes: stamp }).strict().optional(),
  observedAt: stamp, validUntil: stamp, healthy: z.boolean(), isolated: z.boolean(),
  freeMemoryBytes: stamp, freeCores: z.number().finite().nonnegative(), available: z.boolean(),
  cleanupConfirmed: z.boolean(), testsIdle: z.boolean(),
@@ -374,7 +376,7 @@ type Admission =
  | { kind: "conflict" }
  | { kind: "replay"; record: PlacementRecord };
 
-const MEMORY_WITH_RESERVE = (1.5 + 1) * 1024 ** 3;
+const MEMORY_WITH_RESERVE = REMOTE_TEST_LIMITS.memoryBytes + 1024 ** 3;
 function ineligible(
  item: PlacementCandidate, request: Pick<WorkerRequest, "repository" | "deadlineMs">, mode: PlacementRecord["mode"],
  excluded: readonly string[], now: number,
@@ -392,7 +394,9 @@ export function sampleRefusal(sample: PlacementCandidate["sample"], now: number)
  if (!sample.isolated) return "policy";
  if (!sample.healthy || !sample.cleanupConfirmed) return "unavailable";
  if (!sample.testsIdle || !sample.available) return "busy";
- if (sample.freeCores < 2 || sample.freeMemoryBytes < MEMORY_WITH_RESERVE) return "capacity";
+ if (sample.linux && (sample.linux.workerFreeCores < REMOTE_TEST_LIMITS.cpuCores ||
+  sample.linux.workerFreeMemoryBytes < REMOTE_TEST_LIMITS.memoryBytes)) return "capacity";
+ if (sample.freeCores < REMOTE_TEST_LIMITS.cpuCores || sample.freeMemoryBytes < MEMORY_WITH_RESERVE) return "capacity";
  return undefined;
 }
 

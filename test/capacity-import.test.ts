@@ -42,6 +42,28 @@ test("an exact member receives a private fresh reading without extending its lif
  expect(sampleRefusal(member.sample, f.value.sample.validUntil)).toBe("stale");
 });
 
+test("Linux pools refuse host-only input on disk and import, allowing a newer complete replacement", async () => {
+ const f = await fixture();
+ const legacy = { ...f.value, sample: { ...f.value.sample, linux: undefined } };
+ await expect(f.send(legacy)).rejects.toThrow();
+ await writeFile(f.path, JSON.stringify({ ...legacy, sample: { ...legacy.sample, observedAt: f.now - 1500 } }));
+ const pool = await readWorkerConfig(f.configFile);
+ if (!("targets" in pool)) throw Error("Expected pool");
+ expect((await poolCandidates(pool, f.now))[0].sample).toBeUndefined();
+ await f.send();
+ expect((await poolCandidates(pool, f.now))[0].sample).toEqual(f.value.sample);
+ await writeFile(f.path, JSON.stringify({ ...f.value, sample: { ...f.value.sample, validUntil: f.now + 30000 } }));
+ expect((await poolCandidates(pool, f.now))[0].sample).toBeUndefined();
+});
+
+test("an explicitly configured Apple SSH member requires host-only readings", async () => {
+ const f = await fixture();
+ await f.configure({ targets: [{ ...f.targets[0], capacityKind: "apple" }] });
+ await expect(f.send()).rejects.toThrow();
+ await f.send({ ...f.value, sample: { ...f.value.sample, linux: undefined } });
+ expect((await f.read()).sample.linux).toBeUndefined();
+});
+
 test("a newer refusal replaces readiness atomically and older or repeated readings cannot restore it", async () => {
  const f = await fixture();
  const before = await stat(f.path);

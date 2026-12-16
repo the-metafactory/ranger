@@ -118,7 +118,45 @@ const PROGRAM_INPUT: ProgramInput = {
 
 const programFor = (over: Partial<ProgramInput> = {}) => workerContainerProgram({ ...PROGRAM_INPUT, ...over });
 
+const workerControls = (changes: Record<string, string | undefined> = {}) => {
+ const files: Record<string, string | undefined> = {
+  "/proc/self/status": "Name:\tbun\nCpus_allowed_list:\t1,4",
+  "cpu.max": "100000 50000", "memory.max": "1610612736", "memory.swap.max": "0", "pids.max": "256", ...changes,
+ };
+ return { ...fs, promises: { readFile: async (path: string) => {
+  const value = files[path.replace(/^\/sys\/fs\/cgroup\//, "")];
+  if (value === undefined) throw Error("Missing controller");
+  return value + "\n";
+ } } };
+};
+
 describe("container worker program", () => {
+ test("invalid effective limits prevent even the first clone", async () => {
+  const program = programFor().replace(/^import .*$/gm, "");
+  for (const [key, value] of [
+   ["/proc/self/status", "Cpus_allowed_list: 7"], ["/proc/self/status", "Cpus_allowed_list: 1,1"],
+   ["/proc/self/status", "Cpus_allowed_list: 1-2\nCpus_allowed_list: 1-2"],
+   ["/proc/self/status", "Cpus_allowed_list: 1-3,bad"], ["/proc/self/status"],
+   ["cpu.max", "max 100000"], ["cpu.max", "200001 100000"], ["cpu.max", "199999 100000"],
+   ["cpu.max", "0 0"], ["cpu.max", "2e5 100000"], ["cpu.max", "200000 100000 extra"],
+   ["memory.max", "max"], ["memory.max", "1610612735"], ["memory.swap.max", "1"], ["pids.max", "257"],
+   ["cpu.max"], ["memory.max"], ["memory.swap.max"], ["pids.max"],
+  ]) {
+   let spawned = false, report = "";
+   await runInNewContext(program, {
+    fs: workerControls({ [key]: value }), performance,
+    Bun: {
+     spawn: () => { spawned = true; throw Error("Unexpected clone"); },
+     file: () => ({ text: async () => "0" }),
+     write: (_stream: unknown, text: string) => { report = text; },
+    },
+    process: { getuid: () => 10001, exit: () => {} },
+   });
+   expect(spawned).toBe(false);
+   expect(JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length)).status).toBe("infra_failed");
+  }
+ });
+
  test("the generated in-container program parses", () => {
   const program = programFor();
   expect(() => new Bun.Transpiler({ loader: "ts" }).transformSync(program)).not.toThrow();
@@ -654,7 +692,7 @@ describe("container measurements", () => {
  });
 });
 
-test("the wrapper times checkout, bridge readiness, execution and return and reads only the worker cgroup peak", async () => {
+test("the wrapper accepts noncontiguous CPU affinity, times checkout, bridge readiness, execution and return and reads only the worker cgroup peak", async () => {
  const blocked = () => { throw Error("blocked"); };
  const read = (s: string) => new Response(s).body;
  for (const peak of ["12345", "0", "", "unavailable"]) {
@@ -687,9 +725,9 @@ test("the wrapper times checkout, bridge readiness, execution and return and rea
   };
   let tick = 0;
   await runInNewContext(isolated, {
-   fs, Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
+   fs: workerControls(), Bun: bun, Date: { now: () => NOW + 5 }, performance: { now: () => tick += 10 },
    lookup: blocked, connect: blocked, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
-   process: { stderr: { write: () => {} }, exit: blocked },
+   process: { getuid: () => 10001, stderr: { write: () => {} }, exit: blocked },
    fetch: async (url: string, init: { body: string }) => {
     if (!url.startsWith("http://127.0.0.1:")) return blocked();
     probeBody = JSON.parse(init.body);
@@ -781,8 +819,8 @@ test("the generated wrapper reads only a bounded regular untracked report from a
    write: (_stream: unknown, text: string) => { report = text; },
   };
   await runInNewContext(source, {
-   fs, Bun: bun, performance, lookup: block, connect: block, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
-   process: { stderr: { write: () => {} }, exit: () => {} },
+   fs: workerControls(), Bun: bun, performance, lookup: block, connect: block, AbortSignal, TextDecoder, Response, setTimeout, clearTimeout,
+   process: { getuid: () => 10001, stderr: { write: () => {} }, exit: () => {} },
    fetch: async (url: string) => url.startsWith("http://127.0.0.1:") ? { status: 200 } : block(),
   });
   const outcome = JSON.parse(report.trim().slice(WORKER_RESULT_MARKER.length));

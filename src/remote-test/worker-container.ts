@@ -10,7 +10,7 @@ import { hookStopReason } from "../substrate.ts";
 import { isOperatorPrivate, privateOperatorPath } from "./baseline.ts";
 import { WorkerNotLaunched } from "./worker-ledger.ts";
 import { acquireCapacity, capacityDirectorySchema } from "./capacity.ts";
-import { isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
+import { controllerCheck, isolatedContainerFlags, podmanLauncher, type ExecutorLauncher } from "./executor.ts";
 import { CONTAINER_BOOTSTRAP_FLAGS } from "./isolation.ts";
 import { readPrivateJson } from "./private-io.ts";
 import { REMOTE_TEST_LIMITS } from "./profiles.ts";
@@ -65,6 +65,7 @@ export interface ContainerWorkerOptions {
  appleLauncher?: ExecutorLauncher;
  appleFramework?: AppleFrameworkProbe;
  appleReceiver?: AppleReceiver;
+ verifyLinuxCapacity?: (directory: string) => Promise<void>;
  startEgress?: (input: { agent: "codex"; socketPath: string; credential: string; projectId: string }) => ReturnType<typeof startWorkerEgress>;
  deadlineMs?: number;
  capacityValidUntil?: number;
@@ -173,6 +174,7 @@ function commitEnv(author: CommitIdentity): Record<string, string> {
 const containerPath = (relative: string) => `/work/${relative}`;
 
 export function workerContainerProgram(input: {
+ runtime?: "apple" | "podman";
  startedAt?: number;
  sourceFile: string;
  returnFile: string;
@@ -251,6 +253,7 @@ const bridgeReady = async (child) => {
  } finally { clearTimeout(timer); }
 };
 const run = async () => {
+ ${input.runtime === "apple" ? "" : controllerCheck(REMOTE_TEST_LIMITS, "worker")}
  let last = performance.now();
  const finish = (key) => {
   const current = performance.now();
@@ -386,6 +389,13 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
     await capacity.release();
     return { notLaunched: true, refusal: "expired", code: 1, stdout: "", stderr: "Worker capacity expired" };
    }
+   if (options.verifyLinuxCapacity && config.capacityDirectory && !apple) {
+    try { await options.verifyLinuxCapacity(config.capacityDirectory); }
+    catch (error) {
+     await capacity.release();
+     throw new WorkerNotLaunched("Linux capacity unavailable", { cause: error }, "unavailable");
+    }
+   }
    const credential = apple && !receiver ? CODEX_BRIDGE_PLACEHOLDER : await readPrivateCredential(config.credentialFile, !!receiver).catch(async (error: unknown) => {
     await capacity.release();
     if (receiver) throw new WorkerNotLaunched("Apple proxy credential unavailable", undefined, "unavailable");
@@ -439,6 +449,7 @@ export function createContainerWorkerTransport(selection: ContainerWorkerSelecti
      if (!Array.isArray(inspected) || inspected.length !== 1 || inspected[0]?.Digest !== config.imageReference.split("@")[1]) throw Error("Pinned worker image is unavailable");
     }
     const program = workerContainerProgram({
+     runtime: config.runtime,
      startedAt,
      sourceFile,
      returnFile,

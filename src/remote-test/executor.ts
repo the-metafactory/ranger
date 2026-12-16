@@ -1,3 +1,4 @@
+import { cpuListSource } from "./linux-cpu-source.ts" with { type: "macro" };
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -54,6 +55,22 @@ function engineLauncher(engine: "podman" | "container", keys: string[]): Executo
 export const podmanLauncher = engineLauncher("podman", ["PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"]);
 export const appleLauncher = engineLauncher("container", ["PATH", "HOME"]);
 
+export function controllerCheck(budget: ContainerBudget, role: "worker" | "test") {
+ const worker = role === "worker";
+ const affinity = worker ? `
+ ${cpuListSource()}
+ const status = await fs.promises.readFile("/proc/self/status", "utf8");
+ const allowed = status.split("\\n").filter(line => line.startsWith("Cpus_allowed_list:"));
+ if (allowed.length !== 1 || cpuList(allowed[0].slice("Cpus_allowed_list:".length).trim())
+     .reduce((n, range) => n + range.end - range.first + 1, 0) < ${budget.cpuCores}) throw Error("Insufficient worker CPU affinity");` : "";
+ return `${affinity}
+ const value = async name => (await ${worker ? "fs.promises" : "fs"}.readFile("/sys/fs/cgroup/"+name,"utf8")).trim();
+ const fields = (await value("cpu.max")).split(/\\s+/);
+ const cpu = fields.map(Number);
+ if (process.getuid() === 0 || cpu.length !== 2 || !fields.every(field => /^\\d+$/.test(field)) || !cpu.every(Number.isSafeInteger) || cpu[0] <= 0 || cpu[1] <= 0 || cpu[0]/cpu[1] ${worker ? "!==" : ">"} ${budget.cpuCores} ||
+     await value("memory.max") !== "${budget.memoryBytes}" || await value("memory.swap.max") !== "0" || await value("pids.max") !== "${budget.pids}") throw Error("Required controller enforcement unavailable");`;
+}
+
 /** Only this wrapper writes stdout. Child output is drained onto stderr for
  * bounded private host capture. Check actual
  * cgroup files before the first reviewed command, not just requested flags. */
@@ -64,10 +81,7 @@ let result = {status:"infra_failed",exitCode:null};
 let ran = false;
 ${reviewed ? 'let skipped = 0; result.coverage = {requiredSkippedTests:null};' : ''}
 try {
- const value = async name => (await fs.readFile("/sys/fs/cgroup/"+name,"utf8")).trim();
- const cpu = (await value("cpu.max")).split(/\\s+/).map(Number);
- if (process.getuid() === 0 || cpu.length !== 2 || !cpu.every(Number.isFinite) || cpu[0] <= 0 || cpu[1] <= 0 || cpu[0]/cpu[1] > ${budget.cpuCores} ||
-     await value("memory.max") !== "${budget.memoryBytes}" || await value("memory.swap.max") !== "0" || await value("pids.max") !== "${budget.pids}") throw Error("Required controller enforcement unavailable");
+ ${controllerCheck(budget, "test")}
  ${reviewed ? reviewedBootstrap(lockDigest!, reviewed.sidecars.length > 0) : ''}
  for (const argv of ${JSON.stringify(commands)}) {
   let summary = "";

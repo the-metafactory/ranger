@@ -21,11 +21,13 @@ test("offline measurements pass through the CLI to placement without exposing pr
   const observedAt = Date.now();
   await writeFile(proof, JSON.stringify({
    hostId, executorId, repository, capacityDirectory: root, observedAt, validUntil: observedAt + 25000,
-   topology: "linux-shared", sharedTestSlotVerified: true, healthy: true, isolated: true, cleanupConfirmed: true,
+   topology: "linux-shared", sharedTestSlotVerified: true,
+   worker: { workerCgroup: "/worker", hostOverheadBytes: 4096, workerOverheadBytes: 1024,
+    workerBusyCores: 0, hierarchyVerified: true, limitsVerified: true }, healthy: true, isolated: true, cleanupConfirmed: true,
   }), { mode: 0o600 });
   const reading = await collectCapacity(proof, {
    now: Date.now, apple: async () => { throw Error("Unexpected Apple probe"); },
-   linux: () => ({ freeMemoryBytes: 4 * 1024 ** 3, freeCores: 3 }),
+   linux: () => ({ freeMemoryBytes: 4 * 1024 ** 3, freeCores: 3, workerFreeCores: 2, workerFreeMemoryBytes: 2 * 1024 ** 3 }),
   });
   const args = ["import", pool.configFile, handle];
   const pipe = () => Bun.spawn(command(args), {

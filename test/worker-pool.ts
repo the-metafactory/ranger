@@ -24,6 +24,7 @@ export async function workerPool(stateRoot: string, repository: string, execute:
  const sample = (i: number, changes: Partial<NonNullable<PlacementCandidate["sample"]>> = {}) => {
   const { hostId, endpoint: { executorId }, capacityFile } = targets[i];
   return save(capacityFile, { hostId, executorId, repository, sample: {
+   linux: { workerFreeCores: 2, workerFreeMemoryBytes: 1.5 * 1024 ** 3 },
    observedAt: Date.now() - 1000, validUntil: Date.now() + 20_000, healthy: true, isolated: true,
    freeCores: 2, freeMemoryBytes: 3 * 1024 ** 3, available: true, testsIdle: true, cleanupConfirmed: true, ...changes,
   } });

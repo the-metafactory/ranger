@@ -8,11 +8,15 @@ const mount = "38 28 0:31 / /sys/fs/cgroup rw,nosuid,nodev - cgroup2 cgroup rw\n
 const membership = "0::/user.slice/worker.scope\n";
 const gib = 1024 ** 3;
 
+const policy = { workerCgroup: "/user.slice/worker.scope", hostOverheadBytes: gib / 2, workerOverheadBytes: gib / 4, workerBusyCores: 0 };
+
 function fixture() {
  const files = new Map([
   ["/proc/self/cgroup", membership],
   ["/proc/self/mountinfo", mount],
-  ["/proc/meminfo", "MemTotal: 16777216 kB\nMemAvailable:    8388608 kB\n"],
+  ["/proc/meminfo", "MemTotal: 16777216 kB\nMemFree: 4194304 kB\nMemAvailable:    8388608 kB\n"],
+  ["/sys/devices/system/cpu/online", "0-7\n"],
+  ["/proc/self/status", "Name:\tbun\nCpus_allowed_list:\t0-1,4,6-7\n"],
   ["/proc/loadavg", "1.02 0.59 0.38 1/185 1031\n"],
  ]);
  for (const dir of [parent, leaf]) {
@@ -29,9 +33,34 @@ function fixture() {
  return { files, deps };
 }
 
-test("Linux capacity subtracts rounded load from available cores and converts MemAvailable to bytes", () => {
+test("host load and reserve stay separate from a two-core worker with sufficient charged headroom", () => {
+ const { files, deps } = fixture();
+ files.set(leaf + "/cpu.max", "200000 100000");
+ files.set(leaf + "/memory.max", String(2.75 * gib));
+ expect(linuxResources(policy, deps)).toEqual({
+  freeCores: 6, freeMemoryBytes: 3.5 * gib, workerFreeCores: 2, workerFreeMemoryBytes: 1.5 * gib,
+ });
+ files.set("/proc/meminfo", "MemTotal: 16777216 kB\nMemFree: 4194304 kB\nMemAvailable: 2097152 kB\n");
+ expect(linuxResources(policy, deps).freeMemoryBytes).toBe(1.5 * gib);
+ files.set("/proc/loadavg", "9.00 0.59 0.38 1/185 1031");
+ expect(linuxResources(policy, deps).freeCores).toBe(0);
+});
+
+test("independent cpuset, affinity, competition and host overhead constraints", () => {
  const { deps } = fixture();
- expect(linuxResources(deps)).toEqual({ freeCores: 6, freeMemoryBytes: 8 * gib });
+ expect(linuxResources(policy, deps).workerFreeCores).toBe(5);
+ expect(linuxResources({ ...policy, workerBusyCores: 0.1 }, { ...deps, cores: 3 }).workerFreeCores).toBe(2);
+ expect(linuxResources({ ...policy, workerBusyCores: 8, hostOverheadBytes: 5 * gib }, deps))
+  .toMatchObject({ workerFreeCores: 0, freeMemoryBytes: 0 });
+});
+
+test("reject missing, untrusted or unmatched policy evidence", () => {
+ const { deps } = fixture();
+ for (const change of [{ workerCgroup: "/other.scope" }, { workerCgroup: "/" }, { workerCgroup: undefined },
+  { workerBusyCores: undefined }, { workerBusyCores: NaN }, { workerBusyCores: -0.1 }, { hostOverheadBytes: -1 },
+  { workerOverheadBytes: Infinity }, { workerOverheadBytes: 1.2 }]) {
+  expect(() => linuxResources({ ...policy, ...change } as typeof policy, deps)).toThrow();
+ }
 });
 
 test("the tightest CPU quota and memory headroom apply across the entire hierarchy", () => {
@@ -41,22 +70,26 @@ test("the tightest CPU quota and memory headroom apply across the entire hierarc
  files.set(parent + "/memory.max", String(5 * gib));
  files.set(parent + "/memory.current", String(2 * gib));
  files.set(leaf + "/memory.high", String(5 * gib));
- expect(linuxResources(deps)).toEqual({ freeCores: 2, freeMemoryBytes: 3 * gib });
+ expect(linuxResources(policy, deps)).toMatchObject({ workerFreeCores: 4, workerFreeMemoryBytes: 2.75 * gib });
  files.set(leaf + "/memory.high", String(3 * gib));
- expect(linuxResources(deps).freeMemoryBytes).toBe(2 * gib);
+ expect(linuxResources(policy, deps).workerFreeMemoryBytes).toBe(1.75 * gib);
  files.set(leaf + "/cpu.max", "150000 100000");
  files.set(parent + "/memory.current", String(6 * gib));
- expect(linuxResources(deps)).toEqual({ freeCores: 0, freeMemoryBytes: 0 });
+ expect(linuxResources(policy, deps)).toMatchObject({ workerFreeCores: 1, workerFreeMemoryBytes: 0 });
 });
 
 test("unsupported host identities and invalid parallelism fail closed", () => {
  const { deps } = fixture();
  for (const change of [{ platform: "darwin" }, { arch: "x64" }, { uid: 0 }, { uid: undefined }, { uid: -1 }, { cores: 0 }, { cores: NaN }]) {
-  expect(() => linuxResources({ ...deps, ...change })).toThrow();
+  expect(() => linuxResources(policy, { ...deps, ...change })).toThrow();
  }
 });
 
 test.each([
+ ["/sys/devices/system/cpu/online", "0-2,2-4"],
+ ["/proc/self/status", "Cpus_allowed_list: 3-0"],
+ ["/proc/self/status", "Cpus_allowed_list: 0-5,7-10"],
+ ["/proc/self/status", "Cpus_allowed_list: 1\nCpus_allowed_list: 2"],
  ["/proc/self/cgroup", "0::/\n"],
  ["/proc/self/cgroup", "0::/user.slice/../escape\n"],
  ["/proc/self/cgroup", membership + "1:cpu:/legacy\n"],
@@ -76,17 +109,32 @@ test.each([
 ])("invalid evidence at %s fails closed", (path, value) => {
  const { files, deps } = fixture();
  files.set(path, value);
- expect(() => linuxResources(deps)).toThrow();
+ expect(() => linuxResources(policy, deps)).toThrow();
 });
 
 test("missing ancestor controls and cgroup migration invalidate the reading", () => {
  const { files, deps } = fixture();
  files.delete(parent + "/memory.max");
- expect(() => linuxResources(deps)).toThrow("Missing reading");
+ expect(() => linuxResources(policy, deps)).toThrow("Missing reading");
  files.set(parent + "/memory.max", "max");
  let reads = 0;
- expect(() => linuxResources({ ...deps, read(path) {
+ expect(() => linuxResources(policy, { ...deps, read(path) {
   if (path === "/proc/self/cgroup" && ++reads === 2) return "0::/other";
   return deps.read(path);
  } })).toThrow();
+});
+
+test("changed effective affinity within a sample is refused", () => {
+ const { deps } = fixture();
+ let reads = 0;
+ expect(() => linuxResources(policy, { ...deps, read(path) {
+  if (path === "/proc/self/status" && ++reads === 2) return "Cpus_allowed_list: 0-4";
+  return deps.read(path);
+ } })).toThrow();
+});
+
+test("reject impossible host memory readings even if the smaller value fits", () => {
+ const { deps, files } = fixture();
+ files.set("/proc/meminfo", "MemTotal: 4096 kB\nMemFree: 2048 kB\nMemAvailable: 8192 kB\n");
+ expect(() => linuxResources(policy, deps)).toThrow();
 });

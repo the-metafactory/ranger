@@ -1,8 +1,10 @@
-import { expect, test, afterEach } from "bun:test";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { expect, test, afterEach, spyOn } from "bun:test";
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import * as baseline from "../src/remote-test/baseline.ts";
+import { capacityOccupied } from "../src/remote-test/capacity.ts";
 import { serveWorker } from "../src/remote-test/worker-receiver.ts";
 import type { ContainerWorkerTransport } from "../src/remote-test/worker-bundle.ts";
 
@@ -30,7 +32,7 @@ async function fixture() {
   async function* chunks() { yield header.subarray(0, 4); yield Buffer.concat([header.subarray(4), bytes.subarray(0, 1)]); yield bytes.subarray(1); }
   return serveWorker(chunks(), config, worker);
  };
- return { config, run, count: () => launches, request, transport };
+ return { config, run, source, count: () => launches, request, transport };
 }
 
 test("worker receiver admits only complete, authorized source and returns the persisted pass", async () => {
@@ -147,3 +149,55 @@ test("pooled admissions require explicit cleanup, replay the original proof and 
  await expect(uncertain.run(header)).rejects.toThrow("uncertain");
  expect(uncertain.count()).toBe(1);
 });
+
+test("a Linux pool receiver refuses unplaced work but permits pre-migration lookup", async () => {
+ const f = await fixture();
+ const previous = await f.run();
+ const config = { ...f.config, linuxCapacity: { hostId: "box", proofFile: join(f.config.stateRoot, "absent") } };
+ async function* input(request: typeof f.request, submit: boolean) {
+  yield Buffer.from(JSON.stringify(request) + "\n");
+  if (submit) yield f.source;
+ }
+ expect(await serveWorker(input(f.request, false), config, f.transport)).toEqual(previous);
+ const next = { ...f.request, jobId: randomUUID(), generation: 2, scopeId: hash(Buffer.from("another")) };
+ expect(await serveWorker(input(next, true), config, f.transport)).toMatchObject({ refused: true });
+ expect(f.count()).toBe(1);
+});
+
+for (const proof of ["unconfigured", "missing", "invalid"]) {
+ test(`placed Linux worker refuses ${proof} capacity proof before credential access and replays the refusal`, async () => {
+  const { config, request, source } = await fixture();
+  const stateRoot = await realpath(config.stateRoot);
+  const proofFile = join(stateRoot, "capacity.json");
+  const receiver = {
+   ...config, stateRoot,
+   ...(proof !== "unconfigured" && { linuxCapacity: { hostId: "linux-box", proofFile } }),
+  };
+  if (proof === "invalid") await writeFile(proofFile, "{}", { mode: 0o600 });
+  const now = Date.now();
+  const projectId = "proj_worker";
+  const credentialFile = join(stateRoot, "absent-key");
+  const budget = { projectId, hardLimitEnforced: true, limitUsd: 20, spentUsd: 1, readAt: now, periodStart: now-1000, resetsAt: now+120000 };
+  await writeFile(config.configFile, JSON.stringify({
+   version: 1, runtime: "podman", capacityDirectory: stateRoot, imageReference: "localhost/worker@" + hash(source),
+   projectId, credentialFile, socketDirectory: join(stateRoot, "s"),
+   budgetCommand: [process.execPath, "-e", "console.log(" + JSON.stringify(JSON.stringify(budget)) + ")"], timeoutSeconds: 60,
+  }), { mode: 0o600 });
+  const header = Buffer.from(JSON.stringify({ ...request, requiresSharedSlot: true, capacityObservedAt: now, capacityValidUntil: now + 30000 }) + "\n");
+  async function* input(submit: boolean) {
+   yield header;
+   if (submit) yield source;
+  }
+  const paths = spyOn(baseline, "privateOperatorPath");
+  try {
+   const refusal = await serveWorker(input(true), receiver);
+   expect(refusal).toMatchObject({ refused: true, reason: "unavailable", requestDigest: expect.stringMatching(/^sha256:/) });
+   expect(await capacityOccupied(stateRoot)).toBe(false);
+   await rm(config.configFile);
+   expect(await serveWorker(input(false), receiver)).toEqual(refusal);
+   expect(paths.mock.calls.map(([path]) => path)).not.toContain(credentialFile);
+  } finally {
+   paths.mockRestore();
+  }
+ });
+}

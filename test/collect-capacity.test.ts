@@ -3,16 +3,19 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireCapacity } from "../src/remote-test/capacity.ts";
-import { collectCapacity } from "../src/remote-test/collect-capacity.ts";
+import { collectCapacity, verifyLinuxAdmission } from "../src/remote-test/collect-capacity.ts";
 import { sampleRefusal } from "../src/remote-test/placement.ts";
 
 const identity = { hostId: "one", executorId: "worker", repository: "github:github.com/example/repo" };
 const urls = ["http://127.0.0.1:4011/", "http://127.0.0.1:4011/ready"];
 const resources = { freeCores: 2, freeMemoryBytes: 3 * 1024 ** 3 };
+const linux = { workerFreeCores: 2, workerFreeMemoryBytes: 1.5 * 1024 ** 3 };
+const worker = { workerCgroup: "/user.slice/worker.scope", hostOverheadBytes: 4096, workerOverheadBytes: 2048,
+ workerBusyCores: 0, hierarchyVerified: true, limitsVerified: true };
 const deps = {
  now: () => 2000,
  apple: async (healthUrls: readonly string[]) => ({ ...resources, healthy: JSON.stringify(healthUrls) === JSON.stringify(urls) }),
- linux: () => resources,
+ linux: () => ({ ...resources, ...linux }),
 };
 
 async function fixture(run: (file: string, directory: string, change: (delta: object) => Promise<void>) => Promise<void>) {
@@ -20,7 +23,7 @@ async function fixture(run: (file: string, directory: string, change: (delta: ob
  const file = join(directory, "proof.json");
  const change = (delta: object) => writeFile(file, JSON.stringify({
   ...identity, capacityDirectory: directory, observedAt: 1000, validUntil: 9000, healthy: true,
-  isolated: true, cleanupConfirmed: true, topology: "linux-shared", sharedTestSlotVerified: true, ...delta,
+  isolated: true, cleanupConfirmed: true, topology: "linux-shared", sharedTestSlotVerified: true, worker, ...delta,
  }), { mode: 0o600 });
  try { await change({}); await run(file, directory, change); }
  finally { await rm(directory, { recursive: true, force: true }); }
@@ -28,7 +31,7 @@ async function fixture(run: (file: string, directory: string, change: (delta: ob
 
 test("Linux preserves proof expiry and the test slot", () => fixture(async (file, directory) => {
  const result = await collectCapacity(file, deps);
- expect(result).toEqual({ ...identity, sample: { ...resources, observedAt: 1000, validUntil: 9000, healthy: true,
+ expect(result).toEqual({ ...identity, sample: { ...resources, linux, observedAt: 1000, validUntil: 9000, healthy: true,
   isolated: true, cleanupConfirmed: true, testsIdle: true, available: true } });
  const slot = await acquireCapacity(directory);
  expect(sampleRefusal((await collectCapacity(file, deps)).sample, 2000)).toBe("busy");
@@ -37,7 +40,7 @@ test("Linux preserves proof expiry and the test slot", () => fixture(async (file
 }));
 
 test("Apple requires exclusion, health and stable capacity", () => fixture(async (file, directory, change) => {
- const apple = { topology: "apple-worker-only", healthUrls: urls, sharedTestSlotVerified: undefined };
+ const apple = { topology: "apple-worker-only", healthUrls: urls, sharedTestSlotVerified: undefined, worker: undefined };
  await change(apple);
  await expect(collectCapacity(file, deps)).rejects.toThrow();
  await change({ ...apple, remoteTestsDisabled: true });
@@ -61,5 +64,50 @@ test("uncertain topology, invalid time and fabricated resources fail closed", ()
  await change({ cleanupConfirmed: false });
  expect(sampleRefusal((await collectCapacity(file, deps)).sample, 2000)).toBe("unavailable");
  let now = 2000;
- await expect(collectCapacity(file, { ...deps, now: () => now, linux: () => { now = 9000; return resources; } })).rejects.toThrow();
+ await expect(collectCapacity(file, { ...deps, now: () => now, linux: () => { now = 9000; return deps.linux(); } })).rejects.toThrow();
+}));
+
+test("both physical reserve and actual Linux worker budget must fit", () => fixture(async file => {
+ const exact = { ...linux, freeCores: 2, freeMemoryBytes: 2.5 * 1024 ** 3 };
+ for (const delta of [{}, { workerFreeCores: 1 }, { workerFreeMemoryBytes: linux.workerFreeMemoryBytes - 1 },
+  { freeMemoryBytes: exact.freeMemoryBytes - 1 }, { freeCores: 1 }]) {
+  const result = await collectCapacity(file, { ...deps, linux: policy => {
+   expect(policy).toEqual(worker);
+   return { ...exact, ...delta };
+  } });
+  expect(sampleRefusal(result.sample, 2000)).toBe(Object.keys(delta).length ? "capacity" : undefined);
+  expect(JSON.stringify(result)).not.toContain(worker.workerCgroup);
+ }
+}));
+
+test("Linux evidence must cover overhead, competition, actual hierarchy and enforcement", () => fixture(async (file, _dir, change) => {
+ for (const key of Object.keys(worker)) {
+  await change({ worker: { ...worker, [key]: undefined } });
+  await expect(collectCapacity(file, deps)).rejects.toThrow();
+ }
+ for (const evidence of [undefined, { ...worker, limitsVerified: false }, { ...worker, hierarchyVerified: false },
+  { ...worker, workerOverheadBytes: worker.hostOverheadBytes + 1 }]) {
+  await change({ worker: evidence });
+  await expect(collectCapacity(file, deps)).rejects.toThrow();
+ }
+}));
+
+test("the receiver remeasures against the held slot and exact proof without extending it", () => fixture(async (file, directory, change) => {
+ const held = { ...identity, capacityDirectory: directory, observedAt: 1000, validUntil: 9000 };
+ await expect(verifyLinuxAdmission(file, held, deps)).rejects.toThrow();
+ const slot = await acquireCapacity(directory);
+ try {
+  await verifyLinuxAdmission(file, held, deps);
+  for (const patch of [{ hostId: "other" }, { executorId: "other" }, { repository: "github:github.com/org/other" },
+   { observedAt: 1001 }, { validUntil: 8999 }, { capacityDirectory: directory + "/other" }]) {
+   await expect(verifyLinuxAdmission(file, { ...held, ...patch }, deps)).rejects.toThrow("mismatch");
+  }
+  await expect(verifyLinuxAdmission(file, held, { ...deps, linux: () => ({ ...deps.linux(), workerFreeCores: 1 }) })).rejects.toThrow();
+  await expect(verifyLinuxAdmission(file, held, { ...deps, now: () => 9000 })).rejects.toThrow();
+  for (const negative of [{ isolated: false }, { healthy: false }, { cleanupConfirmed: false }]) {
+   await change(negative);
+   await expect(verifyLinuxAdmission(file, held, deps)).rejects.toThrow();
+  }
+  expect(await acquireCapacity(directory)).toBeNull();
+ } finally { await slot!.release(); }
 }));
