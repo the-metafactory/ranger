@@ -158,7 +158,8 @@ export function selectForReview(input: SelectionInput, authorSubstrate: Substrat
 export function describeReadings(readings: SubstrateReading[], now: Date, config: SubstrateConfig): string {
  const parts = QUOTA_SUBSTRATES.flatMap((name) => {
   const r = readings.find((x) => x.substrate === name);
-  if (r === undefined) return name === "pi" || name === "antigravity" ? [] : [`${name} unread`];
+  const optional = name === "pi" || (name === "antigravity" && !buildSubstrates(config).includes(name) && !reviewSubstrates(config).includes(name));
+  if (r === undefined) return optional ? [] : [`${name} unread`];
   const age = readingAgeMin(r, now);
   const windows = (["five_hour", "seven_day"] as const).flatMap((window) => {
    const used = window === "five_hour" ? r.fiveHourUsedPct : r.sevenDayUsedPct;

@@ -3,7 +3,7 @@ import { JobSchema, SubstratesSchema, type RangerConfig } from "../src/config.ts
 import type { SubstrateReading } from "../src/journal.ts";
 import { sessionCommand } from "../src/launch.ts";
 import { nodeWorkerCommandFor, parseAntigravityQuota, workerCommandFor, workerOutputFor } from "../src/substrate.ts";
-import { buildSubstrates, reviewSubstrates, selectForBuild, selectForReview } from "../src/substrate-policy.ts";
+import { buildSubstrates, describeReadings, reviewSubstrates, selectForBuild, selectForReview } from "../src/substrate-policy.ts";
 import type { Journal } from "../src/journal.ts";
 
 const NOW = new Date("2026-12-16T15:00:00Z");
@@ -65,6 +65,12 @@ describe("Antigravity is opt-in", () => {
   expect(selectForReview({ readings, now: NOW, config: listed }, "antigravity")).toBe("claude");
  });
 
+ test("an unread quota is reported only when it is listed", () => {
+  expect(describeReadings([], NOW, config())).not.toContain("antigravity");
+  expect(describeReadings([], NOW, config({ builds: ["antigravity"] }))).toContain("antigravity unread");
+  expect(describeReadings([], NOW, config({ reviews: ["antigravity"] }))).toContain("antigravity unread");
+ });
+
  test("only Gemini models are accepted, and no Pi reviews", () => {
   expect(() => config({ antigravity: { model: "claude-opus-5-5-high" } })).toThrow("a Gemini model slug");
   expect(() => config({ reviews: ["pi"] })).toThrow();
@@ -115,9 +121,12 @@ describe("Antigravity worker", () => {
   expect(sessionCommand("look at #7", "antigravity")).toBe("agy -i 'look at #7'");
  });
 
- test("a job on another host is refused", () => {
+ test("a Studio job or a job on another host is refused", () => {
   const job = { name: "x", skill: "x", lane: "headless", wallClockMin: 5, cwd: "/tmp", substrates: ["antigravity"] };
   expect(JobSchema.safeParse(job).success).toBe(true);
-  expect(JobSchema.safeParse({ ...job, host: "mini" }).error?.issues[0]?.message).toBe("a job on another host cannot run on antigravity");
+  expect(JobSchema.safeParse({ ...job, host: "mini" }).error?.issues[0]?.message).toBe("a Studio job or a job on another host cannot run on antigravity");
+  const studio = { dir: "/tmp", url: "http://localhost:1", localProvider: "p", localEndpoint: "http://localhost:2", dailyRuns: { local: 1, cloud: 1 } };
+  expect(JobSchema.safeParse({ ...job, studio }).success).toBe(false);
+  expect(JobSchema.safeParse({ ...job, substrates: ["claude"], studio }).success).toBe(true);
  });
 });

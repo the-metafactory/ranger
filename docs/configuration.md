@@ -54,7 +54,7 @@ substrates:
 - **Quota.** Ranger reads the 5-hour and weekly Gemini limits from `agy usage --json`, which spends no tokens. Only Gemini models are accepted, so a review on Antigravity is never Claude reviewing Claude.
 - **Permissions.** A worker runs in `agy`'s sandbox with `--mode auto`. It may write its worktree and the repository's `.git` directory, but not `.git/hooks` or `.git/config`.
 - **Symlinked skills.** `agy` refuses to read a skill whose symlink leads outside `~/.gemini` and `~/.soma`, and a refused read can end the whole turn. List the real folder in `readDirs`. A turn that ends without a response counts as failed.
-- **Jobs.** A job runs on Antigravity when its own `substrates` lists it. A job with a `host` cannot.
+- **Jobs.** A job runs on Antigravity when its own `substrates` lists it. A Studio job or a job with a `host` cannot.
 
 ## Credentials
 

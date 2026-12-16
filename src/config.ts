@@ -557,7 +557,7 @@ export const JobSchema = z.object({
  }).strict().optional(),
 })
  .refine(job => job.pi === undefined || (job.substrates.length === 1 && job.substrates[0] === "pi"), { message: "a job that pins a pi model runs on pi only: substrates must be [pi]", path: ["substrates"] })
- .refine(job => job.host === undefined || !job.substrates.includes("antigravity"), { message: "a job on another host cannot run on antigravity", path: ["substrates"] })
+ .refine(job => (job.host === undefined && job.studio === undefined) || !job.substrates.includes("antigravity"), { message: "a Studio job or a job on another host cannot run on antigravity", path: ["substrates"] })
  .refine(job => job.hostSession === undefined || job.host !== undefined, { message: "hostSession needs a host", path: ["hostSession"] });
 
 const RangerConfigSchema = z.object({
