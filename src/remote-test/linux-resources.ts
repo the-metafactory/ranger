@@ -35,7 +35,10 @@ function group(read: LinuxResourceDeps["read"]) {
  return root + match[1];
 }
 
+export const GUARDED_HOST_MEMORY = "guarded-available-v1";
+
 export interface LinuxResourcePolicy {
+ hostMemoryPolicy?: typeof GUARDED_HOST_MEMORY;
  workerCgroup: string;
  hostOverheadBytes: number;
  workerOverheadBytes: number;
@@ -66,10 +69,14 @@ function cpuCounts(read: LinuxResourceDeps["read"]) {
  return { host: countCpus(online), worker: countCpus(allowed), changed: () => state().some((value, i) => value !== initial[i]) };
 }
 
-export function linuxResources(policy: LinuxResourcePolicy, { platform, arch, uid, cores, read }: LinuxResourceDeps = {
- platform: process.platform, arch: process.arch, uid: process.geteuid?.(), cores: availableParallelism(),
- read: path => readFileSync(path, "utf8"),
-}) {
+function system(): LinuxResourceDeps {
+ return {
+  platform: process.platform, arch: process.arch, uid: process.geteuid?.(), cores: availableParallelism(),
+  read: path => readFileSync(path, "utf8"),
+ };
+}
+
+function snapshot(policy: LinuxResourcePolicy, { platform, arch, uid, cores, read }: LinuxResourceDeps) {
  if (platform !== "linux" || arch !== "arm64" || !uid || uid < 1 || !Number.isSafeInteger(uid) ||
      !Number.isSafeInteger(cores) || cores < 1) throw Error("Unsupported Linux worker host");
  const { workerCgroup, hostOverheadBytes, workerOverheadBytes, workerBusyCores } = policy;
@@ -80,7 +87,8 @@ export function linuxResources(policy: LinuxResourcePolicy, { platform, arch, ui
  const { host, worker, changed } = cpuCounts(read);
  cores = Math.min(cores, worker);
  const mem = read("/proc/meminfo");
- let bytes = memory(mem, "MemTotal");
+ const total = memory(mem, "MemTotal");
+ let bytes = total;
  const free = memory(mem, "MemFree"), available = memory(mem, "MemAvailable");
  const load = /^(\d+\.\d+) \d+\.\d+ \d+\.\d+ \d+\/\d+ \d+\n?$/.exec(read("/proc/loadavg"));
  const busy = Math.ceil(Number(load?.[1]));
@@ -96,10 +104,58 @@ export function linuxResources(policy: LinuxResourcePolicy, { platform, arch, ui
   bytes = Math.min(bytes, ceiling - integer(control("memory.current")));
  }
  if (changed() || leaf !== group(read)) throw Error("Linux CPU set or cgroup changed during sampling");
- return {
+ const physical = policy.hostMemoryPolicy === GUARDED_HOST_MEMORY
+  ? Math.min(available, free + Math.floor(Math.max(0, available - free) / 2))
+  : Math.min(free, available);
+ return { total, resources: {
   freeCores: Math.max(0, host - busy),
-  freeMemoryBytes: Math.max(0, Math.min(free, available) - hostOverheadBytes),
+  freeMemoryBytes: Math.max(0, physical - hostOverheadBytes),
   workerFreeCores: Math.max(0, cores - Math.ceil(workerBusyCores)),
   workerFreeMemoryBytes: Math.max(0, bytes - workerOverheadBytes),
+ } };
+}
+
+export function linuxResources(policy: LinuxResourcePolicy, deps = system()) {
+ if (policy.hostMemoryPolicy !== undefined) throw Error("Host memory policy requires guarded measurement");
+ return snapshot(policy, deps).resources;
+}
+
+function pressure(read: LinuxResourceDeps["read"]) {
+ const lines = read("/proc/vmstat").trim().split("\n").map(line => line.split(/\s+/));
+ return ["pgscan_direct", "pgscan_kswapd", "pswpin", "pswpout", "oom_kill"].map(name => {
+  const matches = lines.filter(([key]) => key === name);
+  if (matches.length !== 1 || matches[0].length !== 2) throw Error("Missing or repeated Linux pressure counter");
+  return integer(matches[0][1]);
+ });
+}
+
+interface MeasurementClock {
+ now(): number;
+ wait(ms: number): Promise<void>;
+}
+
+export async function measureLinuxResources(policy: LinuxResourcePolicy, deps = system(), clock: MeasurementClock = {
+ now: () => performance.now(), wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+ if (policy.hostMemoryPolicy !== GUARDED_HOST_MEMORY) return linuxResources(policy, deps);
+ const start = clock.now();
+ const before = pressure(deps.read);
+ const first = snapshot(policy, deps);
+ const sampled = clock.now();
+ await clock.wait(1050);
+ const resumed = clock.now();
+ const last = snapshot(policy, deps);
+ const after = pressure(deps.read);
+ const end = clock.now();
+ if (!(start <= sampled && resumed - sampled >= 1000 && resumed <= end && end - start <= 3000) ||
+     first.total !== last.total || before.some((value, i) => value !== after[i])) {
+  throw Error("Unstable Linux memory or pressure during measurement");
+ }
+ const a = first.resources, b = last.resources;
+ return {
+  freeCores: Math.min(a.freeCores, b.freeCores),
+  freeMemoryBytes: Math.min(a.freeMemoryBytes, b.freeMemoryBytes),
+  workerFreeCores: Math.min(a.workerFreeCores, b.workerFreeCores),
+  workerFreeMemoryBytes: Math.min(a.workerFreeMemoryBytes, b.workerFreeMemoryBytes),
  };
 }

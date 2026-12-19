@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { appleMeasurements } from "./apple-admission.ts";
 import { capacityDirectorySchema, capacityOccupied } from "./capacity.ts";
-import { linuxResources, type LinuxResourcePolicy } from "./linux-resources.ts";
+import { GUARDED_HOST_MEMORY, measureLinuxResources, type linuxResources, type LinuxResourcePolicy } from "./linux-resources.ts";
 import { sampleRefusal } from "./placement.ts";
 import { readSavedWorkerEvidence } from "./private-io.ts";
 import { workerBundleDigest } from "./worker-ledger.ts";
@@ -22,6 +22,7 @@ const proofSchema = z.discriminatedUnion("topology", [
  base.extend({
   topology: z.literal("linux-shared"), sharedTestSlotVerified: z.literal(true),
   worker: z.object({
+   hostMemoryPolicy: z.literal(GUARDED_HOST_MEMORY).optional(),
    workerCgroup: z.string().min(2).max(4096), hierarchyVerified: z.literal(true), limitsVerified: z.literal(true),
    hostOverheadBytes: z.number().int().safe().nonnegative(), workerOverheadBytes: z.number().int().safe().nonnegative(),
    workerBusyCores: z.number().finite().nonnegative(),
@@ -32,10 +33,10 @@ const proofSchema = z.discriminatedUnion("topology", [
 interface Collector {
  now(): number;
  apple(urls: readonly string[]): ReturnType<typeof appleMeasurements>;
- linux(policy: LinuxResourcePolicy): ReturnType<typeof linuxResources>;
+ linux(policy: LinuxResourcePolicy): ReturnType<typeof linuxResources> | ReturnType<typeof measureLinuxResources>;
 }
 
-const defaults: Collector = { now: Date.now, apple: appleMeasurements, linux: linuxResources };
+const defaults: Collector = { now: Date.now, apple: appleMeasurements, linux: measureLinuxResources };
 
 export interface LinuxAdmission {
  proofDigest: string;
@@ -66,7 +67,7 @@ async function measure(file: string, deps: Collector, held?: LinuxAdmission) {
   hostId, executorId, repository, capacityDirectory, observedAt, validUntil, proofDigest,
  }))) throw Error("Linux capacity evidence mismatch");
  const before = await capacityOccupied(capacityDirectory);
- const measured = proof.topology === "apple-worker-only" ? await deps.apple(proof.healthUrls) : deps.linux(proof.worker);
+ const measured = proof.topology === "apple-worker-only" ? await deps.apple(proof.healthUrls) : await deps.linux(proof.worker);
  const after = await capacityOccupied(capacityDirectory);
  const available = before === !!held && after === !!held;
  const latest = proofSchema.parse(await readSavedWorkerEvidence(file));

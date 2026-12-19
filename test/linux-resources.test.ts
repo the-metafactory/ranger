@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { linuxResources } from "../src/remote-test/linux-resources.ts";
+import { linuxResources, measureLinuxResources } from "../src/remote-test/linux-resources.ts";
 
 const root = "/sys/fs/cgroup";
 const parent = root + "/user.slice";
@@ -137,4 +137,57 @@ test("reject impossible host memory readings even if the smaller value fits", ()
  const { deps, files } = fixture();
  files.set("/proc/meminfo", "MemTotal: 4096 kB\nMemFree: 2048 kB\nMemAvailable: 8192 kB\n");
  expect(() => linuxResources(policy, deps)).toThrow();
+});
+
+const guarded = { ...policy, hostMemoryPolicy: "guarded-available-v1" as const };
+const counters = ["pgscan_direct", "pgscan_kswapd", "pswpin", "pswpout", "oom_kill"];
+const vmstat = counters.map(k => k + " 10\n").join("");
+
+function guardedFixture() {
+ const { files, deps } = fixture();
+ files.set("/proc/vmstat", vmstat);
+ files.set("/proc/meminfo", "MemTotal: 8388608 kB\nMemFree: 1048576 kB\nMemAvailable: 5242880 kB\n");
+ let clock = 0;
+ return { files, measure: (during = () => {}, elapsed = 1000) => measureLinuxResources(guarded, deps, {
+  now: () => clock, wait: async ms => { expect(ms).toBeGreaterThanOrEqual(1000); clock += elapsed; during(); },
+ }) };
+}
+
+test("guarded availability credits half the gap only on the host and keeps both overhead deductions", async () => {
+ const { files, measure } = guardedFixture();
+ files.set(parent + "/memory.max", String(1.5 * gib));
+ expect(await measure()).toMatchObject({ freeMemoryBytes: 2.5 * gib, workerFreeMemoryBytes: gib / 4 });
+ const plain = fixture();
+ plain.files.set("/proc/meminfo", files.get("/proc/meminfo")!);
+ expect((await measureLinuxResources(policy, plain.deps)).freeMemoryBytes).toBe(gib / 2);
+});
+
+test("guarded readings retain the lower headroom on each axis and cap credit at available", async () => {
+ const { files, measure } = guardedFixture();
+ files.set(parent + "/cpu.max", "100000 100000");
+ files.set(parent + "/memory.high", String(3 * gib));
+ expect(await measure(() => {
+  files.set("/proc/meminfo", "MemTotal: 8388608 kB\nMemFree: 4194304 kB\nMemAvailable: 2097152 kB\n");
+  files.set(parent + "/cpu.max", "max 100000");
+  files.set(parent + "/memory.high", "max");
+  files.set("/proc/loadavg", "5.01 0.59 0.38 1/185 1031");
+ })).toEqual({ freeCores: 2, workerFreeCores: 1, freeMemoryBytes: 1.5 * gib, workerFreeMemoryBytes: 1.75 * gib });
+});
+
+test("new scans, swap, OOM kills, resets and malformed vmstat refuse guarded measurements", async () => {
+ for (const key of counters) {
+  for (const value of ["11", "9", "-1", "1.0", "9007199254740992", "10\n" + key + " 10", ""]) {
+   const { files, measure } = guardedFixture();
+   await expect(measure(() => { files.set("/proc/vmstat", vmstat.replace(key + " 10", key + " " + value)); })).rejects.toThrow();
+  }
+ }
+ const { files, measure } = guardedFixture();
+ files.delete("/proc/vmstat");
+ await expect(measure()).rejects.toThrow();
+});
+
+test("refuse uncertain measurement duration and changed physical memory", async () => {
+ for (const elapsed of [999, 3001, NaN]) await expect(guardedFixture().measure(undefined, elapsed)).rejects.toThrow();
+ const { files, measure } = guardedFixture();
+ await expect(measure(() => { files.set("/proc/meminfo", files.get("/proc/meminfo")!.replace("8388608", "8388609")); })).rejects.toThrow();
 });
