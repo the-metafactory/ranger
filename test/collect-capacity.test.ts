@@ -115,3 +115,36 @@ test("the receiver remeasures against the held slot and exact proof without exte
   expect(await acquireCapacity(directory)).toBeNull();
  } finally { await slot!.release(); }
 }));
+
+test("guarded host memory is explicit and bound to both Linux measurements", () => fixture(async (file, directory, change) => {
+ const legacy = await collectCapacity(file, deps);
+ await change({ worker: { ...worker, hostMemoryPolicy: "available" } });
+ await expect(collectCapacity(file, deps)).rejects.toThrow();
+ const guarded = { ...worker, hostMemoryPolicy: "guarded-available-v1" };
+ await change({ worker: guarded });
+ const measurements: unknown[] = [];
+ const context = { ...deps, linux: async (policy: unknown) => {
+  measurements.push(policy);
+  return deps.linux();
+ } };
+ const proofDigest = (await collectCapacity(file, context)).sample.linux!.proofDigest;
+ expect(proofDigest).not.toBe(legacy.sample.linux!.proofDigest);
+ const held = { ...identity, capacityDirectory: directory, observedAt: 1000, validUntil: 9000, proofDigest };
+ const slot = await acquireCapacity(directory);
+ try {
+  await verifyLinuxAdmission(file, held, context);
+  await change({});
+  await expect(verifyLinuxAdmission(file, held, context)).rejects.toThrow("mismatch");
+  expect(measurements).toEqual([guarded, guarded]);
+ } finally { await slot!.release(); }
+}));
+
+test("a guarded Linux measurement cannot outlive its proof", () => fixture(async (file, _directory, change) => {
+ await change({ worker: { ...worker, hostMemoryPolicy: "guarded-available-v1" } });
+ let now = 2000;
+ await expect(collectCapacity(file, { ...deps, now: () => now, linux: async () => {
+  await Promise.resolve();
+  now = 9000;
+  return deps.linux();
+ } })).rejects.toThrow("Invalid capacity proof window");
+}));

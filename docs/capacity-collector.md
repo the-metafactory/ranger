@@ -44,9 +44,21 @@ Run the collector and receiver under the same non-root account in the exact cgro
 
 Measure additional peak memory needed to start and supervise the worker. Include all incremental overhead in `hostOverheadBytes` and the portion charged within the worker hierarchy in `workerOverheadBytes`. Existing charges already enter the readings. Use a conservative upper bound on competing CPU use across the worker hierarchy, including support processes, for `workerBusyCores`. Report zero only with independent evidence. Leave the worker unavailable if any bound, effective limit or placement is uncertain.
 
-- The host must have two online cores left after rounded-up one-minute load. The smaller of `MemFree` and `MemAvailable` must cover the additional overhead, 1.5 GiB allocation and 1 GiB reserve. Cached pages earn no extra credit.
+- The host must have two online cores left after rounded-up one-minute load. Host memory must cover the additional overhead, 1.5 GiB allocation and 1 GiB reserve. By default use the smaller of `MemFree` and `MemAvailable`.
 - The worker must separately have two cores after affinity, parallelism, each ancestor quota and rounded-up competition. At each level the smaller of `memory.high` and `memory.max` less `memory.current` must cover 1.5 GiB and incremental worker overhead. A 1.5 GiB parent already carrying other charges cannot fit the full allocation.
 - Set `hierarchyVerified` and `limitsVerified` only after independently confirming the execution path and enforcement, including two cores, 1.5 GiB, zero swap and 256 PIDs for the container. The worker bootstrap checks container-visible limits again before cloning. It cannot see all parent constraints.
+
+### Optional Linux host memory estimate
+
+Set `"hostMemoryPolicy": "guarded-available-v1"` inside the private `worker` proof only when the operator accepts an estimate of reclaimable headroom. Omit the field for the default strict calculation. Either change requires fresh placement. Older collectors and receivers reject the new field.
+
+When available memory exceeds free memory, count half the difference, rounded down in bytes, in addition to free memory. Otherwise use available memory. This discounts the uncertain part of the kernel estimate by half. It does not guarantee reclaim. Never add cache or swap separately. Deduct host overhead once. For example, 1 GiB free and 5 GiB available yield 3 GiB before overhead. With 512 MiB overhead this exactly covers the worker and reserve. The worker account still bears all file cache charges.
+
+The collector and receiver each take two readings at least one second apart, using the lower result for each resource. The full measurement must finish within three seconds and physical memory size must stay constant. Both reads of `/proc/vmstat` must provide unchanged `pgscan_direct`, `pgscan_kswapd`, `pswpin`, `pswpout` and `oom_kill` counters. Missing or malformed counters, scans, swapping, OOM kills or counter resets invalidate the measurement. A quiet interval cannot predict later pressure.
+
+Allow time for both measurements within the original proof window. The importer still times out after two seconds of input. If transport is too slow, finish collecting into a private file before starting import and discard expired readings.
+
+### Receiver verification
 
 For a placed Podman worker add `"linuxCapacity": {"hostId":"host-one","proofFile":"/private/worker/proof.json"}` to the private receiver configuration alongside `executorId`. Use the same private proof as collection. After acquiring the slot, the receiver requires matching identity, directory, timestamps and SHA-256 digest of the parsed proof and repeats the resource check before reading the model credential. The private request carries only the digest and timing of the proof. The digest binds the independently supplied bounds and policy to that observation. Keep proof contents stable through that check. A changed observation requires fresh placement. Completed result lookup does not require a current proof.
 
