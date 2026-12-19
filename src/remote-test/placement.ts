@@ -376,7 +376,7 @@ type Admission =
  | { kind: "conflict" }
  | { kind: "replay"; record: PlacementRecord };
 
-const MEMORY_WITH_RESERVE = REMOTE_TEST_LIMITS.memoryBytes + 1024 ** 3;
+export const MEMORY_WITH_RESERVE = REMOTE_TEST_LIMITS.memoryBytes + 1024 ** 3;
 function ineligible(
  item: PlacementCandidate, request: Pick<WorkerRequest, "repository" | "deadlineMs">, mode: PlacementRecord["mode"],
  excluded: readonly string[], now: number,

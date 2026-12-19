@@ -77,3 +77,27 @@ Import one reading at a time per member. Use dedicated capacity paths separate f
 Stop submissions on collection, transfer or import failure. A previous file can remain valid until its own expiry. A failure after the atomic rename can leave the new file in place. Inspect the result and wait for expiry before resuming with fresh checks. A leftover `.capacity-import` file blocks publication. Inspect for a running importer and preserve pending evidence before operator reconciliation. Never remove a receiver slot to unblock import.
 
 To roll back, stop collection and imports, drain outstanding work and allow samples to expire. Restore the prior trusted capacity source only after verifying ownership and outstanding reservations. Keep all ledgers intact.
+
+### Offline Linux reclaim replay (#694)
+
+Run `bun test test/linux-reclaim.test.ts` for synthetic examples. The test-only
+`checkLinuxReclaim` helper accepts a baseline, a post-reclaim reading and a
+confirmation in that order, plus the evaluation time in epoch milliseconds.
+Each reading pairs the placement sample with a measurement time, host and boot
+identity, worker cgroup, page size, host overhead and raw memory counts in bytes.
+Use the same proof and its original validity window throughout. Record the Linux
+vmstat counters shown in the fixture at each measurement. Missing counters
+invalidate the replay.
+
+The baseline must fail only on host memory. By the second reading both the gain
+in free bytes and the increase in file pages reclaimed must cover the initial
+shortfall including overhead. Both later readings must independently pass
+placement with the smaller of free and available memory after overhead.
+A counter decrease or any observed swap, direct scan or OOM kill invalidates
+the comparison. Reclaimed pages never add to measured headroom.
+
+This diagnostic assumes trusted, paired inputs. Global counters cannot identify
+which process caused reclaim or establish that it is safe to induce pressure.
+The helper reports a deficit and page count only. It cannot import evidence,
+reserve a slot or start work. Installed admission still requires independent
+verification of the hierarchy and overhead and a fresh check under the slot.
