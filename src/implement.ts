@@ -31,6 +31,7 @@ import {
  fastForwardCanonical,
  fetchBranch,
  findClosingKeyword,
+ FULL_SHA_RE,
  gitCredential,
  GitSafetyError,
  hasCommit,
@@ -615,7 +616,7 @@ export function probeCommandFor(template: string, nodeId: string): string {
 
 /** `commands.probeSelect` with `{probed}` and `{node}` replaced; both are checked first, so no tracker text gets in. */
 export function probeSelectCommandFor(template: string, nodeId: string, probed: string): string {
- if (!/^(?:[0-9a-f]{64}|[0-9a-f]{40})$/.test(probed)) {
+ if (!FULL_SHA_RE.test(probed)) {
   throw new ParkSignal(`probed head ${probed} is not a full SHA — refusing to template the probe selector`);
  }
  return probeCommandFor(template, nodeId).replaceAll("{probed}", probed);

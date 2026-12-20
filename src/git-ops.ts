@@ -1219,7 +1219,8 @@ export async function linesAddedSince(cwd: string, from: string, head: string, p
  }
 }
 
-const FULL_SHA_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{40})$/;
+/** A full SHA-1 or SHA-256 object name. */
+export const FULL_SHA_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{40})$/;
 
 /**
  * The commits a probe pass at `probed` would be carried across to reach
