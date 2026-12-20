@@ -37,6 +37,7 @@ import {
  headSha,
  isAncestor,
  prepareProbeAssets,
+ probeCarryRange,
  safeGit,
  vettedPush,
 } from "./git-ops.ts";
@@ -546,10 +547,11 @@ export interface RecordedProbe {
  baseRedCache?: { sha: string; probes: string[] };
  /** Probes whose second base run did not confirm the first run's assertions. */
  baseRedUnconfirmed?: { sha: string; probes: string[]; exit: number };
+ carried?: string;
 }
 
 const PROBE_MARKER =
- /<!-- ranger:probes sha=([0-9a-f]{7,64}) result=(pass|fail) selected=(\d+|\?) mode=([\w-]+)(?: base-red=([\w.,-]+))?(?: base-red-cache-sha=([0-9a-f]{40}) base-red-cache=([\w.,-]+))?(?: base-red-unconfirmed-sha=([0-9a-f]{40}) base-red-unconfirmed-exit=(-?\d+) base-red-unconfirmed=([\w.,-]+))? -->/;
+ /<!-- ranger:probes sha=([0-9a-f]{7,64}) result=(pass|fail) selected=(\d+|\?) mode=([\w-]+)(?: base-red=([\w.,-]+))?(?: base-red-cache-sha=([0-9a-f]{40}) base-red-cache=([\w.,-]+))?(?: base-red-unconfirmed-sha=([0-9a-f]{40}) base-red-unconfirmed-exit=(-?\d+) base-red-unconfirmed=([\w.,-]+))?(?: carried=([0-9a-f]{64}|[0-9a-f]{40}))? -->/;
 
 export function probeMarker(p: RecordedProbe): string {
  const baseRed = p.baseRed !== undefined && p.baseRed.length > 0 ? ` base-red=${p.baseRed.join(",")}` : "";
@@ -558,7 +560,8 @@ export function probeMarker(p: RecordedProbe): string {
  const confirmation = p.baseRedUnconfirmed;
  const unconfirmed = confirmation !== undefined && confirmation.probes.length > 0
   ? ` base-red-unconfirmed-sha=${confirmation.sha} base-red-unconfirmed-exit=${confirmation.exit} base-red-unconfirmed=${confirmation.probes.join(",")}` : "";
- return `<!-- ranger:probes sha=${p.sha} result=${p.passed ? "pass" : "fail"} selected=${p.selected} mode=${p.mode}${baseRed}${cached}${unconfirmed} -->`;
+ const carried = p.carried === undefined ? "" : ` carried=${p.carried}`;
+ return `<!-- ranger:probes sha=${p.sha} result=${p.passed ? "pass" : "fail"} selected=${p.selected} mode=${p.mode}${baseRed}${cached}${unconfirmed}${carried} -->`;
 }
 
 /** Probe runs recorded on the PR by the MACHINE ACCOUNT (anyone else's markers are ignored). */
@@ -582,6 +585,7 @@ export function recordedProbes(
    ...(baseRed !== undefined && baseRed.length > 0 ? { baseRed } : {}),
    ...(cached !== undefined && cached.length > 0 ? { baseRedCache: { sha: m[6], probes: cached } } : {}),
    ...(unconfirmed !== undefined && unconfirmed.length > 0 ? { baseRedUnconfirmed: { sha: m[8], probes: unconfirmed, exit: Number(m[9]) } } : {}),
+   ...(m[11] ? { carried: m[11] } : {}),
   });
  }
  return out;
@@ -609,6 +613,69 @@ export function probeCommandFor(template: string, nodeId: string): string {
  return template.replaceAll("{node}", nodeId);
 }
 
+/** `commands.probeSelect` with `{probed}` and `{node}` replaced; both are checked first, so no tracker text gets in. */
+export function probeSelectCommandFor(template: string, nodeId: string, probed: string): string {
+ if (!/^(?:[0-9a-f]{64}|[0-9a-f]{40})$/.test(probed)) {
+  throw new ParkSignal(`probed head ${probed} is not a full SHA — refusing to template the probe selector`);
+ }
+ return probeCommandFor(template, nodeId).replaceAll("{probed}", probed);
+}
+
+/** Why the selector's run does not let a probe pass carry, or null when it selects no probe. */
+export function probeCarryRefusal(result: Pick<RunResult, "code" | "stdout">): string | null {
+ if (result.code !== 0) return `the probe selector exited ${result.code}`;
+ const { selected, mode } = parseProbeSummary(result.stdout);
+ if (mode === "unknown" || selected === "?") return "the probe selector's output names no selection";
+ if (mode === "all") return "the probe selector selects every probe";
+ if (selected !== "0") return `the probe selector selects ${selected} probe(s) (${mode})`;
+ return null;
+}
+
+const PROBE_SELECT_TIMEOUT_MS = 5 * 60 * 1000;
+
+async function probeCarryEvidence(ctx: ImplementContext, last: RecordedProbe, probed: string, head: string, template: string): Promise<{ refused: string } | { commits: number; command: string; result: RunResult }> {
+ if (last.baseRed !== undefined) return { refused: `the pass at ${last.sha.slice(0, 8)} excused base-red probes` };
+ const range = await probeCarryRange(ctx.worktree, probed, head);
+ if ("refused" in range) return range;
+ const command = probeSelectCommandFor(template, ctx.node.ref.id, probed);
+ const result = await runShell(command, ctx.worktree, ctx, { label: "probe selection for a carry", timeoutMs: PROBE_SELECT_TIMEOUT_MS });
+ const refused = probeCarryRefusal(result);
+ return refused === null ? { commits: range.commits, command, result } : { refused: `${refused}: ${tail(result)}` };
+}
+
+async function tryCarryProbes(ctx: ImplementContext, github: ForgePort, prNumber: number, live: ChangeRequest, comments: IssueComment[]): Promise<RecordedProbe | undefined> {
+ const { map, journal, node, token, botIdentity } = ctx;
+ const template = map.commands.probeSelect;
+ const last = recordedProbes(comments, botIdentity).at(-1);
+ if (template === undefined || last?.passed !== true) return undefined;
+ const nodeId = node.ref.id;
+ const repo = map.repo;
+ const probed = last.carried ?? last.sha;
+ const evidence = await probeCarryEvidence(ctx, last, probed, live.headSha, template);
+ if ("refused" in evidence) {
+  journal.recordEvent("reviewed", { nodeId, repo, detail: `probe carry refused from ${probed} to ${live.headSha}: ${evidence.refused}`.slice(0, 400) });
+  return undefined;
+ }
+ const { commits, command, result } = evidence;
+ const { mode } = parseProbeSummary(result.stdout);
+ const reason = /^reason: (.*)$/m.exec(result.stdout)?.[1] ?? "(no reason printed)";
+ const record: RecordedProbe = { sha: live.headSha, passed: true, selected: "0", mode, carried: probed };
+ const out = result.stdout.trim();
+ journal.assertGeneration(nodeId, repo, ctx.generation, "carry the probes");
+ await github.postComment(repo, prNumber, [
+  probeMarker(record),
+  `**Probes — carried** to \`${live.headSha.slice(0, 8)}\` from the pass at \`${probed.slice(0, 8)}\`: ${commits} commit(s) with no merge between them, and the map's probe selector picks no probe for that change.`,
+  "",
+  "```",
+  out.length > 4_000 ? `…${out.slice(-4_000)}` : out,
+  "```",
+  "",
+  `\`${command}\``,
+ ].join("\n"), token);
+ journal.recordEvent("probes-carried", { nodeId, repo, detail: `carried from ${probed} to ${live.headSha}; ${commits} commit(s), no merge; selector: ${mode}, 0 selected — ${reason}`.slice(0, 400) });
+ return record;
+}
+
 interface ProbeTierFailure {
  parkOutcome: string;
  branchFixable: string[];
@@ -633,10 +700,8 @@ async function probeFinalHead(
  const repo = map.repo;
  const nodeId = node.ref.id;
  const live = await github.getPr(repo, prNumber, token);
- const existing = recordedProbes(
-  await github.listComments(repo, prNumber, token),
-  botIdentity,
- ).find((p) => p.sha === live.headSha && p.passed);
+ const comments = await github.listComments(repo, prNumber, token);
+ const existing = recordedProbes(comments, botIdentity).find((p) => p.sha === live.headSha && p.passed);
  if (existing !== undefined) return { record: existing };
 
  if ((await headSha(worktree)) !== live.headSha) {
@@ -644,6 +709,8 @@ async function probeFinalHead(
    `the worktree is not at ${changeRequestLabel(repo, prNumber)}'s head ${live.headSha.slice(0, 8)} — refusing to certify probes for a different tree`,
   );
  }
+ const carried = await tryCarryProbes(ctx, github, prNumber, live, comments);
+ if (carried !== undefined) return { record: carried };
  const command = probeCommandFor(map.commands.probe as string, nodeId);
  await prepareProbeAssets(worktree);
  await awaitQuietHost(ctx, "probe run 1");
@@ -4588,7 +4655,15 @@ function probeLine(ctx: ImplementContext, probe: RecordedProbe | undefined): str
  if (ctx.map.commands.probe === undefined) return [];
  return probe === undefined
   ? ["- Probes: not recorded at this head."]
-  : [`- Probes: passed at \`${probe.sha.slice(0, 8)}\` (selection ${probe.mode}, ${probe.selected} probe(s)). Only the selected probes ran, not the full suite.${baseRedNote(ctx.map.repo, probe)}`];
+  : [`- Probes: ${probePassText(ctx.map.repo, probe, probe.sha)}`];
+}
+
+/** What a passing probe record at `sha` certifies, for the PR body and the merge card. */
+export function probePassText(repo: string, probe: RecordedProbe | undefined, sha: string): string {
+ if (probe?.carried !== undefined) {
+  return `carried to \`${sha.slice(0, 8)}\` from the pass at \`${probe.carried.slice(0, 8)}\`: the change since then has no merge and selects no probe, so no probe ran on this head.`;
+ }
+ return `passed at \`${sha.slice(0, 8)}\` (selection ${probe?.mode ?? "?"}, ${probe?.selected ?? "?"} probe(s)). Only the selected probes ran, not the full suite.${baseRedNote(repo, probe)}`;
 }
 
 /** The probes a passing record excuses because the merge base fails them too. */

@@ -13,6 +13,7 @@ import {
  GitSafetyError,
  linesAddedSince,
  NODE_BRANCH,
+ probeCarryRange,
  safeGit,
  utf8Name,
  vettedPush,
@@ -800,5 +801,59 @@ describe("ranger#357: linesAddedSince", () => {
   await git(["reset", "-q", "--hard", base]);
   await git(["commit", "-q", "--allow-empty", "-m", "rewritten"]);
   expect(await linesAddedSince(dir, side, await git(["rev-parse", "HEAD"]), ["plain.ts"])).toBeNull();
+ });
+});
+
+describe("O11: probeCarryRange", () => {
+ let dir: string;
+ const git = async (args: string[]) => {
+  const r = await runCmd("git", args, { cwd: dir, env: { ...process.env, ...GIT_ENV } });
+  expect(r.code, `git ${args.join(" ")}: ${r.stderr}`).toBe(0);
+  return r.stdout.trim();
+ };
+ const commit = async (message: string) => {
+  await git(["commit", "-q", "--allow-empty", "-m", message]);
+  return git(["rev-parse", "HEAD"]);
+ };
+ beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "ranger-probe-carry-"));
+  await git(["init", "-q", "-b", "main"]);
+  await commit("base");
+ });
+ afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+ test("plain commits on top of the probed head carry, counted", async () => {
+  const probed = await git(["rev-parse", "HEAD"]);
+  await commit("tests one");
+  const head = await commit("tests two");
+  expect(await probeCarryRange(dir, probed, head)).toEqual({ commits: 2 });
+ });
+
+ test("a merge between the heads refuses, whatever it merged", async () => {
+  const probed = await git(["rev-parse", "HEAD"]);
+  await git(["checkout", "-q", "-b", "base-moved"]);
+  await commit("base moved");
+  await git(["checkout", "-q", "main"]);
+  await commit("branch work");
+  await git(["merge", "-q", "--no-ff", "--no-edit", "base-moved"]);
+  const head = await commit("tests after the merge");
+  const range = await probeCarryRange(dir, probed, head);
+  expect("refused" in range && range.refused).toContain("1 merge commit(s) between them");
+ });
+
+ test("a probed head the live head does not descend from refuses", async () => {
+  const base = await git(["rev-parse", "HEAD"]);
+  const probed = await commit("probed, then force-pushed away");
+  await git(["reset", "-q", "--hard", base]);
+  const head = await commit("rewritten");
+  expect(await probeCarryRange(dir, probed, head)).toEqual({ refused: `${probed.slice(0, 8)} is not an ancestor of ${head.slice(0, 8)}` });
+ });
+
+ test("identical, abbreviated or unknown heads refuse", async () => {
+  const head = await git(["rev-parse", "HEAD"]);
+  expect(await probeCarryRange(dir, head, head)).toEqual({ refused: "invalid or identical heads" });
+  expect(await probeCarryRange(dir, head.slice(0, 12), head)).toEqual({ refused: "invalid or identical heads" });
+  const range = await probeCarryRange(dir, "f".repeat(40), head);
+  expect("refused" in range).toBe(true);
  });
 });

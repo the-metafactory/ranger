@@ -567,6 +567,36 @@ describe("probe tier (#23 follow-up)", () => {
    { sha: SHA, passed: true, selected: "4", mode: "semantic" },
   ]);
  });
+ test("O11: a carried marker names the probed head and reads back", async () => {
+  const { probeMarker, recordedProbes } = await import("../src/implement.ts");
+  const carried = { sha: SHA, passed: true, selected: "0", mode: "none", carried: OTHER };
+  expect(probeMarker(carried)).toContain(`carried=${OTHER} -->`);
+  expect(recordedProbes([{ id: 1, author: "ivy-bot", body: probeMarker(carried) }], "ivy-bot")).toEqual([carried]);
+ });
+ test("O11: the probe selector's run carries only on an explicit empty selection", async () => {
+  const { probeCarryRefusal } = await import("../src/implement.ts");
+  const run = (stdout: string, code = 0) => probeCarryRefusal({ code, stdout });
+  expect(run("probe selection: none\nreason: Only documentation or headless tests changed.\nselected: 0\n")).toBeNull();
+  expect(run("probe selection: none\nselected: 0\n", 1)).toBe("the probe selector exited 1");
+  expect(run("probe selection: affected\nselected: 3\n")).toBe("the probe selector selects 3 probe(s) (affected)");
+  expect(run("probe selection: all\nselected: 0\n")).toBe("the probe selector selects every probe");
+  expect(run("No browser probes selected; nothing to run.\n")).toBe("the probe selector's output names no selection");
+  expect(run("probe selection: none\n")).toBe("the probe selector's output names no selection");
+ });
+ test("O11: the selector template takes only a full probed SHA and a numeric node", async () => {
+  const { probeSelectCommandFor } = await import("../src/implement.ts");
+  expect(probeSelectCommandFor("npm run probe:select -- --base {probed} --head HEAD # {node}", "7", SHA)).toBe(`npm run probe:select -- --base ${SHA} --head HEAD # 7`);
+  expect(() => probeSelectCommandFor("x {probed}", "7", "abc1234")).toThrow();
+  expect(() => probeSelectCommandFor("x {probed}", "7", `${SHA}; rm -rf ~`)).toThrow();
+  expect(() => probeSelectCommandFor("x {probed}", "7;", SHA)).toThrow();
+ });
+ test("O11: a carried pass says no probe ran on the head; a run pass names its selection", async () => {
+  const { probePassText } = await import("../src/implement.ts");
+  expect(probePassText("acme/widgets", { sha: SHA, passed: true, selected: "0", mode: "none", carried: OTHER }, SHA))
+   .toBe(`carried to \`${SHA.slice(0, 8)}\` from the pass at \`${OTHER.slice(0, 8)}\`: the change since then has no merge and selects no probe, so no probe ran on this head.`);
+  expect(probePassText("acme/widgets", { sha: SHA, passed: true, selected: "4", mode: "semantic" }, SHA))
+   .toBe(`passed at \`${SHA.slice(0, 8)}\` (selection semantic, 4 probe(s)). Only the selected probes ran, not the full suite.`);
+ });
 });
 
 describe("sage exit codes (live finding on seelite #667)", () => {

@@ -24,7 +24,7 @@ import { runCmd } from "../src/exec.ts";
 import * as graphWrite from "../src/graph-write.ts";
 import type { IssueComment, ChangeRequest } from "../src/forge.ts";
 import type { CheckRun } from "../src/github.ts";
-import { BASE_RERUNS, baseRedChecksKey, baseMergeMarker, bunTestChain, coverageInPlay, failedTests, failuresAllNamed, failuresNotAtBase, mostFailing, testsReceipt, recordedBaseMerges, recordedReviews, reviewMarker, type ForgePort } from "../src/implement.ts";
+import { BASE_RERUNS, baseRedChecksKey, baseMergeMarker, bunTestChain, coverageInPlay, failedTests, failuresAllNamed, failuresNotAtBase, mostFailing, testsReceipt, probeMarker, recordedBaseMerges, recordedProbes, recordedReviews, reviewMarker, type ForgePort } from "../src/implement.ts";
 import { Database } from "bun:sqlite";
 import { openJournal, type Journal } from "../src/journal.ts";
 import { ReviewError, type ReviewVerdict } from "../src/review.ts";
@@ -462,6 +462,76 @@ describe("implement lane (node #23)", () => {
    if (setup.detail !== undefined) expect(r.journal.listNodeEvents("acme/widgets", "20").some(e => e.detail?.includes(setup.detail!))).toBe(true);
   }, 60_000);
  }
+
+ const selectsNone = 'printf "probe selection: none\\nreason: Only documentation or headless tests changed since {probed}.\\nselected: 0\\n"';
+ const pushTestCommit = async (r: Rig, name: string) => {
+  const dir = join(r.canonical, ".worktrees", "node-20");
+  mkdirSync(dirname(join(dir, name)), { recursive: true });
+  writeFileSync(join(dir, name), "test(\"covers more\", () => {});\n");
+  await fixtureGit(dir, ["add", "-A"]);
+  await fixtureGit(dir, ["commit", "-m", `add ${name}`]);
+  await fixtureGit(dir, ["push", "origin", "HEAD"]);
+  return fixtureGit(dir, ["rev-parse", "HEAD"]);
+ };
+ const ranProbes = (r: Rig) => (r.github.comments.get(1) ?? []).filter(c => c.body.includes("node 20: 2 probes passed")).length;
+ const probeCarries = (r: Rig) => r.journal.listNodeEvents("acme/widgets", "20").filter(e => e.kind === "probes-carried");
+
+ test("O11: a head that only adds tests carries the probe pass, posts it, and later carries from the probed head", async () => {
+  const r = await rig({ probe: "fake-probe ok {node}", probeSelect: selectsNone }); cleanup.push(r.dir);
+  expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
+  const probed = await r.github.sha("node/20-add-the-feature-module");
+  const after = await pushTestCommit(r, "tests/more.test.ts");
+  expect((await resumeReview(r)).status).toBe("awaiting-merge");
+  expect(ranProbes(r)).toBe(1);
+  const records = recordedProbes(r.github.comments.get(1) ?? [], BOT);
+  expect(records.at(-1)).toEqual({ sha: after, passed: true, selected: "0", mode: "none", carried: probed });
+  const comment = (r.github.comments.get(1) ?? []).find(c => c.body.includes(`carried=${probed}`))!;
+  expect(comment.body).toContain(`**Probes — carried** to \`${after.slice(0, 8)}\` from the pass at \`${probed.slice(0, 8)}\`: 1 commit(s)`);
+  expect(comment.body).toContain(`changed since ${probed}.`);
+  expect(probeCarries(r).map(e => e.detail)).toEqual([`carried from ${probed} to ${after}; 1 commit(s), no merge; selector: none, 0 selected — Only documentation or headless tests changed since ${probed}.`]);
+  expect(r.github.prs.get(1)?.body).toContain(`- Probes: carried to \`${after.slice(0, 8)}\` from the pass at \`${probed.slice(0, 8)}\``);
+  const gate = { pr: await r.github.getPr("acme/widgets", 1), expectedBase: "main", verdictSha: after, verdictBlockers: 0, verdictMajors: 0, probesRequired: true };
+  expect(evaluateMergeGate({ ...gate, ci: await r.github.ciVerdictFor("acme/widgets", after, "token"), probePassedSha: after }).status).toBe("pass");
+  const third = await pushTestCommit(r, "tests/even-more.test.ts");
+  r.ctx.config.workers.reviewRounds = 3;
+  expect((await resumeReview(r)).status).toBe("awaiting-merge");
+  expect(ranProbes(r)).toBe(1);
+  expect(probeCarries(r).some(e => e.detail?.startsWith(`carried from ${probed} to ${third}; 2 commit(s), no merge`))).toBe(true);
+ }, 60_000);
+
+ const probeCarryRefusals: Record<string, { probeSelect?: string; move: (r: Rig, probed: string) => Promise<unknown>; detail: string }> = {
+  "a base merge since the probed head": { move: r => mergeUpdatedBase(r, "next-base"), detail: "1 merge commit(s) between them" },
+  "a selector that picks probes": { probeSelect: 'printf "probe selection: affected\\nselected: 3\\n" # {probed}', move: r => pushTestCommit(r, "tests/more.test.ts"), detail: "the probe selector selects 3 probe(s) (affected)" },
+  "a selector that fails": { probeSelect: "echo cannot read {probed} >&2; exit 1", move: r => pushTestCommit(r, "tests/more.test.ts"), detail: "the probe selector exited 1" },
+  "a selector that prints no selection": { probeSelect: ": {probed}", move: r => pushTestCommit(r, "tests/more.test.ts"), detail: "the probe selector's output names no selection" },
+  "a pass that excused base-red probes": { move: async (r, probed) => {
+   await r.github.postComment("acme/widgets", 1, probeMarker({ sha: probed, passed: true, selected: "2", mode: "semantic", baseRed: ["probe-hud.mjs"] }));
+   return pushTestCommit(r, "tests/more.test.ts");
+  }, detail: "excused base-red probes" },
+ };
+ for (const [reason, setup] of Object.entries(probeCarryRefusals)) {
+  test(`O11: ${reason} reruns the probes instead of carrying`, async () => {
+   const r = await rig({ probe: "fake-probe ok {node}", probeSelect: setup.probeSelect ?? selectsNone }); cleanup.push(r.dir);
+   expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
+   const probed = await r.github.sha("node/20-add-the-feature-module");
+   await setup.move(r, probed);
+   expect((await resumeReview(r)).status).toBe("awaiting-merge");
+   expect(ranProbes(r)).toBe(2);
+   expect(probeCarries(r)).toEqual([]);
+   expect(r.journal.listNodeEvents("acme/widgets", "20").some(e => e.detail?.startsWith(`probe carry refused from ${probed}`) && e.detail.includes(setup.detail))).toBe(true);
+  }, 60_000);
+ }
+
+ test("O11: a failed latest probe record is never carried past", async () => {
+  const r = await rig({ probe: "fake-probe ok {node}", probeSelect: selectsNone }); cleanup.push(r.dir);
+  expect((await runNode("20", r.ctx)).status).toBe("awaiting-merge");
+  const probed = await r.github.sha("node/20-add-the-feature-module");
+  await r.github.postComment("acme/widgets", 1, probeMarker({ sha: probed, passed: false, selected: "2", mode: "semantic" }));
+  await pushTestCommit(r, "tests/more.test.ts");
+  expect((await resumeReview(r)).status).toBe("awaiting-merge");
+  expect(ranProbes(r)).toBe(2);
+  expect(probeCarries(r)).toEqual([]);
+ }, 60_000);
 
  test("the worker session and the test command get one per-session temp journal, never the live one (node #66)", async () => {
   const r = await rig({});

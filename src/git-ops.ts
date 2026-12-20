@@ -1219,6 +1219,32 @@ export async function linesAddedSince(cwd: string, from: string, head: string, p
  }
 }
 
+const FULL_SHA_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{40})$/;
+
+/**
+ * The commits a probe pass at `probed` would be carried across to reach
+ * `head`. It refuses unless `probed` is an ancestor of `head` and no merge
+ * commit lies between them: a merge, a base merge included, brings in code the
+ * probe pass never ran with this branch's code. Unreadable history refuses too.
+ */
+export async function probeCarryRange(cwd: string, probed: string, head: string): Promise<{ commits: number } | { refused: string }> {
+ try {
+  if (probed === head || !FULL_SHA_RE.test(probed) || !FULL_SHA_RE.test(head)) return { refused: "invalid or identical heads" };
+  if (!(await isAncestor(cwd, probed, head))) return { refused: `${probed.slice(0, 8)} is not an ancestor of ${head.slice(0, 8)}` };
+  const count = async (extra: string[]): Promise<number> => {
+   const result = await safeGit(["rev-list", "--count", ...extra, `${probed}..${head}`], { cwd, timeoutMs: 30_000 });
+   const value = Number(result.stdout.trim());
+   if (result.code !== 0 || !Number.isInteger(value)) throw new GitSafetyError(`git rev-list failed (${result.code}): ${result.stderr.trim()}`);
+   return value;
+  };
+  const merges = await count(["--merges"]);
+  if (merges > 0) return { refused: `${merges} merge commit(s) between them: merged code was never probed with this branch's code` };
+  return { commits: await count([]) };
+ } catch (error) {
+  return { refused: error instanceof Error ? error.message : String(error) };
+ }
+}
+
 /**
  * Prove an unchanged PR patch across base-only merges on the first-parent
  * chain. Any unreadable history, failed command or changed patch refuses

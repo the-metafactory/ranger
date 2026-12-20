@@ -54,6 +54,12 @@ maps:
     #   probe: 'npm run probe:pr -- --base origin/main --head HEAD --intent "… node #{node} …"'
     #   probeRetry: PROBE_SELECTION=1 PROBE_FILES={failed} npm run probe   # retry only the failures
     #   probeTimeoutMin: 30
+    #   # Optional: carry a probe pass to a later head instead of rerunning the
+    #   # probes. {probed} -> the probed head's SHA (required), {node} -> node id.
+    #   # The pass carries only when the head descends from the probed head with
+    #   # no merge between them (a base merge included), and the command exits 0
+    #   # printing `probe selection: <mode>` and `selected: 0` for that change.
+    #   probeSelect: npm run probe:select -- --base {probed} --head HEAD
     #   testTimeoutMin: 20   # supervisor test run wall clock, minutes; a suite past it is killed (exit -1)
     #   # Deploy after every merge ranger sees (its own or yours), once the node
     #   # closes. It runs in the canonical checkout at the merged base, under the

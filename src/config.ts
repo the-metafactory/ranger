@@ -133,6 +133,7 @@ const MapSchema = z.object({
     * retry is the whole `probe` command.
     */
    probeRetry: z.string().min(1).optional(),
+   probeSelect: z.string().min(1).refine((s) => s.includes("{probed}"), { message: "probeSelect must name the probed head as {probed}" }).optional(),
    /** Needs-eye evidence only: {label}, {out}, {origin}; never a merge gate. */
    views: z.string().min(1).optional(),
    /** Start a dev server for captures; {port} is a ranger-selected free port. */
