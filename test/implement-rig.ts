@@ -342,6 +342,7 @@ export async function rig(opts: {
   github,
   reviewer,
   readOnlyToken: "ghp_readonly",
+  ciSettle: { settleMs: 200, noRunsMs: 50, pollMs: 5 },
   substrateReaders: {
    claude: () => Promise.reject(new Error("probe down")),
    codex: eligibleCodexReading,

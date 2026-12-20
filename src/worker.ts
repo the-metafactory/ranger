@@ -182,6 +182,7 @@ export interface RunNodeContext {
  /** Fix-the-base node filing (node #152); tests inject a fake graph port. */
  fixNode?: ImplementContext["fixNode"];
  mergeablePoll?: ImplementContext["mergeablePoll"];
+ ciSettle?: ImplementContext["ciSettle"];
  releases?: ImplementContext["releases"];
 }
 
@@ -835,6 +836,7 @@ async function runImplementNode(
   announce: ctx.announce,
   fixNode: ctx.fixNode,
   mergeablePoll: ctx.mergeablePoll,
+  ciSettle: ctx.ciSettle,
   releases: ctx.releases,
   substrateReaders: resolveReaders(ctx),
   now: ctx.now,
