@@ -3250,6 +3250,25 @@ describe("implement lane (node #23)", () => {
   expect(c.events().some((d) => d === `CI fix pass 1 @ ${head.slice(0, 8)}: CI was red at ${red.slice(0, 8)}`)).toBe(true);
  }, 60_000);
 
+ test("a pending CI on a sage-clean head is waited for: a red that lands sends it to a CI fix pass before any probe runs", async () => {
+  const c = await ciRig({ probe: "fake-probe ok {node}" });
+  let red = "";
+  c.onReview(async (round, r) => { if (round === 1) { await redHead(r); red = await r.github.sha(BRANCH); } });
+  const read = c.r.github.ciVerdictFor.bind(c.r.github);
+  const seen = new Set<string>();
+  c.r.github.ciVerdictFor = async (...args) => {
+   if (seen.has(args[1])) return read(...args);
+   seen.add(args[1]);
+   return { state: "pending", reason: "1 check run(s) still running: mutation-changed" };
+  };
+  expect((await runNode("20", c.r.ctx)).status).toBe("awaiting-merge");
+  const head = await c.r.github.sha(BRANCH);
+  expect(c.markers().map((m) => m.body.split("\n")[0])).toEqual([`<!-- ranger:ci-fix sha=${head} red=${red} -->`]);
+  const probed = (c.r.github.comments.get(1) ?? []).filter((m) => m.body.includes("ranger:probes")).map((m) => /sha=([0-9a-f]+)/.exec(m.body)?.[1]);
+  expect(probed).toEqual([head]);
+  expect(c.events().some((d) => d.startsWith(`CI at ${red.slice(0, 8)} settled red after`))).toBe(true);
+ }, 60_000);
+
  const artifactProbes = [
   { type: "artifact-exists", path: "src/feature.ts", atRef: "main" },
   { type: "artifact-exists", path: "tests/feature-artifact.test.ts", atRef: "main" },

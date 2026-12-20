@@ -43,6 +43,7 @@ import {
 import { recordKnownGood, trustedSnapshot } from "./git-trust.ts";
 import * as gh from "./github.ts";
 import type { IssueComment, ChangeRequest, ForgePort, CiFailedRun, CiVerdict } from "./forge.ts";
+import { awaitSettledCi, type CiSettleOptions } from "./ci-settle.ts";
 import { HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
 import { busyLoadFor, describeLoad, isQuiet, realHostLoad, type BusyReading, type HostLoad, type HostLoadReading } from "./host-load.ts";
 import { implementLane } from "./lanes.ts";
@@ -186,6 +187,7 @@ export interface ImplementContext {
  sageAppFetch?: gh.FetchFn;
  /** How long to wait for GitHub to show a pushed head (default 2 min; tests shorten it). */
  headPollMs?: number;
+ ciSettle?: CiSettleOptions;
  /** The substrate the worker runs on (node #45). */
  substrate?: SubstrateName;
  /** The model the worker command pins (node #60); unset when ranger did not build the command. */
@@ -1752,7 +1754,21 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
  const ciStep = async (head: string): Promise<"ready" | "again" | ImplementOutcome> => {
   let ci: CiVerdict;
   try {
-   ci = await github.ciVerdictFor(repo, head, token, "merge", map.advisoryChecks);
+   const read = () => github.ciVerdictFor(repo, head, token, "merge", map.advisoryChecks);
+   if (map.commands.probe === undefined) ci = await read();
+   else {
+    const waited = await awaitSettledCi(read, ctx.ciSettle);
+    ci = waited.ci;
+    if (waited.waitedMs > 0) {
+     journal.recordEvent("reviewed", {
+      nodeId,
+      repo,
+      detail: (waited.settled
+       ? `CI at ${head.slice(0, 8)} settled ${ci.state} after ${Math.round(waited.waitedMs / 1000)}s, before the probe tier`
+       : `CI at ${head.slice(0, 8)} still pending after ${Math.round(waited.waitedMs / 1000)}s (${"reason" in ci ? ci.reason : ""}): the probe tier goes on`).slice(0, 400),
+     });
+    }
+   }
   } catch (error) {
    journal.recordEvent("reviewed", {
     nodeId,
