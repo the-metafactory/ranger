@@ -43,7 +43,7 @@ import {
 import { recordKnownGood, trustedSnapshot } from "./git-trust.ts";
 import * as gh from "./github.ts";
 import type { IssueComment, ChangeRequest, ForgePort, CiFailedRun, CiVerdict } from "./forge.ts";
-import { awaitSettledCi, type CiSettleOptions } from "./ci-settle.ts";
+import { awaitSettledCi, describeSettle, type CiSettleOptions } from "./ci-settle.ts";
 import { HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
 import { busyLoadFor, describeLoad, isQuiet, realHostLoad, type BusyReading, type HostLoad, type HostLoadReading } from "./host-load.ts";
 import { implementLane } from "./lanes.ts";
@@ -1759,15 +1759,8 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
    else {
     const waited = await awaitSettledCi(read, ctx.ciSettle);
     ci = waited.ci;
-    if (waited.waitedMs > 0) {
-     journal.recordEvent("reviewed", {
-      nodeId,
-      repo,
-      detail: (waited.settled
-       ? `CI at ${head.slice(0, 8)} settled ${ci.state} after ${Math.round(waited.waitedMs / 1000)}s, before the probe tier`
-       : `CI at ${head.slice(0, 8)} still pending after ${Math.round(waited.waitedMs / 1000)}s (${"reason" in ci ? ci.reason : ""}): the probe tier goes on`).slice(0, 400),
-     });
-    }
+    const detail = describeSettle(head, waited);
+    if (detail !== null) journal.recordEvent("reviewed", { nodeId, repo, detail });
    }
   } catch (error) {
    journal.recordEvent("reviewed", {

@@ -11,6 +11,7 @@ export interface CiSettleOptions {
 export interface SettledCi {
  ci: CiVerdict;
  waitedMs: number;
+ polls: number;
  settled: boolean;
 }
 
@@ -28,12 +29,23 @@ export async function awaitSettledCi(read: () => Promise<CiVerdict>, opts: CiSet
  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
  const now = opts.now ?? Date.now;
  const start = now();
- for (;;) {
+ for (let polls = 0; ; polls++) {
   const ci = await read();
   const waitedMs = now() - start;
-  if (ci.state !== "pending") return { ci, waitedMs, settled: true };
+  if (ci.state !== "pending") return { ci, waitedMs, polls, settled: true };
   const limit = ci.noRuns === true ? noRunsMs : settleMs;
-  if (waitedMs >= limit) return { ci, waitedMs, settled: false };
+  if (waitedMs >= limit) return { ci, waitedMs, polls, settled: false };
   await sleep(Math.min(pollMs, limit - waitedMs));
  }
+}
+
+/** The journal line for a CI step that waited, or null when the first read was already settled. */
+export function describeSettle(head: string, waited: SettledCi): string | null {
+ if (waited.polls === 0) return null;
+ const at = `CI at ${head.slice(0, 8)}`;
+ const seconds = Math.round(waited.waitedMs / 1000);
+ const line = waited.settled
+  ? `${at} settled ${waited.ci.state} after ${seconds}s, before the probe tier`
+  : `${at} still pending after ${seconds}s (${"reason" in waited.ci ? waited.ci.reason : ""}): the probe tier goes on`;
+ return line.slice(0, 400);
 }
