@@ -235,6 +235,7 @@ export async function rig(opts: {
  probe?: string;
  /** commands.probeRetry for the map. */
  probeRetry?: string;
+ probeSelect?: string;
  /** commands.install for the map. */
  install?: string;
  /** commands.test for the map (default: test -f src/feature.ts). */
@@ -299,6 +300,7 @@ export async function rig(opts: {
    `      test: '${opts.test ?? "test -f src/feature.ts"}'`,
    ...(opts.probe === undefined ? [] : [`      probe: '${opts.probe}'`]),
    ...(opts.probeRetry === undefined ? [] : [`      probeRetry: '${opts.probeRetry}'`]),
+   ...(opts.probeSelect === undefined ? [] : [`      probeSelect: '${opts.probeSelect}'`]),
    ...(opts.install === undefined ? [] : [`      install: '${opts.install}'`]),
    ...(opts.autoMerge === true ? ["    autoMerge: true"] : []),
   ],

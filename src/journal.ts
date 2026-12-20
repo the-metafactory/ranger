@@ -358,6 +358,7 @@ export type EventKind =
  | "ci-passed"
  | "reviewed"
  | "review-carried"
+ | "probes-carried"
  | "awaiting-merge"
  | "proposed"
  /** Ratify phase (node #250): a proposal bound from the node's comments, one not found, one ratified. */

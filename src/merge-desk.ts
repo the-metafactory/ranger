@@ -12,7 +12,7 @@ import type { DiscordFile } from "./discord.ts";
 import { redactViewsReason, viewsCard, viewsCardMessage, viewsDirectory } from "./views.ts";
 import { NEEDS_EYE_LABEL } from "./labels.ts";
 import {
- baseRedNote,
+ probePassText,
  ciFixState,
  ciRerunMarker,
  gatingFindings,
@@ -1023,7 +1023,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
      : []),
     ...(needsRebase ? [`The forge asks for a branch update first: update ${cr} onto \`${map.base}\`, then merge it.`] : []),
     ...(probesRequired
-     ? [`Probes passed at \`${gate.headSha.slice(0, 8)}\` (selection ${probe?.mode ?? "?"}, ${probe?.selected ?? "?"} probe(s)). Only the selected probes ran, not the full suite.${baseRedNote(repo, probe)}`]
+     ? [`Probes ${probePassText(repo, probe, gate.headSha)}`]
      : ["No probe tier on this map: CI and the tests are the only automated checks."]),
     needsEye
      ? `Labelled \`${NEEDS_EYE_LABEL}\`: your eye is the check. Merge it by hand (squash); ranger closes the node after the merge.`
