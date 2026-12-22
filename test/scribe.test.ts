@@ -498,6 +498,29 @@ describe("scribeAfterMerge: the Scribe's pass before the close", () => {
   body: `### CodeQuality\n\n- **[important]** \`${file}:${line}\` — **${title}**\n  A real defect found outside the delta.\n\n- **[nit]** \`other.ts:1\` — **A nit**\n  Do not file this.`,
  });
 
+ test.each([
+  ["partly settled round", { majors: 2 }, "- **[important]** `gating.ts:2` — **Fixed in a later round**\n  This gated the change."],
+  ["round with a blocker", { blockers: 1 }, "- **[blocker]** `gating.ts:2` — **Fixed blocker**\n  This gated the change."],
+  ["body with an uncounted blocker", {}, "- **[blocker]** `gating.ts:2` — **Fixed blocker**\n  This gated the change."],
+  ["body with an uncounted major", {}, "- **[important]** `gating.ts:2` — **Extra major**\n  Ambiguous counts."],
+  ["unreadable findings", { body: "No readable findings" }, ""],
+ ] as const)("a %s reports ambiguity without filing gating findings as settled", async (_name, fields, extra) => {
+  const round = { ...settled(), ...fields };
+  round.body += `\n\n${extra}`;
+  const edits: string[] = [];
+  ctx.journal.updateWorker("1", ctx.map.repo, { mergeMessageId: "merge-card" });
+  ctx.editMergeCard = async (_id, content) => { edits.push(content); };
+  const clean = { ...REVIEW, round: 3, blockers: 0, majors: 0, nits: 0 };
+  const filings = await scribeAfterMerge(ctx, { ...pr(), mergeCommitSha: null }, clean, [round, clean]);
+  expect(fake.calls).toEqual([]);
+  expect(filings.settled).toEqual([{ title: "round 2", outcome: { error: expect.stringContaining("cannot identify settled findings") } }]);
+  expect(events()).toContainEqual(expect.stringContaining("filing FAILED: cannot identify settled findings"));
+  expect(edits[0]).toContain("cannot identify settled findings");
+  const receipt = closeResolution(ctx, { ...pr(), headSha: REVIEW.sha, state: "merged" } as never, clean, 3,
+   { state: "green", runId: 1, runUrl: "u", runName: "build", snapshot: "" }, undefined, filings);
+  expect(receipt).toContain("filing failed (cannot identify settled findings");
+ });
+
  test("a settled major on a merged PR files one propose node and names it on the merge card", async () => {
   const edits: string[] = [];
   ctx.journal.updateWorker("1", ctx.map.repo, { mergeMessageId: "merge-card" });

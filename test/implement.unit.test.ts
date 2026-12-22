@@ -1012,6 +1012,7 @@ describe("ranger#357: majors outside the delta since a clean round settle", () =
  test("a blocker, or majors ranger cannot place in the text, settles nothing", () => {
   expect(settledMajors(review(1, 1, finding("blocker", "CHANGELOG.md:1"), finding("important", "CHANGELOG.md:13")), added)).toBe(0);
   expect(settledMajors(review(0, 2, finding("important", "CHANGELOG.md:13")), added)).toBe(0);
+  expect(settledMajors(review(0, 1, finding("important", "CHANGELOG.md:13"), finding("important", "src/fix.ts:9")), added)).toBe(0);
   expect(settledMajors(review(0, 1, "no findings rendered"), added)).toBe(0);
  });
  test("suggestions and nits on added lines do not hold majors elsewhere", () => {

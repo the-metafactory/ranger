@@ -529,7 +529,7 @@ export function settledMajors(review: { blockers: number; majors: number; body: 
  if (review.blockers > 0 || review.majors === 0) return 0;
  const findings = [...review.body.matchAll(FINDING_HEAD)];
  if (findings.some((f) => f[1] === "blocker")) return 0;
- if (findings.length < review.majors) return 0;
+ if (findings.length !== review.majors) return 0;
  const inDelta = findings.some((f) => added.get(f[2])?.has(Number(f[3])) !== false);
  return inDelta ? 0 : review.majors;
 }
@@ -1254,9 +1254,11 @@ export async function scribeAfterMerge(
  const seen = new Set<string>();
  for (const round of reviews) {
   if ((round.settled ?? 0) === 0) continue;
-  const findings = settledReviewFindings(round.body);
+  const findings = settledReviewFindings(round);
   if (findings.length === 0) {
-   journal.recordEvent("filed", { nodeId, repo: map.repo, detail: `settled round ${round.round}: filing FAILED: no readable blocker or major findings` });
+   const error = "cannot identify settled findings: expected all majors settled, no blockers, and matching readable findings";
+   journal.recordEvent("filed", { nodeId, repo: map.repo, detail: `settled round ${round.round}: filing FAILED: ${error}` });
+   (filings.settled ??= []).push({ title: `round ${round.round}`, outcome: { error } });
   }
   for (const finding of findings) {
    const key = settledFindingKey(finding);

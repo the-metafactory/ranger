@@ -247,10 +247,13 @@ export interface SettledFinding {
  text: string;
 }
 
-export function settledReviewFindings(body: string): SettledFinding[] {
+export function settledReviewFindings(review: { body: string; blockers: number; majors: number; settled?: number }): SettledFinding[] {
+ if (review.blockers !== 0 || review.majors === 0 || review.settled !== review.majors) return [];
+ const { body } = review;
  const heads = [...body.matchAll(/^- \*\*\[([^\]\n]+)\]\*\* `([^`\n]+):(\d+)` — (.+)$/gm)];
+ if (heads.some(head => head[1] === "blocker") || heads.filter(head => head[1] === "important").length !== review.settled) return [];
  return heads.flatMap((head, index) => {
-  if (head[1] !== "blocker" && head[1] !== "important") return [];
+  if (head[1] !== "important") return [];
   const tail = body.slice(head.index + head[0].length, heads[index + 1]?.index ?? body.length);
   const text = tail.split(/^#{1,6} /m)[0].trim();
   return [{ file: head[2], line: Number(head[3]), title: head[4].replace(/^\*\*(.*)\*\*$/, "$1").trim(), text }];
