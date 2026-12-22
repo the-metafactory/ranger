@@ -7,7 +7,7 @@ import type { ExecutionRunFinishedEvent } from "@the-metafactory/myelin";
 import { runJobEnqueue } from "../src/cli.ts";
 import { ConfigError, loadConfig, type RangerConfig } from "../src/config.ts";
 import type { RunOptions, RunResult } from "../src/exec.ts";
-import { jobPass, jobPrompt, outputTail, runJob, JOB_RESULT_ENV, type SpawnJobArgs } from "../src/jobs.ts";
+import { commandScript, failureReason, jobPass, jobPrompt, outputTail, runJob, JOB_RESULT_ENV, type SpawnJobArgs } from "../src/jobs.ts";
 import { openJournal, type Journal } from "../src/journal.ts";
 import { ledgerResultRef } from "../src/run-ledger.ts";
 
@@ -448,7 +448,7 @@ describe("O19 — a command job runs without a model session", () => {
   expect(outcome).toMatchObject({ status: "succeeded", result: "seelite daily probes: green at 12345678" });
   expect(outcome.substrate).toBeUndefined();
   const call = s.calls[0];
-  expect([call.bin, ...call.args]).toEqual(["/bin/sh", "-c", "bun run.ts send"]);
+  expect([call.bin, ...call.args]).toEqual(["/bin/sh", "-c", "bun run.ts send\nexit $?"]);
   expect(call.opts).toMatchObject({ cwd: "/tmp", timeoutMs: 90 * 60_000, processGroup: true });
   expect(call.opts.env?.[JOB_RESULT_ENV]).toBeString();
   expect(r.journal.getJobRun(runId)).toMatchObject({ status: "succeeded", substrate: null, pgid: null });
@@ -501,6 +501,22 @@ describe("O19 — a command job runs without a model session", () => {
   expect(outcome).toMatchObject({ status: "failed", reason: "exit 2: NOT FINISHED, reds so far: probe-a.mjs", result: "NOT FINISHED, reds so far: probe-a.mjs" });
   expect(r.journal.getJobRun(runId)).toMatchObject({ status: "failed", result: "NOT FINISHED, reds so far: probe-a.mjs" });
   expect(readFileSync(outcome.log!, "utf8")).toContain("on command — exit 2");
+ });
+
+ test("the shell stays the group's parent, so a crashed run's group is found by the command's text", async () => {
+  const child = Bun.spawn(["/bin/sh", "-c", commandScript("sleep 5")]);
+  await Bun.sleep(300);
+  const ps = Bun.spawnSync(["ps", "-ww", "-o", "command=", "-p", String(child.pid)]).stdout.toString();
+  child.kill();
+  expect(ps).toContain("sleep 5");
+ });
+
+ test("failureReason names budget, exit and no result, with an optional detail", () => {
+  expect(failureReason({ code: 0 }, null, false)).toBeUndefined();
+  expect(failureReason({ code: 0 }, null, true)).toBe("no result");
+  expect(failureReason({ code: 3 }, "r", true)).toBe("exit 3");
+  expect(failureReason({ code: 3 }, "r", true, "r")).toBe("exit 3: r");
+  expect(failureReason({ code: -1, timedOut: true }, null, false, "tail")).toBe("budget: tail");
  });
 
  test("outputTail keeps short output whole", () => {

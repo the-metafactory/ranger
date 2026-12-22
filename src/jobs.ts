@@ -351,7 +351,7 @@ async function recoverJob(ctx: Pick<JobPassContext, "config" | "journal" | "ledg
 // ---- the supervisor: `ranger job run <id>` ----
 
 /** The session prompt: Claude invokes the skill as a slash command; Codex and Pi are asked to use it. */
-export function jobPrompt(job: { skill?: string; prompt: string }, substrate: SubstrateName): string {
+export function jobPrompt(job: { skill: string; prompt: string }, substrate: SubstrateName): string {
  const rest = job.prompt.trim();
  return substrate === "claude"
   ? `/${job.skill}${rest === "" ? "" : ` ${rest}`}`
@@ -436,6 +436,8 @@ export async function runJob(runId: number, ctx: RunJobContext): Promise<RunJobO
  }
 
  if (job.command !== undefined) return runCommandJob(ctx, run, { ...job, command: job.command }, now);
+ if (job.skill === undefined) throw new JobError(`job ${job.name} names neither a skill nor a command`);
+ const skill = job.skill;
  const jobConfig = jobConfigFor(config, job);
  const studio = run.name === "ivy-think" ? await prepareStudio(job, run.params) : null;
  const defer = (reason: string): RunJobOutcome => {
@@ -476,7 +478,7 @@ export async function runJob(runId: number, ctx: RunJobContext): Promise<RunJobO
  const scratch = mkdtempSync(join(tmpdir(), "ranger-job-"));
  const resultFile = join(scratch, "result");
  const command = studio?.kind === "ready" ? studioCommand(substrate, jobConfig, resultFile) : workerCommandFor(substrate, jobConfig, job.claudeSession === undefined ? {} : { claudeSession: job.claudeSession });
- const prompt = studio?.kind === "ready" ? studioPrompt(studio) : jobPrompt(job, substrate);
+ const prompt = studio?.kind === "ready" ? studioPrompt(studio) : jobPrompt({ skill, prompt: job.prompt }, substrate);
  const remote = studio === null && job.host !== undefined
   ? remoteJobArgv({ host: job.host, cwd: job.cwd, name: job.name, runId, wallClockMin: job.wallClockMin, session: job.hostSession }, command, prompt)
   : null;
@@ -515,10 +517,7 @@ export async function runJob(runId: number, ctx: RunJobContext): Promise<RunJobO
   return { runId, name: run.name, status: recoveredJobStatus(journal, runId), reason: activeRecoveryReason(journal, jobRecoveryScope(runId)), substrate, result, log };
  }
  if (operation.kind === "success") completeRecovery(journal, jobRecoveryScope(runId), { owner: { jobRunId: runId, status: "running", pid: process.pid } });
- const reason = read.timedOut ? "budget"
-  : read.code !== 0 ? `exit ${read.code}`
-  : job.requireResult && result === null ? "no result"
-  : undefined;
+ const reason = failureReason(read, result, job.requireResult);
  return { ...(await finishRun(ctx, run, reason, result, log, now)), substrate };
 }
 
@@ -537,6 +536,19 @@ async function finishRun(ctx: RunJobContext, run: JobRunRow, reason: string | un
   await reportRun(ctx, run.id);
  }
  return { runId: run.id, name: run.name, status: outcome === "succeeded" ? "succeeded" : "failed", reason, result, log };
+}
+
+/** Why a finished run failed (`budget`, `exit <n>` or `no result`, with an optional detail), or undefined when it succeeded. */
+export function failureReason(run: Pick<RunResult, "code" | "timedOut">, result: string | null, requireResult: boolean, detail?: string): string | undefined {
+ const suffix = detail === undefined ? "" : `: ${detail}`;
+ if (run.timedOut) return `budget${suffix}`;
+ if (run.code !== 0) return `exit ${run.code}${suffix}`;
+ return requireResult && result === null ? "no result" : undefined;
+}
+
+/** The shell script a command job runs: the command, then an explicit exit, so the shell stays the group's parent and the sweep can find it by the command's text. */
+export function commandScript(command: string): string {
+ return `${command}\nexit $?`;
 }
 
 const REASON_TAIL_CHARS = 300;
@@ -561,7 +573,7 @@ async function runCommandJob(ctx: RunJobContext, run: JobRunRow, job: RangerJobC
  const resultFile = join(scratch, "result");
  let raw: RunResult;
  try {
-  raw = await (ctx.runSession ?? runCmd)("/bin/sh", ["-c", job.command], {
+  raw = await (ctx.runSession ?? runCmd)("/bin/sh", ["-c", commandScript(job.command)], {
    cwd: expandHome(job.cwd),
    timeoutMs: job.wallClockMin * 60_000,
    processGroup: true,
@@ -575,11 +587,7 @@ async function runCommandJob(ctx: RunJobContext, run: JobRunRow, job: RangerJobC
  const result = readResult(resultFile);
  rmSync(scratch, { recursive: true, force: true });
  const log = saveJobLog(journal.path, run, "command", raw);
- const why = result ?? outputTail(raw);
- const reason = raw.timedOut ? `budget: ${why}`
-  : raw.code !== 0 ? `exit ${raw.code}: ${why}`
-  : job.requireResult && result === null ? "no result"
-  : undefined;
+ const reason = failureReason(raw, result, job.requireResult, result ?? outputTail(raw));
  if (reason === undefined) completeRecovery(journal, scope, { owner: { jobRunId: run.id, status: "running", pid: process.pid } });
  return finishRun(ctx, run, reason, result, log, now);
 }
