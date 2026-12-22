@@ -339,9 +339,6 @@
     }
   },
   "src/implement.ts": {
-    "@typescript-eslint/consistent-type-definitions": {
-      "count": 1
-    },
     "@typescript-eslint/no-confusing-void-expression": {
       "count": 7
     },
@@ -349,10 +346,7 @@
       "count": 8
     },
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 8
-    },
-    "@typescript-eslint/no-unnecessary-type-parameters": {
-      "count": 1
+      "count": 2
     },
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 1
@@ -367,10 +361,10 @@
       "count": 2
     },
     "@typescript-eslint/prefer-regexp-exec": {
-      "count": 5
+      "count": 2
     },
     "ranger/no-comments": {
-      "count": 275
+      "count": 252
     },
     "ranger/no-silent-catch": {
       "count": 5
@@ -1457,7 +1451,7 @@
       "count": 2
     },
     "ranger/no-comments": {
-      "count": 25
+      "count": 20
     }
   },
   "test/intake-correction.e2e.test.ts": {

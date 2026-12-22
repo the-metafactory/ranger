@@ -27,9 +27,8 @@ import {
  type ForgePort,
  type ImplementContext,
  readyBody,
- type RecordedProbe,
- type RecordedReview,
 } from "../src/implement.ts";
+import type { RecordedProbe, RecordedReview } from "../src/pass-ledger.ts";
 import { codeCommentSpec, splitOutOfReviewSpec } from "../src/scribe.ts";
 import { openJournal, type WorkerRow } from "../src/journal.ts";
 import { runMergeDesk } from "../src/merge-desk.ts";
