@@ -1,4 +1,5 @@
 import { createContext, Script } from "node:vm";
+import { createHandler } from "../src/serve.ts";
 
 export interface PageElement {
  text: string;
@@ -119,6 +120,15 @@ class FakeTimers {
   this.now = until;
  }
 }
+
+type GetState = Parameters<typeof createHandler>[0]["getState"];
+
+export const viewOnlyHandler = (getState: GetState, token = "t".repeat(48)) => createHandler({
+ port: 7311, token, getState, refresh: () => {}, launch: () => {}, verifyGrilling: async () => null,
+});
+
+export const viewDashboardPage = (getState: GetState): Promise<DashboardPage> =>
+ openDashboardPage({ url: "http://127.0.0.1:7311/", fetch: viewOnlyHandler(getState) });
 
 export async function openDashboardPage(options: PageOptions): Promise<DashboardPage> {
  const { origin, host } = new URL(options.url);

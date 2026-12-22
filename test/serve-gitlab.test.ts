@@ -14,7 +14,7 @@ import {
  type PrView,
 } from "../src/serve-parked.ts";
 import { assertReadOnlyToken, type ResolvedToken, type TokenBatch } from "../src/token-gate.ts";
-import { openDashboardPage } from "./dashboard-page.ts";
+import { openDashboardPage, viewDashboardPage } from "./dashboard-page.ts";
 
 /**
  * Node #132 — `ranger serve` on a GitLab map: MRs, merge state and the
@@ -397,9 +397,7 @@ describe("node #132 — the page on a GitLab map", () => {
    ...baseInputs(), maps: [{ ...map, walk: "full", lane: "headless", servedOnly: false }], workers,
    needsYou: needsYouEntries(entries), awaitingMerge: awaitingMergeEntries(entries),
   });
-  return openDashboardPage({ url, fetch: createHandler({
-   port: PORT, token: TOKEN, getState: () => state, refresh: () => {}, launch: () => {}, verifyGrilling: async () => null,
-  }) });
+  return viewDashboardPage(() => state);
  };
  const GH = "jcfischer/seelite";
  const GH_URL = `https://github.com/${GH}/pull/5`;

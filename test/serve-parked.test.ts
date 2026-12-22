@@ -34,7 +34,7 @@ import {
  type ActionDeps,
  uncheckedNeedsEye,
 } from "../src/serve-parked.ts";
-import { openDashboardPage } from "./dashboard-page.ts";
+import { openDashboardPage, viewDashboardPage, viewOnlyHandler } from "./dashboard-page.ts";
 
 /**
  * Node #54 — "Needs you": parked and failed rows, why ranger stopped them,
@@ -346,12 +346,7 @@ const pageState = (over: Partial<StateInputs> = {}) => assembleState({
  ...over,
 });
 
-const pageHandler = (state: ReturnType<typeof pageState>, token: string) => createHandler({
- port: 7311, token, getState: () => state, refresh: () => {}, launch: () => {}, verifyGrilling: async () => null,
-});
-
-const openPageOn = (state: ReturnType<typeof pageState>) =>
- openDashboardPage({ url: "http://127.0.0.1:7311/", fetch: pageHandler(state, "t".repeat(48)) });
+const openPageOn = (state: ReturnType<typeof pageState>) => viewDashboardPage(() => state);
 
 describe("node #54 — CI, by the merge gate's rules", () => {
  const done = (conclusion: string) => ({ status: "completed", conclusion });
@@ -985,11 +980,11 @@ describe("node #54 — the actions and their guards", () => {
  });
 
  test("after the dashboard restarts, an action from the old page says to reload it", async () => {
-  let handler = pageHandler(pageState(), "a".repeat(48));
+  let handler = viewOnlyHandler(() => pageState(), "a".repeat(48));
   const page = await openDashboardPage({ url: "http://127.0.0.1:7311/", fetch: (request) => handler(request) });
   await page.click("Refresh");
   expect(page.text("msg")).toBe("Refreshing the frontier…");
-  handler = pageHandler(pageState(), "b".repeat(48));
+  handler = viewOnlyHandler(() => pageState(), "b".repeat(48));
   await page.click("Refresh");
   expect(page.text("msg")).toBe("the dashboard restarted and this page's token is stale: reload the page");
  });

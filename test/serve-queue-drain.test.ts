@@ -19,7 +19,7 @@ import {
  type StateInputs,
 } from "../src/serve.ts";
 import { needsYouEntries, type ActionRunner, type NeedsYouInputs } from "../src/serve-parked.ts";
-import { openDashboardPage } from "./dashboard-page.ts";
+import { openDashboardPage, viewDashboardPage } from "./dashboard-page.ts";
 import { fakeDiscord, fixturesBin, runCli } from "./support.ts";
 
 /**
@@ -85,9 +85,6 @@ const inputs = (over: Partial<StateInputs> = {}): StateInputs => ({
 });
 
 const PAGE_URL = `http://127.0.0.1:${PORT}/`;
-const openPageOn = (getState: () => DashboardState) => openDashboardPage({ url: PAGE_URL, fetch: createHandler({
- port: PORT, token: TOKEN, getState, refresh: () => {}, launch: () => {}, verifyGrilling: async () => null,
-}) });
 
 describe("node #166 — the resume queue on the dashboard, and its head ahead of any claim", () => {
  test("the lane heading names the held resume and its reason while the independent lane stays free", async () => {
@@ -96,7 +93,7 @@ describe("node #166 — the resume queue on the dashboard, and its head ahead of
   expect(state.resumeQueue.visual.head).toMatchObject({ nodeId: "40", starts: false, holdsLane: true, reason });
   expect(state.maps[0].next).toMatchObject({ waiting: true, reason: expect.stringContaining("held by queued resume #40") });
   expect(state.maps[1].next).toMatchObject({ nodeId: "20", waiting: false });
-  const headings = (await openPageOn(() => state)).all("h3", "next").map((h) => h.text);
+  const headings = (await viewDashboardPage(() => state)).all("h3", "next").map((h) => h.text);
   expect(headings[0]).toContain(`visual lane · held by queued resume #40 (${GAME}): ${reason}`);
   expect(headings[1]).toContain("headless lane · free");
  });
@@ -353,7 +350,7 @@ describe("node #166 — the action handlers run the CLI verbs, and refuse with n
   const shown = async (...waiting: string[]) => {
    const workers = [worker({ nodeId: "40" }), worker({ nodeId: "41" })];
    const resumeQueue = waiting.map((id) => queued(GAME, id, "visual"));
-   const page = await openPageOn(() => assembleState(inputs({ workers, resumeQueue, needsYou: needsYouEntries(entryInputs({ workers, resumeQueue })) })));
+   const page = await viewDashboardPage(() => assembleState(inputs({ workers, resumeQueue, needsYou: needsYouEntries(entryInputs({ workers, resumeQueue })) })));
    return { ids: page.all("span", "needsyou").map((s) => s.text).filter((text) => /^#\d+ $/.test(text)), text: page.text("needsyou") };
   };
   expect((await shown()).ids).toEqual(["#40 ", "#41 "]);
