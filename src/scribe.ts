@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parseFindingHeads } from "./finding-heads.ts";
 import { iscLine } from "./candidates.ts";
 import { namedNodeReference, type BlockedReport, type NodeReference } from "./blocked-report.ts";
 import { changeRequestLabel, changeRequestNoun } from "./forge-text.ts";
@@ -250,7 +251,7 @@ export interface SettledFinding {
 export function settledReviewFindings(review: { body: string; blockers: number; majors: number; settled?: number }): SettledFinding[] {
  if (review.blockers !== 0 || review.majors === 0 || review.settled !== review.majors) return [];
  const { body } = review;
- const heads = [...body.matchAll(/^- \*\*\[([^\]\n]+)\]\*\* `([^`\n]+):(\d+)` — (.+)$/gm)];
+ const heads = parseFindingHeads(body).filter(head => head[4].length > 0);
  if (heads.some(head => head[1] === "blocker") || heads.filter(head => head[1] === "important").length !== review.settled) return [];
  return heads.flatMap((head, index) => {
   if (head[1] !== "important") return [];

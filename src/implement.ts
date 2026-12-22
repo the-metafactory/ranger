@@ -1,4 +1,5 @@
 import { recordSupervisorVerification } from "./remote-test/placement-evidence.ts";
+import { gatingFindingHeads } from "./finding-heads.ts";
 import { OperationFailure, processOutcome, workerOutcome, type OperationOutcome } from "./operation-outcome.ts";
 import { completeRecovery, nodeRecoveryScope } from "./recovery.ts";
 import { principalLoginForRepo } from "./config.ts";
@@ -510,11 +511,9 @@ export function gatingFindings(r: { blockers: number; majors: number; settled?: 
  return r.blockers + r.majors - (r.settled ?? 0);
 }
 
-const FINDING_HEAD = /^- \*\*\[(blocker|important)\]\*\* `([^`\n]+):(\d+)` — /gm;
-
 /** The paths a review's blocker and important findings name, for linesAddedSince (ranger#357). */
 export function findingPaths(body: string): string[] {
- return [...new Set([...body.matchAll(FINDING_HEAD)].map((f) => f[2]))];
+ return [...new Set(gatingFindingHeads(body).map((f) => f[2]))];
 }
 
 /**
@@ -527,7 +526,7 @@ export function findingPaths(body: string): string[] {
  */
 export function settledMajors(review: { blockers: number; majors: number; body: string }, added: ReadonlyMap<string, ReadonlySet<number>>): number {
  if (review.blockers > 0 || review.majors === 0) return 0;
- const findings = [...review.body.matchAll(FINDING_HEAD)];
+ const findings = gatingFindingHeads(review.body);
  if (findings.some((f) => f[1] === "blocker")) return 0;
  if (findings.length !== review.majors) return 0;
  const inDelta = findings.some((f) => added.get(f[2])?.has(Number(f[3])) !== false);
