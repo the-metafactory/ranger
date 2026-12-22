@@ -438,6 +438,7 @@ describe("O19 — a command job runs without a model session", () => {
   expect(() => rig([SHORT_BASE])).toThrow("a job names exactly one of skill or command");
   expect(() => rig([commandJob("x", { host: "macjcf.local" })])).toThrow("a command job runs here without a session");
   expect(() => rig([commandJob("x", { claudeSession: { settings: "/tmp/s.json" } })])).toThrow(ConfigError);
+  expect(() => rig([commandJob("x", { prompt: "do it" })])).toThrow("no studio, host, pi, claudeSession or prompt");
  });
 
  test("the supervisor runs the command through /bin/sh in the job's cwd, on the wall clock, with no substrate", async () => {

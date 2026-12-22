@@ -559,8 +559,8 @@ export const JobSchema = z.object({
  }).strict().optional(),
 })
  .refine(job => (job.skill === undefined) !== (job.command === undefined), { message: "a job names exactly one of skill or command", path: ["command"] })
- .refine(job => job.command === undefined || (job.studio === undefined && job.host === undefined && job.pi === undefined && job.claudeSession === undefined),
-  { message: "a command job runs here without a session: no studio, host, pi or claudeSession", path: ["command"] })
+ .refine(job => job.command === undefined || (job.studio === undefined && job.host === undefined && job.pi === undefined && job.claudeSession === undefined && job.prompt === ""),
+  { message: "a command job runs here without a session: no studio, host, pi, claudeSession or prompt", path: ["command"] })
  .refine(job => job.pi === undefined || (job.substrates.length === 1 && job.substrates[0] === "pi"), { message: "a job that pins a pi model runs on pi only: substrates must be [pi]", path: ["substrates"] })
  .refine(job => (job.host === undefined && job.studio === undefined) || !job.substrates.includes("antigravity"), { message: "a Studio job or a job on another host cannot run on antigravity", path: ["substrates"] })
  .refine(job => job.hostSession === undefined || job.host !== undefined, { message: "hostSession needs a host", path: ["hostSession"] });
