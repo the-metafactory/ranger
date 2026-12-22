@@ -40,6 +40,7 @@ export const workers = sqliteTable("workers", {
  finishedAt: text("finished_at"),
  /** Outcome summary: worker exit, close receipt, or refusal reason. */
  outcome: text("outcome"),
+ parkReason: text("park_reason"),
  /** Discord message id of the confirmed claim-announce. */
  messageId: text("message_id"),
  /** research | implement — the §3 lane the node was claimed into. */

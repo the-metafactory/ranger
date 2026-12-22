@@ -103,6 +103,7 @@ const worker = (over: Partial<WorkerRow>): WorkerRow => ({
  mergeMessageId: null,
  substrate: null,
  proposalCommentId: null,
+ parkReason: null,
  ...over,
 });
 

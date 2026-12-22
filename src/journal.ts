@@ -36,6 +36,7 @@ import type { RangerConfig } from "./config.ts";
 import { expandHome } from "./config.ts";
 import { holdsImplementLane, workerLane, type ImplementLane, type JobLane, type LaneMap } from "./lanes.ts";
 import { assertNotLiveJournalUnderTest } from "./journal-guard.ts";
+import { parkColumns, type Park } from "./park-reason.ts";
 
 /**
  * Journal (design §8) — the typed data-access layer over the Drizzle schema.
@@ -78,6 +79,7 @@ export interface WorkerRow {
  startedAt: string | null;
  finishedAt: string | null;
  outcome: string | null;
+ parkReason: string | null;
  messageId: string | null;
  lane: string | null;
  generation: number;
@@ -97,8 +99,13 @@ export interface WorkerRow {
 
 /** Fields a supervisor may update in place on its own row. */
 export type WorkerPatch = Partial<
- Omit<WorkerRow, "nodeId" | "repo" | "root" | "generation">
->;
+ Omit<WorkerRow, "nodeId" | "repo" | "root" | "generation" | "parkReason">
+> & { park?: Park };
+
+function workerColumns({ park, ...patch }: WorkerPatch): Omit<WorkerPatch, "park"> & { parkReason?: string | null } {
+ if (park !== undefined) return { ...patch, ...parkColumns(park) };
+ return patch.outcome === undefined ? patch : { ...patch, parkReason: null };
+}
 
 const LOCK_EX = 2;
 const LOCK_NB = 4;
@@ -468,7 +475,7 @@ export class Journal {
   if (!lock) return null;
   const startedAt = at.toISOString();
   return this.db.transaction(() => {
-   const reserved = this.db.update(workers).set({ ...patch, status: "claimed", pid: null, workerPgid: patch.workerPgid === undefined ? row.workerPgid : patch.workerPgid,
+   const reserved = this.db.update(workers).set({ ...workerColumns(patch), status: "claimed", pid: null, workerPgid: patch.workerPgid === undefined ? row.workerPgid : patch.workerPgid,
     startedAt, finishedAt: null, generation: sql`${workers.generation} + 1` })
     .where(and(eq(workers.nodeId, row.nodeId), eq(workers.repo, row.repo),
      eq(workers.generation, row.generation), eq(workers.status, row.status),
@@ -495,7 +502,7 @@ export class Journal {
  updateReservation(nodeId: string, repo: string, generation: number, patch: WorkerPatch): boolean {
   using lock = this.lockGeneration(nodeId, repo);
   if (!lock) return false;
-  return this.db.update(workers).set(patch).where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo),
+  return this.db.update(workers).set(workerColumns(patch)).where(and(eq(workers.nodeId, nodeId), eq(workers.repo, repo),
    eq(workers.generation, generation), eq(workers.status, "claimed"), isNull(workers.pid)))
    .returning({ nodeId: workers.nodeId }).all().length > 0;
  }
@@ -561,7 +568,7 @@ export class Journal {
  }
 
  upsertWorker(
-  row: Partial<WorkerRow> & Pick<WorkerRow, "nodeId" | "repo" | "root" | "status">,
+  row: WorkerPatch & Pick<WorkerRow, "nodeId" | "repo" | "root" | "status">,
  ): void {
   if (this.ownership !== undefined) {
    const { nodeId, repo, root: _root, ...patch } = row;
@@ -569,6 +576,7 @@ export class Journal {
    return;
   }
   this.assertWorkerRoot(row.nodeId, row.repo, row.root);
+  const { outcome, parkReason } = workerColumns(row);
   this.db
    .insert(workers)
    .values({
@@ -581,7 +589,8 @@ export class Journal {
     worktree: row.worktree ?? null,
     startedAt: row.startedAt ?? null,
     finishedAt: row.finishedAt ?? null,
-    outcome: row.outcome ?? null,
+    outcome: outcome ?? null,
+    parkReason: parkReason ?? null,
     messageId: row.messageId ?? null,
     lane: row.lane ?? null,
     workerPgid: row.workerPgid ?? null,
@@ -604,7 +613,8 @@ export class Journal {
      worktree: row.worktree,
      startedAt: row.startedAt,
      finishedAt: row.finishedAt,
-     outcome: row.outcome,
+     outcome,
+     parkReason,
      messageId: row.messageId,
      lane: row.lane,
      workerPgid: row.workerPgid,
@@ -629,7 +639,7 @@ export class Journal {
   */
  updateWorker(nodeId: string, repo: string, patch: WorkerPatch): void {
   const set = Object.fromEntries(
-   Object.entries(patch).filter(([, v]) => v !== undefined),
+   Object.entries(workerColumns(patch)).filter(([, v]) => v !== undefined),
   );
   if (Object.keys(set).length === 0) return;
   const owner = this.ownership;
@@ -649,7 +659,7 @@ export class Journal {
   if (!lock) return false;
   return this.db.transaction(() => {
    const rows = this.db.update(workers)
-    .set({ status: "stop-requested", outcome, finishedAt: at.toISOString() })
+    .set({ ...workerColumns({ outcome }), status: "stop-requested", finishedAt: at.toISOString() })
     .where(and(
      eq(workers.nodeId, nodeId), eq(workers.repo, repo), eq(workers.generation, generation),
      inArray(workers.status, ["claimed", "running"]),
@@ -1871,6 +1881,7 @@ function hydrateWorker(row: {
  startedAt: string | null;
  finishedAt: string | null;
  outcome: string | null;
+ parkReason: string | null;
  messageId: string | null;
  lane: string | null;
  generation: number;
@@ -1896,6 +1907,7 @@ function hydrateWorker(row: {
   startedAt: row.startedAt,
   finishedAt: row.finishedAt,
   outcome: row.outcome,
+  parkReason: row.parkReason,
   messageId: row.messageId,
   lane: row.lane,
   generation: row.generation,

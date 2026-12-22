@@ -54,6 +54,7 @@ const row = (over: Partial<WorkerRow> = {}): WorkerRow => ({
  mergeMessageId: null,
  substrate: "claude",
  proposalCommentId: null,
+ parkReason: null,
  ...over,
 });
 
