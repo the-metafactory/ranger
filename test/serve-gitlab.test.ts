@@ -3,7 +3,7 @@ import type { RangerConfig } from "../src/config.ts";
 import type { runCmd, RunResult } from "../src/exec.ts";
 import type { ChangeRequest, CiVerdict, ForgeReadPort, MergeState } from "../src/forge.ts";
 import type { WorkerRow } from "../src/journal.ts";
-import { assembleState, createHandler, readIssue, readMrLive, readPrLive, renderPage, verifyChecksAs, type StateInputs } from "../src/serve.ts";
+import { assembleState, createHandler, readIssue, readMrLive, readPrLive, verifyChecksAs, type StateInputs } from "../src/serve.ts";
 import {
  type ActionRunner,
  awaitingMergeEntries,
@@ -14,6 +14,7 @@ import {
  type PrView,
 } from "../src/serve-parked.ts";
 import { assertReadOnlyToken, type ResolvedToken, type TokenBatch } from "../src/token-gate.ts";
+import { openDashboardPage } from "./dashboard-page.ts";
 
 /**
  * Node #132 — `ranger serve` on a GitLab map: MRs, merge state and the
@@ -259,16 +260,6 @@ describe("node #132 — the GitLab card", () => {
   expect(e.actions.merge.offered).toBe(true);
  });
 
- test("the page's GitLab button reads Merge MR !N and its link Open MR !N; GitHub's text is unchanged", () => {
-  const page = renderPage("tok");
-  expect(page).toContain('actionButton("Merge " + n.pr.label');
-  expect(page).toContain('n.forge === "gitlab" ? "Open " + n.pr.label : "Open PR"');
-  expect(page).toContain('mergeButton(n, "Merge")');
-  expect(page).toContain('mergeButton(waiting, "Merge now")');
-  expect(page).toContain('"merge state " + v.mergeState');
-  const body = page.slice(page.indexOf("<script>") + "<script>".length, page.indexOf("</script>"));
-  expect(() => new Function(body)).not.toThrow();
- });
 
  test("the current job names a GitLab MR as MR !N", () => {
   const state = assembleState({
@@ -364,6 +355,84 @@ function setup(opts: {
 }
 
 const GLAB_MERGE = ["glab", "api", "--hostname", HOST, "-X", "PUT", `${PROJECT}/merge_requests/5/merge`, "-f", "squash=true", "-f", `sha=${SHA}`];
+
+describe("node #132 — the page on a GitLab map", () => {
+ const url = `http://127.0.0.1:${PORT}/`;
+
+ test("a parked row reads and links in GitLab's words, and its merge pins the head", async () => {
+  const { handler, runs } = setup();
+  const page = await openDashboardPage({ url, fetch: handler, confirm: () => true });
+  expect(page.text("needsyou")).toContain("MR !5 · ready · merge state mergeable (mergeable) · head c0ffee12 · pipeline green");
+  expect(page.all("a", "needsyou").map(({ text, href }) => [text, href])).toEqual([
+   ["Score the inject", `https://${HOST}/claw/crisis-simulator/-/issues/42`],
+   ["Open MR !5", MR_URL],
+  ]);
+  await page.click("Merge MR !5", "needsyou");
+  expect(page.confirms).toEqual([
+   `Squash-merge MR !5 on ${REPO} at head ${SHA}?\n\n` +
+    "This is an override: only the pipeline and the merge state are checked, not the review or probes. " +
+    "It runs under your glab login: the machine account's GitLab tokens and GLAB_CONFIG_DIR are stripped, but the account itself is not checked. " +
+    "The pipeline at this head is re-read under that login first, and the merge is refused unless it is green. " +
+    "Then the map's merge desk runs at once and starts the close; check that the node closed (a failed spawn or a refused close leaves it open).",
+  ]);
+  expect(page.actions).toEqual([{ method: "POST", path: "/api/merge", token: TOKEN, body: { key: KEY, id: "42", sha: SHA } }]);
+  expect(runs[0].argv).toEqual(GLAB_MERGE);
+ });
+
+ test("a merge the server refuses shows the reason on the card and the status line", async () => {
+  const { handler, runs } = setup({ verify: async () => "failed" });
+  const page = await openDashboardPage({ url, fetch: handler, confirm: () => true });
+  await page.click("Merge MR !5", "needsyou");
+  expect(page.text("msg")).toContain("read under your glab login, is failed");
+  expect(page.text("needsyou")).toContain("merge #42 refused: ");
+  expect(page.text("needsyou")).toContain("read under your glab login, is failed");
+  expect(runs).toEqual([]);
+ });
+
+ const pageWith = (repo: string, status: WorkerRow["status"], view: PrView) => {
+  const map = { ...MAP, key: `${repo}#1`, repo };
+  const workers = [row({ repo, status })];
+  const entries = inputs({ maps: [map], workers, prs: () => view });
+  const state = assembleState({
+   ...baseInputs(), maps: [{ ...map, walk: "full", lane: "headless", servedOnly: false }], workers,
+   needsYou: needsYouEntries(entries), awaitingMerge: awaitingMergeEntries(entries),
+  });
+  return openDashboardPage({ url, fetch: createHandler({
+   port: PORT, token: TOKEN, getState: () => state, refresh: () => {}, launch: () => {}, verifyGrilling: async () => null,
+  }) });
+ };
+ const GH = "jcfischer/seelite";
+ const GH_URL = `https://github.com/${GH}/pull/5`;
+ const ghView = mrView({ mergeState: undefined, mergeDetail: undefined, url: GH_URL });
+
+ for (const [forge, repo, view, card, job, link] of [
+  ["GitLab", REPO, mrView(), "Merge MR !5", "Merge MR !5", { text: "Open MR !5", href: MR_URL }],
+  ["GitHub", GH, ghView, "Merge", "Merge now", { text: "Open PR", href: GH_URL }],
+ ] as const) {
+  test(`${forge}: a parked card offers "${card}", an awaiting-merge job "${job}", each beside "${link.text}"`, async () => {
+   const parked = await pageWith(repo, "parked", view);
+   expect(parked.all("button", "needsyou").map((b) => b.text)).toContain(card);
+   expect(parked.all("a", "needsyou")).toContainEqual(expect.objectContaining(link));
+   const waiting = await pageWith(repo, "awaiting-merge", view);
+   expect(waiting.all("button", "current").map((b) => b.text)).toEqual([job]);
+   expect(waiting.all("a", "current")).toEqual([expect.objectContaining(link)]);
+  });
+ }
+
+ test("a GitHub card shows CI and no merge state", async () => {
+  const page = await pageWith(GH, "parked", ghView);
+  expect(page.text("needsyou")).toContain("PR #5 · ready · head c0ffee12 · CI green");
+  expect(page.text("needsyou")).not.toContain("merge state");
+ });
+
+ test("an MR that cannot merge shows its state and a disabled button that says why", async () => {
+  const page = await pageWith(REPO, "parked", mrView({ mergeState: "blocked", mergeDetail: "not_approved", mergeable: false }));
+  expect(page.text("needsyou")).toContain("merge state blocked (not_approved)");
+  expect(page.all("button", "needsyou").find((b) => b.text === "Merge MR !5")).toMatchObject({
+   disabled: true, title: expect.stringContaining("GitLab blocks the merge (not_approved)"),
+  });
+ });
+});
 
 describe("node #132 — the principal's tap merge on a GitLab MR", () => {
  test("mergeArgv: glab api PUT on the MR's merge, squashed, pinned to the gated head", () => {

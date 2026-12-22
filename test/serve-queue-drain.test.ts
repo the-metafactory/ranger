@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { runInNewContext, Script } from "node:vm";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +10,6 @@ import { classify, loadProbeRegistry } from "../src/route.ts";
 import {
  assembleState,
  createHandler,
- renderPage,
  ServeReader,
  servedMaps,
  stateFromJournal,
@@ -21,6 +19,7 @@ import {
  type StateInputs,
 } from "../src/serve.ts";
 import { needsYouEntries, type ActionRunner, type NeedsYouInputs } from "../src/serve-parked.ts";
+import { openDashboardPage } from "./dashboard-page.ts";
 import { fakeDiscord, fixturesBin, runCli } from "./support.ts";
 
 /**
@@ -85,22 +84,19 @@ const inputs = (over: Partial<StateInputs> = {}): StateInputs => ({
  ...over,
 });
 
+const PAGE_URL = `http://127.0.0.1:${PORT}/`;
+const openPageOn = (getState: () => DashboardState) => openDashboardPage({ url: PAGE_URL, fetch: createHandler({
+ port: PORT, token: TOKEN, getState, refresh: () => {}, launch: () => {}, verifyGrilling: async () => null,
+}) });
+
 describe("node #166 — the resume queue on the dashboard, and its head ahead of any claim", () => {
- test("the lane heading names the held resume and its reason while the independent lane stays free", () => {
+ test("the lane heading names the held resume and its reason while the independent lane stays free", async () => {
   const reason = "review throttled until 2026-10-09T11:00:00.000Z: GitHub rate limit";
   const state = assembleState(inputs({ resumeQueue: [queued(GAME, "40", "visual")], resumeHold: () => reason }));
   expect(state.resumeQueue.visual.head).toMatchObject({ nodeId: "40", starts: false, holdsLane: true, reason });
   expect(state.maps[0].next).toMatchObject({ waiting: true, reason: expect.stringContaining("held by queued resume #40") });
   expect(state.maps[1].next).toMatchObject({ nodeId: "20", waiting: false });
-  const script = renderPage(TOKEN).split("<script>")[1].split("</script>")[0];
-  const render = script.slice(script.indexOf("function renderNext(s) {"), script.indexOf("async function pageVerb("));
-  const headings: string[] = [];
-  const draw = runInNewContext(render + "; renderNext;", {
-   document: { getElementById: () => ({ replaceChildren() {}, append() {} }) },
-   el: (tag: string, attrs: { text?: string }) => { if (tag === "h3") headings.push(attrs.text!); },
-   drainButton: () => null, laneQueue: () => null, byRepo: () => [],
-  });
-  draw(state);
+  const headings = (await openPageOn(() => state)).all("h3", "next").map((h) => h.text);
   expect(headings[0]).toContain(`visual lane · held by queued resume #40 (${GAME}): ${reason}`);
   expect(headings[1]).toContain("headless lane · free");
  });
@@ -353,26 +349,86 @@ describe("node #166 — the action handlers run the CLI verbs, and refuse with n
   });
  }
 
- test("Needs you hides queued nodes and shows an empty state when all are queued", () => {
-  const script = renderPage(TOKEN).split("<script>")[1].split("</script>")[0];
-  const render = script.slice(script.indexOf("function renderNeeds(s) {"), script.indexOf("const KINDS ="));
-  const children: unknown[] = [];
-  const box = { replaceChildren: () => { children.length = 0; }, append: (...items: unknown[]) => children.push(...items) };
-  const draw = runInNewContext(render + "; renderNeeds;", {
-   document: { getElementById: () => box }, needsCard: (n: { nodeId: string }) => n.nodeId, empty: (text: string) => text,
-  });
-  const queuedNode = { nodeId: "40", queued: { lane: "visual", position: 1 } };
-  draw({ needsYou: [queuedNode, { nodeId: "41", queued: null }] });
-  expect(children).toEqual(["41"]);
-  draw({ needsYou: [queuedNode] });
-  expect(children).toEqual(["Nothing needs your attention."]);
+ test("Needs you hides queued nodes and shows an empty state when all are queued", async () => {
+  const shown = async (...waiting: string[]) => {
+   const workers = [worker({ nodeId: "40" }), worker({ nodeId: "41" })];
+   const resumeQueue = waiting.map((id) => queued(GAME, id, "visual"));
+   const page = await openPageOn(() => assembleState(inputs({ workers, resumeQueue, needsYou: needsYouEntries(entryInputs({ workers, resumeQueue })) })));
+   return { ids: page.all("span", "needsyou").map((s) => s.text).filter((text) => /^#\d+ $/.test(text)), text: page.text("needsyou") };
+  };
+  expect((await shown()).ids).toEqual(["#40 ", "#41 "]);
+  expect((await shown("40")).ids).toEqual(["#41 "]);
+  expect((await shown("40", "41")).text).toBe("Nothing needs your attention.");
  });
 
- test("the page offers the drains and queue controls, and its script parses", () => {
-  const page = renderPage(TOKEN);
-  for (const s of ["/api/drain", "Queue resume", "cancel-resume", "queue-resume", "resume queue"]) expect(page).toContain(s);
-  const script = page.split("<script>")[1].split("</script>")[0];
-  expect(() => new Script(script)).not.toThrow();
+ describe("the page's drain and queue controls", () => {
+  const open = async (opts: Parameters<typeof setup>[0], answer = true) => {
+   const { handler, runs } = setup(opts);
+   const page = await openDashboardPage({ url: PAGE_URL, fetch: handler, confirm: () => answer });
+   return { page, argvs: () => runs.map((r) => r.argv) };
+  };
+  const sent = (path: string, body: unknown) => [{ method: "POST", path, token: TOKEN, body }];
+  const visualOnly = { maps: [MAPS[0]] };
+  const toolOnly = { maps: [MAPS[1]], drains: { visual: true, maps: new Set([MAPS[1].key]) } };
+
+  test("Drain asks, then drains the visual lane", async () => {
+   const { page, argvs } = await open({ state: visualOnly });
+   await page.click("Drain", "next");
+   expect(page.confirms).toEqual(["Drain the visual lane: no new implement claims on any visual map?\n\nRuns ranger drain --lane visual. Sweeps, the merge desk and queued resumes keep running either way."]);
+   expect(page.actions).toEqual(sent("/api/drain", { lane: "visual", off: false }));
+   expect(argvs()).toEqual([[BIN, "drain", "--lane", "visual", "-c", CONFIG]]);
+   expect(page.text("msg")).toBe("ranger drain --lane visual ran.");
+  });
+
+  test("a drained lane and a drained headless map say so and each offer Undrain", async () => {
+   const { page } = await open({ state: toolOnly });
+   expect(page.all("h3", "next")[0].text).toContain("DRAINED: no new implement claims on any visual map (ranger drain --lane visual --off)");
+   expect(page.text("next")).toContain("map #1 · DRAINED");
+   expect(page.all("button", "next").filter((b) => b.text === "Undrain").map((b) => b.title)).toEqual([
+    "ranger drain --lane visual --off", `ranger drain --map ${TOOL}#1 --off`,
+   ]);
+  });
+
+  test("Undrain lifts one headless map's drain", async () => {
+   const { page, argvs } = await open({ state: { ...toolOnly, drains: { visual: false, maps: new Set([MAPS[1].key]) } } });
+   await page.click("Undrain", "next");
+   expect(page.confirms[0]).toStartWith(`Lift the drain on ${TOOL}#1: no new claims on this map?`);
+   expect(page.actions).toEqual(sent("/api/drain", { key: `${TOOL}#1`, off: true }));
+   expect(argvs()).toEqual([[BIN, "drain", "--map", `${TOOL}#1`, "--off", "-c", CONFIG]]);
+  });
+
+  test("a drain that fails shows its exit code and stderr", async () => {
+   const { page } = await open({ state: visualOnly, code: 1 });
+   await page.click("Drain", "next");
+   expect(page.text("msg")).toBe("ranger drain --lane visual failed (exit 1): see its error below.");
+   expect(page.text("out")).toBe("ranger drain: no map registered for 'x'");
+  });
+
+  test("Queue resume queues the parked node", async () => {
+   const { page, argvs } = await open(held);
+   await page.click("Queue resume", "needsyou");
+   expect(page.actions).toEqual(sent("/api/queue-resume", { key: `${GAME}#1`, id: "40" }));
+   expect(argvs()).toEqual([[BIN, "resume-node", "40", "--map", `${GAME}#1`, "-c", CONFIG, "--when-free"]]);
+   expect(page.text("msg")).toBe("queue-resume #40 ran.");
+  });
+
+  test("a queued resume shows its place, and Cancel asks before it drops it", async () => {
+   const { page, argvs } = await open(queuedState);
+   expect(page.text("next")).toContain(`1st in the visual resume queue · ${GAME}#1 · queued `);
+   await page.click("Cancel", "next");
+   expect(page.confirms).toEqual([`Cancel the queued resume of #40 (${GAME}#1)?`]);
+   expect(page.actions).toEqual(sent("/api/cancel-resume", { key: `${GAME}#1`, id: "40" }));
+   expect(argvs()).toEqual([[BIN, "resume-node", "40", "--map", `${GAME}#1`, "-c", CONFIG, "--cancel"]]);
+  });
+
+  test("a declined drain or cancel sends nothing", async () => {
+   const { page, argvs } = await open({ state: { ...visualOnly, ...queuedState.state } }, false);
+   await page.click("Drain", "next");
+   await page.click("Cancel", "next");
+   expect(page.confirms).toHaveLength(2);
+   expect(page.actions).toEqual([]);
+   expect(argvs()).toEqual([]);
+  });
  });
 });
 
