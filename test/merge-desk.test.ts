@@ -746,7 +746,7 @@ describe("node #106 — newest-same-head-review-wins: the desk reads the newest 
   } finally { r.close(); }
  });
 
- test("ranger#357: a head whose last round settled a major goes on a card, auto-merge held, the major named not filed", async () => {
+ test("ranger#357: a head whose last round settled a major goes on a card, auto-merge held, follow-up filing promised after merge", async () => {
   const r = rig();
   try {
    const settled: IssueComment = { id: 30, author: BOT, body: `<!-- ranger:review round=6 sha=${CERTIFIED} blockers=0 majors=1 nits=0 settled=1 -->` };
@@ -758,6 +758,7 @@ describe("node #106 — newest-same-head-review-wins: the desk reads the newest 
    expect(r.posts[0]).toContain("sage round 6 settled 1 major(s) outside what the head added since the last clean round");
    expect(r.posts[0]).toContain("Auto-merge is held on this head for that reason.");
    expect(r.posts[0]).toContain("no blocker or major that gates");
+   expect(r.posts[0]).toContain("file propose follow-up nodes after merge and name them on this card");
   } finally { r.close(); }
  });
 

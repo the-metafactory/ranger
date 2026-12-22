@@ -1,4 +1,5 @@
 import { recordSupervisorVerification } from "./remote-test/placement-evidence.ts";
+import { gatingFindingHeads } from "./finding-heads.ts";
 import { OperationFailure, processOutcome, workerOutcome, type OperationOutcome } from "./operation-outcome.ts";
 import { completeRecovery, nodeRecoveryScope } from "./recovery.ts";
 import { principalLoginForRepo } from "./config.ts";
@@ -6,11 +7,12 @@ import { checkpointNode, confirmPreservedProgress, nodeCheckpoint, preserveNodeP
 import { fileStemFor, parseForgeRef } from "./forge-ref.ts";
 import { lanePort } from "./forge-lanes.ts";
 import type { ResolvedToken } from "./token-gate.ts";
-import { changeRequestLabel, changeRequestNoun, changeRequestUrl, ciRunNoun, ciRunText, forgeName } from "./forge-text.ts";
+import { nodeUrl, changeRequestLabel, changeRequestNoun, changeRequestUrl, ciRunNoun, ciRunText, forgeName } from "./forge-text.ts";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { EscalationDiscord } from "./discord.ts";
 import { DiscordAnnouncer } from "./announce.ts";
 import { code, renderCard } from "./card-render.ts";
 import { deployMerged } from "./deploy.ts";
@@ -81,7 +83,7 @@ import { WRITE_TOKEN_SOURCE } from "./github-usage.ts";
 import { budgetedRead, budgetPolicy, clearThrottleStrikes, MAX_REVIEW_THROTTLES_IN_A_ROW, recordThrottle, reviewCooldownScope, reviewThrottle } from "./budget.ts";
 import { GraphAddUnattached, closeTimeoutForNode, graphAdd, graphClose, graphDecisions, graphLink, type AddSpec, type CloseResult } from "./graph-write.ts";
 import { FixNodeLockBusy, withFixNodeLock } from "./fix-node-lock.ts";
-import { assertFilable, codeCommentSpec, fileBlockedPrerequisite, foundByProbeSpec, landminesInDiff, parkIdentity, scribeFile, splitOutOfReviewSpec, withIscLine, type PrerequisiteFiling, type Provenance, type ScribeGraph } from "./scribe.ts";
+import { assertFilable, codeCommentSpec, fileBlockedPrerequisite, foundByProbeSpec, landminesInDiff, parkIdentity, scribeFile, settledReviewFindings, settledFindingKey, settledFindingSpec, splitOutOfReviewSpec, withIscLine, type PrerequisiteFiling, type Provenance, type ScribeGraph } from "./scribe.ts";
 import { filedIscLine } from "./vsa-gate.ts";
 import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { FencedError, type EventKind, type ImplementPhase, type Journal } from "./journal.ts";
@@ -209,6 +211,7 @@ export interface ImplementContext {
  mergeablePoll?: { pollMs: number; attempts: number };
  /** Posts to the map's channel (the base-red notice); tests capture it. */
  announce?: (text: string) => Promise<unknown>;
+ editMergeCard?: (messageId: string, content: string) => Promise<void>;
  /** Files and reads fix-the-base nodes (node #152); default is `soma graph` under the machine token. */
  fixNode?: FixNodeGraph;
  /** The Scribe's graph port (design §6, node #24); default is `soma graph` under the machine token. */
@@ -508,11 +511,9 @@ export function gatingFindings(r: { blockers: number; majors: number; settled?: 
  return r.blockers + r.majors - (r.settled ?? 0);
 }
 
-const FINDING_HEAD = /^- \*\*\[(blocker|important)\]\*\* `([^`\n]+):(\d+)` — /gm;
-
 /** The paths a review's blocker and important findings name, for linesAddedSince (ranger#357). */
 export function findingPaths(body: string): string[] {
- return [...new Set([...body.matchAll(FINDING_HEAD)].map((f) => f[2]))];
+ return [...new Set(gatingFindingHeads(body).map((f) => f[2]))];
 }
 
 /**
@@ -525,9 +526,9 @@ export function findingPaths(body: string): string[] {
  */
 export function settledMajors(review: { blockers: number; majors: number; body: string }, added: ReadonlyMap<string, ReadonlySet<number>>): number {
  if (review.blockers > 0 || review.majors === 0) return 0;
- const findings = [...review.body.matchAll(FINDING_HEAD)];
+ const findings = gatingFindingHeads(review.body);
  if (findings.some((f) => f[1] === "blocker")) return 0;
- if (findings.length < review.majors) return 0;
+ if (findings.length !== review.majors) return 0;
  const inDelta = findings.some((f) => added.get(f[2])?.has(Number(f[3])) !== false);
  return inDelta ? 0 : review.majors;
 }
@@ -1190,6 +1191,7 @@ export type ScribeOutcome = { node: string } | { error: string };
 /** The Scribe's filings after a merge; a key is absent when there was nothing to file. */
 export interface ScribeFilings {
  review?: ScribeOutcome | { leftOnChange: number };
+ settled?: { title: string; outcome: ScribeOutcome }[];
  /** `unread` when the merge's diff could not be read: nothing was scanned. */
  landmines?: (ScribeOutcome & { count: number }) | { unread: string };
 }
@@ -1222,6 +1224,7 @@ export async function scribeAfterMerge(
  ctx: ImplementContext,
  pr: Pick<ChangeRequest, "iid" | "webUrl" | "mergeCommitSha">,
  final: RecordedReview | undefined,
+ reviews: readonly RecordedReview[] = final === undefined ? [] : [final],
 ): Promise<ScribeFilings> {
  const { journal, map } = ctx;
  const nodeId = ctx.node.ref.id;
@@ -1230,10 +1233,10 @@ export async function scribeAfterMerge(
  const spawning = { id: nodeId, title: ctx.node.node.title };
  const change = { number: pr.iid, url: changeRequestUrl(map.repo, pr.iid, pr.webUrl) };
  let isc: Promise<string | null> | undefined;
- const file = async (provenance: Provenance, what: string, spec: () => AddSpec): Promise<ScribeOutcome> => {
+ const file = async (provenance: Provenance, what: string, spec: () => AddSpec, variant?: string): Promise<ScribeOutcome> => {
   try {
    const filedSpec = withIscLine(spec(), await (isc ??= scribeIscLine(ctx)));
-   const filed = await scribeFile(graph, journal, { map, parent: nodeId, provenance, spec: filedSpec }, fence);
+   const filed = await scribeFile(graph, journal, { map, parent: nodeId, provenance, spec: filedSpec, variant }, fence);
    journal.recordEvent("filed", {
     nodeId, repo: map.repo,
     detail: `${filed.added ? "filed" : "already filed"} ${what} as node #${filed.node} below #${nodeId} (${provenance})`.slice(0, 400),
@@ -1247,14 +1250,28 @@ export async function scribeAfterMerge(
   }
  };
  const filings: ScribeFilings = {};
- if (final !== undefined && (final.settled ?? 0) > 0) {
-  journal.recordEvent("filed", {
-   nodeId, repo: map.repo,
-   detail: `left round ${final.round}'s ${final.settled} settled major(s) on ${changeRequestLabel(map.repo, pr.iid)} (${change.url}), not filed (outside what the head added since the last clean round)`.slice(0, 400),
-  });
- } else if (final !== undefined && gatingFindings(final) > 0) {
+ const seen = new Set<string>();
+ for (const round of reviews) {
+  if ((round.settled ?? 0) === 0) continue;
+  const findings = settledReviewFindings(round);
+  if (findings.length === 0) {
+   const error = "cannot identify settled findings: expected all majors settled, no blockers, and matching readable findings";
+   journal.recordEvent("filed", { nodeId, repo: map.repo, detail: `settled round ${round.round}: filing FAILED: ${error}` });
+   (filings.settled ??= []).push({ title: `round ${round.round}`, outcome: { error } });
+  }
+  for (const finding of findings) {
+   const key = settledFindingKey(finding);
+   if (seen.has(key)) continue;
+   seen.add(key);
+   const outcome = await file("split-out-of-review", `settled finding: ${finding.title}`,
+    () => settledFindingSpec(map.repo, spawning, change, finding), `settled-${key}`);
+   (filings.settled ??= []).push({ title: finding.title, outcome });
+  }
+ }
+ if (filings.settled !== undefined) await settledMergeCard(ctx, pr, filings.settled);
+ if (final !== undefined && gatingFindings(final) > 0) {
   filings.review = await file("split-out-of-review", "the last review's findings", () => splitOutOfReviewSpec(map.repo, spawning, change, final));
- } else if (final !== undefined && final.nits > 0) {
+ } else if (final !== undefined && (final.settled ?? 0) === 0 && final.nits > 0) {
   filings.review = { leftOnChange: final.nits };
   journal.recordEvent("filed", {
    nodeId, repo: map.repo,
@@ -1277,6 +1294,31 @@ export async function scribeAfterMerge(
   }
  }
  return filings;
+}
+
+async function settledMergeCard(ctx: ImplementContext, pr: Pick<ChangeRequest, "iid" | "webUrl">, settled: NonNullable<ScribeFilings["settled"]>): Promise<void> {
+ const { journal, map } = ctx;
+ const nodeId = ctx.node.ref.id;
+ const messageId = journal.getWorker(nodeId, map.repo)?.mergeMessageId;
+ if (messageId == null) return;
+ try {
+  journal.assertGeneration(nodeId, map.repo, ctx.generation, "update the merged card");
+  const content = renderCard({
+   emoji: "✅", status: "merged", nodeId, title: ctx.node.node.title,
+   meta: [`map: ${mapKey(map)}`],
+   lines: [
+    `${changeRequestLabel(map.repo, pr.iid)} merged: ${changeRequestUrl(map.repo, pr.iid, pr.webUrl)}`,
+    ...settled.map(({ title, outcome }) => "node" in outcome
+     ? `Settled finding: ${title} — follow-up node #${outcome.node} (propose): ${nodeUrl(map.repo, outcome.node)}`
+     : `Settled finding: ${title} — filing FAILED: ${outcome.error}`),
+   ],
+  });
+  const edit = ctx.editMergeCard ?? ((id: string, text: string) => EscalationDiscord.fromMap(map).edit(id, text, Date.now() + 30_000));
+  await edit(messageId, content);
+ } catch (error) {
+  if (error instanceof FencedError) throw error;
+  journal.recordEvent("merge-card", { nodeId, repo: map.repo, detail: `updating settled follow-ups on merge card FAILED: ${String(error)}`.slice(0, 400) });
+ }
 }
 
 /** The marker comments a merge commit added over its first parent (the base before the merge). */
@@ -2098,7 +2140,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     journal.recordEvent("reviewed", {
      nodeId,
      repo,
-     detail: `round ${round} @ ${verdict.commitId.slice(0, 8)}: ${settled} major(s) sit outside what the head added since the clean round ${anchor.round} at ${anchor.sha.slice(0, 8)}: settled, listed on the merge card, not filed`,
+     detail: `round ${round} @ ${verdict.commitId.slice(0, 8)}: ${settled} major(s) sit outside what the head added since the clean round ${anchor.round} at ${anchor.sha.slice(0, 8)}: settled, listed on the merge card, to be filed after merge`,
     });
    }
    if (round > SUSPICIOUS_REVIEW_ROUND) {
@@ -3546,7 +3588,7 @@ async function closeAfterMerge(
  const probe = recordedProbes(await github.listComments(repo, pr.iid, token), botIdentity).find(
   (p) => p.sha === pr.headSha && p.passed,
  );
- const filings = await scribeAfterMerge(ctx, pr, final);
+ const filings = await scribeAfterMerge(ctx, pr, final, reviews);
  const resolution = closeResolution(ctx, pr, final, reviewRounds(reviews), success, probe, filings);
  const resolutionFile = join(tmpdir(), `ranger-close-${fileStemFor(repo, nodeId)}.md`);
  writeFileSync(resolutionFile, resolution, "utf8");
@@ -3669,7 +3711,7 @@ export function reviewComment(
  const settled = opts.settled ?? 0;
  const notes = [
   settled > 0 && opts.anchor !== undefined
-   ? `**Settled:** ${settled} major(s) sit outside what the head added since the clean round ${opts.anchor.round} at \`${opts.anchor.sha.slice(0, 8)}\`. They do not gate this change and are not filed; the merge card names them.`
+   ? `**Settled:** ${settled} major(s) sit outside what the head added since the clean round ${opts.anchor.round} at \`${opts.anchor.sha.slice(0, 8)}\`. They do not gate this change; ranger files them as propose follow-up nodes after merge and names the nodes on the merge card.`
    : "",
   round > SUSPICIOUS_REVIEW_ROUND
    ? `**Suspicious:** round ${round} is past ${SUSPICIOUS_REVIEW_ROUND}; the review is not converging.`
@@ -4724,6 +4766,7 @@ function unfixedFindingsLine(ctx: ImplementContext, pr: ChangeRequest, final: Re
  if (final === undefined || leftFindings(final) === 0) return "None.";
  const counts = `${final.blockers} blocker(s), ${final.majors} major(s) and ${final.nits} nit(s) from the last sage round`;
  const noun = changeRequestNoun(ctx.map.repo);
+ if ((final.settled ?? 0) > 0) return `${counts}; settled follow-up filings are listed below.`;
  if (review === undefined) return `${counts} are on the ${noun}, not filed back.`;
  if ("leftOnChange" in review) return `${counts} stay on the ${noun} (${changeRequestUrl(ctx.map.repo, pr.iid, pr.webUrl)}); findings below a major are not filed back.`;
  if ("node" in review) return `${counts}, split out as node #${review.node} below this node.`;
@@ -4739,6 +4782,8 @@ export function closeResolution(
  probe?: RecordedProbe,
  filings: ScribeFilings = {},
 ): string {
+ const settledLines = (filings.settled ?? []).map(({ title, outcome }) =>
+  `- Settled finding: ${title} — ${"node" in outcome ? `filed as node #${outcome.node}` : `filing failed (${outcome.error})`}.`);
  const deferred = unfixedFindingsLine(ctx, pr, final, filings.review);
  const landmines = filings.landmines;
  const landmineLine = landmines === undefined
@@ -4758,6 +4803,7 @@ export function closeResolution(
   ...probeLine(ctx, probe),
   `- Ratification: ${ctx.ratify === "merge" ? `${ratificationText(ctx, pr)}.` : "auto node; declared probes and CI."}`,
   `- Unfixed review findings: ${deferred}`,
+  ...settledLines,
   ...defaultsReceipt(pr.body),
   ...landmineLine,
  ].join("\n");

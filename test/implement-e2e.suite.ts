@@ -360,7 +360,15 @@ describe("implement lane (node #23)", () => {
   expect(recordedReviews(comments, BOT).at(-1)).toMatchObject({ round: 2, majors: 1, settled: 1 });
   expect(comments.some(c => c.body.includes("**Settled:** 1 major(s)") && c.body.includes(clean.slice(0, 8)))).toBe(true);
   const events = r.journal.listNodeEvents("acme/widgets", "20").map(e => e.detail);
-  expect(events.some(d => d?.includes("settled, listed on the merge card, not filed"))).toBe(true);
+  expect(events.some(d => d?.includes("settled, listed on the merge card, to be filed after merge"))).toBe(true);
+  expect(Object.keys(state(r.statePath).issues ?? {})).toHaveLength(0);
+  await r.github.merge(1);
+  expect((await runNode("20", r.ctx)).status).toBe("success");
+  const filed = Object.values<{ body: string; autonomy: string; machineAccount: boolean; parent: string }>(state(r.statePath).issues ?? {});
+  expect(filed).toHaveLength(1);
+  expect(filed[0].body).toContain("src/feature.ts:1 — An edge case");
+  expect(filed[0].body).toContain("Why it matters.");
+  expect(filed[0]).toMatchObject({ autonomy: "propose", machineAccount: true, parent: "20" });
  }, 60_000);
 
  test("ranger#357: a major on a line the head added since the clean round still gates", async () => {
