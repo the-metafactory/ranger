@@ -522,8 +522,9 @@ export const JobSchema = z.object({
  studio: StudioJobSchema.optional(),
  /** The name `ranger job enqueue` takes and the run ledger reports as `ran.ref`. */
  name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "a lowercase name ([a-z0-9-], at most 64)"),
- /** The skill the session runs (`/<skill>` on Claude). */
- skill: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/, "a plain skill name"),
+ /** The skill the session runs (`/<skill>` on Claude), or else `command`: a shell command run in `cwd` with no session, failing on any exit but 0. */
+ skill: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/, "a plain skill name").optional(),
+ command: z.string().min(1).optional(),
  /** Text after the skill invocation; none by default. */
  prompt: z.string().default(""),
  /**
@@ -557,6 +558,9 @@ export const JobSchema = z.object({
   reachable: z.string().url().optional(),
  }).strict().optional(),
 })
+ .refine(job => (job.skill === undefined) !== (job.command === undefined), { message: "a job names exactly one of skill or command", path: ["command"] })
+ .refine(job => job.command === undefined || (job.studio === undefined && job.host === undefined && job.pi === undefined && job.claudeSession === undefined),
+  { message: "a command job runs here without a session: no studio, host, pi or claudeSession", path: ["command"] })
  .refine(job => job.pi === undefined || (job.substrates.length === 1 && job.substrates[0] === "pi"), { message: "a job that pins a pi model runs on pi only: substrates must be [pi]", path: ["substrates"] })
  .refine(job => (job.host === undefined && job.studio === undefined) || !job.substrates.includes("antigravity"), { message: "a Studio job or a job on another host cannot run on antigravity", path: ["substrates"] })
  .refine(job => job.hostSession === undefined || job.host !== undefined, { message: "hostSession needs a host", path: ["hostSession"] });
