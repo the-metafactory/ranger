@@ -47,7 +47,7 @@ import type { TestBackend, TestRequest } from "../src/remote-test/supervisor-bac
 import type { RemoteTestJob, RemoteTestStatus } from "../src/remote-test/contract.ts";
 import { randomUUID } from "node:crypto";
 import { eligibleCodexReading } from "./fixtures/substrate-readings.ts";
-import { BOT, FakeGitHub, fixturesBin, implementWorker, loadSequence, rig, savedEnv, type Rig } from "./implement-rig.ts";
+import { BOT, FakeGitHub, fixturesBin, implementWorker, loadSequence, rig, savedEnv, seedProbeOnBase, type Rig } from "./implement-rig.ts";
 
 const DEAD_PID = 2_147_483_646;
 
@@ -225,18 +225,6 @@ describe("remote supervisor backend integration", () => {
   } finally { spy.mockRestore(); }
  }, 60_000);
 });
-
-/** Land the probes (default scripts/probe-hud.mjs) on origin's main and fetch them, so the merge base has them. */
-async function seedProbeOnBase(r: Rig, names: string[] = ["probe-hud.mjs"]): Promise<void> {
- const seed = join(r.dir, "seed");
- const git = (args: string[], cwd: string) => runCmd("git", args, { cwd, env: { ...process.env, ...GIT_ENV } });
- mkdirSync(join(seed, "scripts"), { recursive: true });
- for (const name of names) writeFileSync(join(seed, "scripts", name), `// ${name}\n`);
- await git(["add", "-A"], seed);
- await git(["commit", "-m", "add the probes"], seed);
- expect((await git(["push", r.origin, "main"], seed)).code).toBe(0);
- expect((await git(["fetch", "origin"], r.canonical)).code).toBe(0);
-}
 
 /** Land a commit on origin's main that conflicts with the worker's src/feature.ts (the base moved under the node). */
 async function moveBaseUnder(r: Rig): Promise<void> {
