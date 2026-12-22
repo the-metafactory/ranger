@@ -36,8 +36,14 @@ test("a review-cap park is shown as a review cap", async () => {
  expect(shown(r.journal).class).toBe("review cap");
 }, 60_000);
 
-test("a review-cap park during a recovery is shown as other", async () => {
+test("a review-cap park during a recovery is shown as a review cap, also after a resume that is refused", async () => {
  const r = await parkAtTheCap(true);
  expect(r.journal.getWorker("20", REPO)?.outcome).toMatch(/^human recovery .*evidence: 1 blocker\(s\) and 0 major\(s\) remain/);
- expect(shown(r.journal).class).toBe("other");
+ const reason = shown(r.journal);
+ expect(reason.class).toBe("review cap");
+ expect(reason.detail).toContain("resume-node --reset-recovery");
+ const parked = r.journal.getWorker("20", REPO)!;
+ expect((await runNode("20", r.ctx)).status).toBe("parked");
+ expect(r.journal.getWorker("20", REPO)).toMatchObject({ outcome: parked.outcome, parkReason: parked.parkReason });
+ expect(shown(r.journal).class).toBe("review cap");
 }, 60_000);

@@ -508,7 +508,7 @@
   },
   "src/probe-requeue.ts": {
     "@typescript-eslint/non-nullable-type-assertion-style": {
-      "count": 3
+      "count": 2
     },
     "@typescript-eslint/prefer-optional-chain": {
       "count": 1
@@ -888,9 +888,6 @@
     },
     "@typescript-eslint/non-nullable-type-assertion-style": {
       "count": 4
-    },
-    "@typescript-eslint/prefer-string-starts-ends-with": {
-      "count": 1
     },
     "ranger/no-comments": {
       "count": 94

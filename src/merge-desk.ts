@@ -24,7 +24,8 @@ import type { IssueComment, ChangeRequest, CiFailedRun, CiVerdict, ForgePort, Me
 import { parseForgeRef } from "./forge-ref.ts";
 import { squashMessage as gitlabSquashMessage } from "./gitlab.ts";
 import { lanePort } from "./forge-lanes.ts";
-import { CI_FAILED_PARK_OUTCOME, ciNotSentBackOutcome, mergeGateFailedOutcome, needsEyeCiRecoveredOutcome, NEEDS_EYE_CI_RECOVERED_OUTCOME } from "./outcomes.ts";
+import { ciNotSentBackOutcome, mergeGateFailedOutcome, needsEyeCiRecoveredOutcome } from "./outcomes.ts";
+import { journalPark, parkedAs, parkReason, plainPark, type Park, type ParkReason } from "./park-reason.ts";
 import { changeRequestLabel, changeRequestNoun, forgeName } from "./forge-text.ts";
 import { closingKeywordRefusal, findClosingKeyword, hasCommit, headSha as worktreeHead, isAncestor } from "./git-ops.ts";
 import { recordedRebaseFrom } from "./worktree-head.ts";
@@ -362,14 +363,19 @@ export function closeRefused(w: WorkerRow): boolean {
  * there rather than going unnoticed.
  */
 export function ciOnlyPark(w: WorkerRow): boolean {
- const outcome = w.outcome ?? "";
+ const reason = parkReason(w);
  return (
   w.status === "parked" &&
   w.lane === "implement" &&
   w.phase === "awaiting-merge" &&
-  (CI_FAILED_PARK_OUTCOME.test(outcome) || NEEDS_EYE_CI_RECOVERED_OUTCOME.test(outcome))
+  (failedOnCi(reason) || reason.kind === "ci-recovered")
  );
 }
+
+const failedOnCi = (reason: ParkReason): boolean => reason.kind === "merge-gate" && reason.check === "ci-green";
+
+const gatePark = (gate: { check: string; reason: string }): Park =>
+ ({ sentence: mergeGateFailedOutcome(gate), reason: { kind: "merge-gate", check: gate.check } });
 
 export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResult> {
  const { journal, map, token, botIdentity } = ctx;
@@ -420,18 +426,15 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
    spawn: generation => ctx.spawn?.(row.nodeId, repo, row.root, generation) ?? Promise.resolve(null) });
  }
 
- function recordPark(row: WorkerRow, detail: string): void {
-  writeOwned(row, {
-   status: "parked",
-   finishedAt: new Date().toISOString(),
-   outcome: detail.slice(0, 400),
-  });
-  journal.recordEvent("parked", { nodeId: row.nodeId, repo, detail: detail.slice(0, 400) });
+ function recordPark(row: WorkerRow, parked: Park): void {
+  const kept = journalPark(parked);
+  writeOwned(row, { status: "parked", finishedAt: new Date().toISOString(), park: kept });
+  journal.recordEvent("parked", { nodeId: row.nodeId, repo, detail: kept.sentence });
   result.parked.push(row.nodeId);
  }
 
- async function park(row: WorkerRow, detail: string, title: string): Promise<void> {
-  recordPark(row, detail);
+ async function park(row: WorkerRow, parked: Park, title: string): Promise<void> {
+  recordPark(row, parked);
   try {
    await post(
     renderCard({
@@ -440,7 +443,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
      nodeId: row.nodeId,
      title,
      meta: [`map: ${mapKey(map)}`, row.prNumber === null ? null : changeRequestLabel(repo, row.prNumber)],
-     body: detail,
+     body: parked.sentence,
     }),
     `park card for #${row.nodeId}`,
    );
@@ -471,19 +474,19 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   return true;
  }
 
- async function reparkIfRecovered(row: WorkerRow, detail: string, title: string): Promise<void> {
-  if (!NEEDS_EYE_CI_RECOVERED_OUTCOME.test(row.outcome ?? "")) return;
+ async function reparkIfRecovered(row: WorkerRow, parked: Park, title: string): Promise<void> {
+  if (parkReason(row).kind !== "ci-recovered") return;
   if (row.mergeMessageId === null) {
-   await park(row, detail, title);
+   await park(row, parked, title);
    return;
   }
   const cr = row.prNumber === null ? `node ${row.nodeId}` : changeRequestLabel(repo, row.prNumber);
-  const watchedAgain = CI_FAILED_PARK_OUTCOME.test(detail);
+  const watchedAgain = failedOnCi(parked.reason);
   const held = watchedAgain
    ? `${cr} stays parked on its merge gate; ranger re-reads the gate every tick and posts a new merge card once it passes.`
    : `${cr} stays parked; resume it when you want it reworked, or merge it by hand.`;
-  if (!(await withdrawCard(row, title, [`Do not merge yet: the CI recovery at this head no longer holds. ${detail}.`, held]))) return;
-  recordPark(row, detail);
+  if (!(await withdrawCard(row, title, [`Do not merge yet: the CI recovery at this head no longer holds. ${parked.sentence}.`, held]))) return;
+  recordPark(row, parked);
  }
 
  /**
@@ -587,18 +590,18 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   const cr = changeRequestLabel(repo, pr.iid);
   const titleHit = findClosingKeyword(forge === "gitlab" ? gitlabSquashMessage(pr.title, pr.iid) : squashTitle(pr.title, pr.iid), forge);
   if (titleHit !== null) {
-   await park(row, `${closingKeywordRefusal(forge, "the squash commit message", titleHit)}; retitle ${cr} and merge it by hand`, cardTitle);
+   await park(row, plainPark(`${closingKeywordRefusal(forge, "the squash commit message", titleHit)}; retitle ${cr} and merge it by hand`), cardTitle);
    return null;
   }
   const bodyHit = findClosingKeyword(pr.body, forge);
   if (bodyHit !== null) {
-   await park(row, `${closingKeywordRefusal(forge, `the ${cr} description`, bodyHit)}; edit the description and merge it by hand`, cardTitle);
+   await park(row, plainPark(`${closingKeywordRefusal(forge, `the ${cr} description`, bodyHit)}; edit the description and merge it by hand`), cardTitle);
    return null;
   }
   // Ranger merges only squashed: a project that forbids it escalates before any write.
   const refusal = await squashRefusal();
   if (refusal !== null) {
-   await park(row, `${refusal}. Merge it by hand, or allow squash on the project.`, cardTitle);
+   await park(row, plainPark(`${refusal}. Merge it by hand, or allow squash on the project.`), cardTitle);
    return null;
   }
   if (rebasePr !== undefined) {
@@ -612,7 +615,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
    return null;
   }
   if (merge.status === "not-mergeable") {
-   await park(row, merge.reason, cardTitle);
+   await park(row, plainPark(merge.reason), cardTitle);
    return null;
   }
   return merge;
@@ -658,20 +661,20 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
     : "and the rebase the forge started has not landed";
    // The latest pass's note carries the forge's own text (a stale merge_error, say).
    const last = passes[0]?.note ? ` Last pass: ${passes[0].note}` : "";
-   await park(row, `${at}, ${cause}. Rebase it by hand onto ${map.base}, then merge it.${last}`, cardTitle);
+   await park(row, plainPark(`${at}, ${cause}. Rebase it by hand onto ${map.base}, then merge it.${last}`), cardTitle);
    return;
   }
   const rebase = await rebasePr(repo, pr.iid, headSha, token);
   if (rebase.status === "not-mergeable") {
-   await park(row, rebase.reason, cardTitle);
+   await park(row, plainPark(rebase.reason), cardTitle);
    return;
   }
   if (rebase.status === "unconfirmed") {
-   await park(row, `${rebase.reason}. Ranger does not take the moved head for its rebase; review the new head, then merge it by hand.`, cardTitle);
+   await park(row, plainPark(`${rebase.reason}. Ranger does not take the moved head for its rebase; review the new head, then merge it by hand.`), cardTitle);
    return;
   }
   if (rebase.status === "head-moved" && !rebase.requested && asked === 0) {
-   await park(row, `a rebase ranger did not ask for moved the head of ${cr} from ${headSha.slice(0, 8)} to ${rebase.headSha.slice(0, 8)}; ranger does not take it for its own. Review the new head, then merge it by hand.`, cardTitle);
+   await park(row, plainPark(`a rebase ranger did not ask for moved the head of ${cr} from ${headSha.slice(0, 8)} to ${rebase.headSha.slice(0, 8)}; ranger does not take it for its own. Review the new head, then merge it by hand.`), cardTitle);
    return;
   }
   journal.recordRebase({
@@ -752,7 +755,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
 
  async function progress(row: WorkerRow): Promise<void> {
   if (row.prNumber === null) {
-   await park(row, `awaiting merge with no ${changeRequestNoun(repo)} recorded — journal and ${forgeName(repo)} disagree`, `node ${row.nodeId}`);
+   await park(row, plainPark(`awaiting merge with no ${changeRequestNoun(repo)} recorded — journal and ${forgeName(repo)} disagree`), `node ${row.nodeId}`);
    return;
   }
   let pr = await github.getPr(repo, row.prNumber, token);
@@ -819,7 +822,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   }
 
   if (pr.state === "closed") {
-   const declined = `${cr} was closed without merging — declined; ranger will not reopen or re-propose it`;
+   const declined = plainPark(`${cr} was closed without merging — declined; ranger will not reopen or re-propose it`);
    if (ciPark) await reparkIfRecovered(row, declined, title);
    else await park(row, declined, title);
    return;
@@ -850,7 +853,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   const reason = sendBackReason(repo, pr, map.base, { last, missingProbes, rebased });
   // A send-back is a worker session; a CI-only park starts one only for its red CI, below.
   if (ciPark && reason !== null) {
-   await reparkIfRecovered(row, reason, title);
+   await reparkIfRecovered(row, plainPark(reason), title);
    return;
   }
   const { why, ci, noCi } = await sendBackFor(row, pr, title, { reason, ciPark, last, probe });
@@ -877,23 +880,23 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
    }
    const reran = foundNothing ? await rerunRedHead(row, pr, comments, verdict) : "unavailable";
    const waitingOnRerun = reran === "requested";
-   const detail = ciNotSentBackOutcome({
+   const parked: Park = { ...gatePark(gate), sentence: ciNotSentBackOutcome({
     reason: gate.reason,
     head: pr.headSha,
     ...(foundNothing ? (waitingOnRerun ? { waiting: true } : { reran: reran === "already" }) : { spent: used }),
-   });
+   }) };
    if (waitingOnRerun) {
-    if (ciPark) await reparkIfRecovered(row, detail, title);
+    if (ciPark) await reparkIfRecovered(row, parked, title);
     return;
    }
-   if (ciPark) await reparkIfRecovered(row, detail, title);
-   else await park(row, detail, title);
+   if (ciPark) await reparkIfRecovered(row, parked, title);
+   else await park(row, parked, title);
    return;
   }
   // A CI-only park stays parked, quietly, until the whole gate passes.
   if (ciPark && gate.status === "pending") return;
   if (ciPark && gate.status === "fail") {
-   await reparkIfRecovered(row, mergeGateFailedOutcome(gate), title);
+   await reparkIfRecovered(row, gatePark(gate), title);
    return;
   }
   if (gate.status === "pending") {
@@ -901,7 +904,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
    return;
   }
   if (gate.status === "fail") {
-   await park(row, mergeGateFailedOutcome(gate), title);
+   await park(row, gatePark(gate), title);
    return;
   }
   const carded = !ciPark && row.mergeMessageId !== null;
@@ -926,9 +929,9 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   }
   if (ciPark) {
    if (needsEye) {
-    const recovered = needsEyeCiRecoveredOutcome({ head: gate.headSha });
-    if (row.outcome !== recovered) {
-     writeOwned(row, { outcome: recovered });
+    const recovered: Park = { sentence: needsEyeCiRecoveredOutcome({ head: gate.headSha }), reason: { kind: "ci-recovered" } };
+    if (!parkedAs(row, recovered)) {
+     writeOwned(row, { park: recovered });
      journal.recordEvent("sweep", {
       nodeId: row.nodeId,
       repo,

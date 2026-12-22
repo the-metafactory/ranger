@@ -9,6 +9,7 @@ import { findNodePr, finishClosedElsewhere } from "./closed-elsewhere.ts";
 import { lanePort } from "./forge-lanes.ts";
 import { safeGit } from "./git-ops.ts";
 import { FencedError, type Journal, type WorkerRow } from "./journal.ts";
+import { plainPark } from "./park-reason.ts";
 import { renderCard } from "./card-render.ts";
 import { DiscordAnnouncer } from "./announce.ts";
 
@@ -154,7 +155,7 @@ async function parkClosure(args: {
  if (reparkable) {
   try {
    journal.forWorker(worker.nodeId, map.repo, worker.generation).updateWorker(worker.nodeId, map.repo, {
-    status: "parked", pid: null, workerPgid: null, finishedAt: new Date().toISOString(), outcome: reason,
+    status: "parked", pid: null, workerPgid: null, finishedAt: new Date().toISOString(), park: plainPark(reason),
     ...(args.phase === undefined ? {} : { phase: args.phase }),
    });
   } catch (error) {

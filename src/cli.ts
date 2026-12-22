@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { PlacementIntentSchema, type PlacementIntent } from "./remote-test/placement-intent.ts";
 import { failureOutcome } from "./operation-outcome.ts";
-import { nodeRecoveryScope, recordRecovery, recoveryReason } from "./recovery.ts";
+import { nodeRecoveryScope, recordRecovery } from "./recovery.ts";
+import { recoveryPark } from "./park-reason.ts";
 import { readPrivateJson } from "./remote-test/private-io.ts";
 import { isGithubRepo } from "./forge-ref.ts";
 import { graphReadToken, laneCredentialRefusal, lanePort } from "./forge-lanes.ts";
@@ -368,8 +369,9 @@ export async function runRunNode(
    if (reservationGeneration === undefined) throw error;
    const scoped = journal.forWorker(nodeId, map.repo, reservationGeneration);
    const state = recordRecovery(scoped, nodeRecoveryScope(map.repo, nodeId), failureOutcome(error), { now: now() });
-   const reason = recoveryReason(state);
-   scoped.updateWorker(nodeId, map.repo, { status: "parked", pid: null, workerPgid: null, outcome: reason });
+   const park = recoveryPark(state);
+   const reason = park.sentence;
+   scoped.updateWorker(nodeId, map.repo, { status: "parked", pid: null, workerPgid: null, park });
    scoped.recordEvent("parked", { nodeId, repo: map.repo, detail: reason });
    return JSON.stringify({ status: "parked", reason }, null, 2);
   }

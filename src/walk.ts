@@ -4,7 +4,8 @@ import { hasMergeConflict } from "./forge.ts";
 import { conflictResume, promotedConflictReason } from "./resume-priority.ts";
 import { resolveNodeSelector, workerPreflight, type DispatchDeps } from "./node-dependency.ts";
 import { cachedProbe } from "./endpoint.ts";
-import { startOwnedWorker, FRESH_START_FAILURE, startFailureOutcome } from "./node-ownership.ts";
+import { startOwnedWorker } from "./node-ownership.ts";
+import { heldByFreshStart, startFailurePark } from "./park-reason.ts";
 import { implementLane, type ImplementLane } from "./lanes.ts";
 import { processResumeQueue } from "./resume.ts";
 import { busyLoadFor, hostBusy, type HostLoad } from "./host-load.ts";
@@ -161,7 +162,7 @@ export async function claimNode(args: ClaimNodeArgs): Promise<ClaimNodeOutcome> 
   return { claimed: false, messageId: null, error: "This brief requires its confirmed placement" };
  }
  const previous = journal.getWorker(node.id, map.repo);
- const startHold = journal.listWorkers(map.repo, map.root).find(row => row.status === "parked" && row.outcome?.includes(FRESH_START_FAILURE));
+ const startHold = journal.listWorkers(map.repo, map.root).find(row => row.status === "parked" && heldByFreshStart(row));
  if (startHold !== undefined) return { claimed: false, messageId: null,
   error: `map ${mapKey(map)} fresh claims held after worker start failure on #${startHold.nodeId}; resume or release that node before claiming more work` };
  const refusal = freshClaimRefusal(map, node.id, previous);
@@ -231,7 +232,7 @@ export async function claimNode(args: ClaimNodeArgs): Promise<ClaimNodeOutcome> 
   claim = await (args.claim ?? graphClaim)(map.repo, node.id, botIdentity, token, { timeoutMs: GRAPH_CALL_TIMEOUT_MS });
  } catch (error) {
   journal.updateReservation(node.id, map.repo, reservation.generation, {
-   status: "parked", outcome: startFailureOutcome(reservation.row.outcome,
+   status: "parked", park: startFailurePark(reservation.row,
     `graph claim result unknown (${String(error)}); verify the claim, then resume or release node ${node.id}`, true),
   });
   throw error;

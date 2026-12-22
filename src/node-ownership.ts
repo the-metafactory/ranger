@@ -1,17 +1,9 @@
 import { pinNodeSubstrate, type NodePreflightResult } from "./node-dependency.ts";
 import { OperationFailure } from "./operation-outcome.ts";
-import { activeRecoveryReason, completeRecovery, completeRecoveryChecks, nodeRecoveryScope, recordRecovery, recoveryHold, recoveryReason, reserveRecovery } from "./recovery.ts";
+import { completeRecovery, completeRecoveryChecks, nodeRecoveryScope, recordRecovery, recoveryHold, recoveryReason, reserveRecovery } from "./recovery.ts";
 import { hasLiveOwner, isActiveStatus } from "./liveness.ts";
 import { FencedError, type Journal, type WorkerPatch, type WorkerRow } from "./journal.ts";
-
-const START_FAILURE = "[worker-start] ";
-export const FRESH_START_FAILURE = `${START_FAILURE}fresh claim: `;
-
-export function startFailureOutcome(previous: string | null, detail: string, fresh = false): string {
- const retained = (previous ?? "").split(START_FAILURE)[0].trimEnd();
- const latest = `${fresh ? FRESH_START_FAILURE : START_FAILURE}${detail.replace(/\s+/g, " ").slice(0, 400)}`;
- return [retained, latest].filter(Boolean).join("\n");
-}
+import { heldPark, startFailurePark } from "./park-reason.ts";
 
 export function acquireGeneration(journal: Journal, nodeId: string, repo: string,
  reserved: number | undefined, begun?: (generation: number) => void): number {
@@ -48,15 +40,14 @@ export async function startOwnedWorker(args: {
  const scope = nodeRecoveryScope(row.repo, row.nodeId);
  const hold = recoveryHold(journal, scope, args.now);
  if (hold !== null) {
-  if (args.generation !== undefined) journal.updateReservation(row.nodeId, row.repo, args.generation, { status: "parked", pid: null, outcome: hold });
+  if (args.generation !== undefined) journal.updateReservation(row.nodeId, row.repo, args.generation, { status: "parked", pid: null, park: heldPark(journal, scope, row) });
   return null;
  }
  const generation = args.generation ?? journal.reserveWorker(row, { workerPgid: null, ...args.patch }, args.now);
  if (generation === null) return null;
  const owner = { nodeId: row.nodeId, repo: row.repo, generation };
  if (!reserveRecovery(journal, scope, { now: args.now, owner: owner })) {
-  const detail = activeRecoveryReason(journal, scope);
-  journal.updateReservation(row.nodeId, row.repo, generation, { status: "parked", outcome: detail });
+  journal.updateReservation(row.nodeId, row.repo, generation, { status: "parked", park: heldPark(journal, scope, row) });
   return null;
  }
  let pid: number | null = null;
@@ -83,7 +74,7 @@ export async function startOwnedWorker(args: {
    status: isActiveStatus(row.status) ? "parked" : row.status,
    phase: row.phase, pid: null, workerPgid: null, attempts: row.attempts,
    startedAt: row.startedAt, finishedAt: row.finishedAt ?? new Date().toISOString(),
-   outcome: startFailureOutcome(row.outcome, detail, args.freshClaim),
+   park: startFailurePark(row, detail, args.freshClaim),
   });
   if (resolved) args.onSpawnFailure?.(failure);
   journal.recordEvent("sweep", { nodeId: row.nodeId, repo: row.repo, detail });

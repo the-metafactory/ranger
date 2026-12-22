@@ -47,7 +47,8 @@ import { recordKnownGood, trustedSnapshot } from "./git-trust.ts";
 import * as gh from "./github.ts";
 import type { IssueComment, ChangeRequest, ForgePort, CiFailedRun, CiVerdict } from "./forge.ts";
 import { awaitSettledCi, describeSettle, type CiSettleOptions } from "./ci-settle.ts";
-import { HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
+import { gateFailed, OTHER, parkReason, type ParkCause } from "./park-reason.ts";
+import { HostLoadPark, parkCause, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
 import { awaitQuietHost, busyLoadFor, realHostLoad, type HostGate, type HostLoad } from "./host-load.ts";
 import { implementLane } from "./lanes.ts";
 import { recordWaivedTests, testsReceipt, testVerdict, type TestBench } from "./test-verdict.ts";
@@ -62,9 +63,9 @@ import {
  branchFixableProbes,
  baseConflictOutcome,
  blockedOutcome,
+ NO_RESUME_CONDITION,
  policyBlockedOutcome,
  probesFailedOutcome,
- isGateFailedOutcome,
  gitlabReviewHoldOutcome,
  reviewCapHeadMovedOutcome,
  reviewCapOutcome,
@@ -245,6 +246,7 @@ export interface FixNodeGraph {
 export interface ImplementOutcome {
  status: "success" | "released" | "failed" | "refused" | "parked" | "awaiting-merge";
  detail: string;
+ reason?: ParkCause;
  workerExit: number | null;
  close?: CloseResult;
  failureOutcome?: OperationOutcome;
@@ -491,6 +493,7 @@ async function tryCarryProbes(ctx: ImplementContext, github: ForgePort, prNumber
 
 interface ProbeTierFailure {
  parkOutcome: string;
+ parkReason: ParkCause;
  branchFixable: string[];
  failureSummary: string[];
 }
@@ -597,6 +600,11 @@ async function probeFinalHead(
  return {
   record,
   failure: {
+   parkReason: {
+    kind: "probes-failed",
+    probes: failed.length > 0 ? failed : [...parseFailedChecks(result.stdout).keys()],
+    infrastructureHead: probeFailureClass(runs) === "infrastructure" ? record.sha : null,
+   },
    parkOutcome: probesFailedOutcome({
     repo,
     sha: record.sha,
@@ -1438,7 +1446,7 @@ export async function runImplement(ctx: ImplementContext): Promise<ImplementOutc
   const failure = await preserveNodeProgress(ctx, error instanceof GitSafetyError ? error.message : undefined);
   if (failure !== null) {
    if (error instanceof OperationFailure && error.outcome.kind !== "code") throw new OperationFailure({ ...error.outcome, evidence: `${error.message}\n${failure}` });
-   throw new ParkSignal(`${error instanceof Error ? error.message : String(error)}\n${failure}`);
+   throw new ParkSignal(`${error instanceof Error ? error.message : String(error)}\n${failure}`, parkCause(error));
   }
   throw error;
  }
@@ -1447,7 +1455,7 @@ export async function runImplement(ctx: ImplementContext): Promise<ImplementOutc
   const failure = await preserveNodeProgress(ctx);
   if (failure !== null) {
    if (outcome.failureOutcome !== undefined && outcome.failureOutcome.kind !== "code") throw new OperationFailure({ ...outcome.failureOutcome, evidence: `${outcome.detail}\n${failure}` });
-   throw new ParkSignal(`${outcome.detail}\n${failure}`);
+   throw new ParkSignal(`${outcome.detail}\n${failure}`, outcome.reason ?? OTHER);
   }
  } else if (outcome.status === "awaiting-merge") {
   const sha = await headSha(ctx.worktree);
@@ -1493,11 +1501,11 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
  try {
   await reconcileNodeProgress(ctx, remote, progressPrNumber === undefined ? undefined : prHead => prepareWorktree(ctx, { at: "pr-head", prNumber: progressPrNumber, prHead }));
  } catch (error) {
-  if (error instanceof ParkSignal) throw new ProgressConflict(error.message);
+  if (error instanceof ParkSignal) throw new ProgressConflict(error.message, error.reason);
   throw error;
  }
  const phase = resolvePhase(pr);
- const gateParkResume = phase === "review" && isGateFailedOutcome(journal.lastEventDetail(["parked", "refused"], repo, nodeId) ?? "");
+ const gateParkResume = phase === "review" && gateFailed(parkReason({ outcome: journal.lastEventDetail(["parked", "refused"], repo, nodeId) }));
  if (pr?.state === "merged") await preserveUnmergedClosure(ctx, pr);
  if (node.status === "closed") return finishClosedElsewhere({ ...ctx, pr });
  journal.recordEvent("worker-start", {
@@ -1671,7 +1679,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   probe = tier.record;
   const failure = tier.failure;
   if (failure === undefined) return "ready";
-  if (failure.branchFixable.length === 0) throw new ParkSignal(failure.parkOutcome);
+  if (failure.branchFixable.length === 0) throw new ParkSignal(failure.parkOutcome, failure.parkReason);
   const budget = await ledger.fixBudget("probe-fix", head);
   if (budget.foundNothing || budget.left === 0) {
    journal.recordEvent("reviewed", {
@@ -1681,7 +1689,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
      ? `probes still fail at ${head.slice(0, 8)}, where a probe fix pass found nothing in the branch to change: it parks`
      : `probes still fail at ${head.slice(0, 8)} (${failure.branchFixable.join(", ")}), but the node has used its ${PASS_LIMITS.probeFix} probe fix pass(es): it parks`).slice(0, 400),
    });
-   throw new ParkSignal(failure.parkOutcome);
+   throw new ParkSignal(failure.parkOutcome, failure.parkReason);
   }
   journal.recordEvent("reviewed", {
    nodeId,
@@ -1695,7 +1703,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   if (fixed.unchanged === true) {
    await ledger.recordPass({ kind: "probe-fix", sha: head, red: head, failed: failure.branchFixable });
    journal.recordEvent("reviewed", { nodeId, repo, detail: `probe fix pass at ${head.slice(0, 8)} found nothing in the branch to change: it parks` });
-   throw new ParkSignal(failure.parkOutcome);
+   throw new ParkSignal(failure.parkOutcome, failure.parkReason);
   }
   await ledger.recordPass({ kind: "probe-fix", sha: fixed.sha, red: head, failed: failure.branchFixable }, () =>
    publishPass(ctx, github, open.iid, fixed, "push probe fix", `probe fix pass ${budget.used + 1} @ ${fixed.sha.slice(0, 8)}: probes failed at ${head.slice(0, 8)}`));
@@ -1739,7 +1747,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const here = await headSha(worktree);
   if (here !== live.headSha) {
    const checked = checkedResume?.sha === here ? checkedResume : await checkOnCurrentBase(ctx, testCommand, { label: "resumed worktree", mergeFirst: true, mergesLeft: () => Promise.resolve(ledger.baseMerges.left), recordMerge: recordMachineMerge(ctx, github, open.iid) });
-   if (checked.failure !== undefined) return { status: "failed", detail: checked.failure, workerExit: null };
+   if (checked.failure !== undefined) return { status: "failed", detail: checked.failure, reason: checked.reason, workerExit: null };
    await publishPass(ctx, github, open.iid, { sha: checked.sha, snapshot: checked.snapshot, workerExit: null, adopted: true }, "push resumed worktree", `resumed worktree pushed ${branch} from PR head ${live.headSha} to worktree head ${checked.sha}`);
    await ledger.worktreePushed(checked.sha);
    continue;
@@ -1763,7 +1771,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
    if (!accepted) {
     const prNumber = open.iid, prHead = live.headSha;
     checkedResume = await checkOnCurrentBase(ctx, testCommand, { label: "resumed checkpoint", mergeFirst: false, mergesLeft: () => mergesLeftOnPr(ctx, github, prNumber, prHead), recordMerge: recordMachineMerge(ctx, github, prNumber) });
-    if (checkedResume.failure !== undefined) return { status: "failed", detail: checkedResume.failure, workerExit: null };
+    if (checkedResume.failure !== undefined) return { status: "failed", detail: checkedResume.failure, reason: checkedResume.reason, workerExit: null };
    }
   }
   let current = ledger.reviewAt(live.headSha);
@@ -1782,7 +1790,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
    }
    const { rounds } = ledger;
    if (rounds >= cap) {
-    throw new ParkSignal(reviewCapHeadMovedOutcome({ repo, rounds, pr: open.iid }));
+    throw new ParkSignal(reviewCapHeadMovedOutcome({ repo, rounds, pr: open.iid }), { kind: "review-cap", headMoved: true });
    }
    const round = rounds + 1;
    fence("review");
@@ -1825,6 +1833,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     return {
      status: "failed",
      detail: `sage review round ${round} on ${reviewSubstrate} hit its rate limit: ${reviewed.error.message.slice(0, 300)}`,
+     reason: { kind: "substrate-capped" },
      workerExit,
      prNumber: open.iid,
      substrateCapped: reviewed.cap,
@@ -1918,6 +1927,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   if (current.round >= cap) {
    throw new ParkSignal(
     reviewCapOutcome({ repo, blockers: current.blockers, majors: current.majors, round: current.round, pr: open.iid }),
+    { kind: "review-cap", headMoved: false },
    );
   }
   // A push that landed after the review read the head (a principal's session)
@@ -2153,7 +2163,7 @@ async function reconcileRecordedRebase(ctx: ImplementContext, opts: {
  if (commitAuthorFor(ctx.config, repo, ctx.commitAuthor) === undefined) throw new GitSafetyError("no machine commit identity for the rebase merge");
  const merge = await machineMerge(ctx, prHead, `Merge ranger's rebased head ${prHead.slice(0, 8)} into ${branch}`, "the rebase merge");
  if (merge.kind === "failed") throw new GitSafetyError(`cannot merge ranger's rebased head ${prHead}: ${merge.why}`);
- if (merge.kind === "conflict") throw new ParkSignal(rebaseConflictParkOutcome({ here, label, prHead, files: merge.files }));
+ if (merge.kind === "conflict") throw new ParkSignal(rebaseConflictParkOutcome({ here, label, prHead, files: merge.files }), { kind: "head-mismatch", how: "conflict", here, prHead });
  journal.recordEvent("worktree-prepared", { nodeId, repo,
   detail: `worktree merged ${label}'s head ${prHead} after ranger's recorded rebase from ${from}, preserving unpushed work at ${here}` });
  return;
@@ -2234,6 +2244,7 @@ interface CheckedOnBase {
  sha: string;
  snapshot: string;
  failure?: string;
+ reason?: ParkCause;
 }
 
 const MAX_BASE_MOVES_UNDER_TESTS = 1;
@@ -2279,7 +2290,7 @@ async function checkOnCurrentBase(ctx: ImplementContext, testCommand: string, in
   const baseTip = input.worker !== undefined && moves === 0 ? input.worker.baseTip : await testBaseTip(ctx);
   const refusal = await checkPass(ctx, testCommand, { sha, snapshot, baseTip, label: input.label, context: input.worker === undefined ? "resume" : "worker" });
   if (refusal === undefined) return result;
-  const refused = { ...result, failure: refusal.detail };
+  const refused = { ...result, failure: refusal.detail, reason: refusal.reason };
   if (moves >= MAX_BASE_MOVES_UNDER_TESTS) return refused;
   if (input.worker !== undefined && !(await workerRedMayBeTheBase(ctx, refusal))) return refused;
   prepared = await mergeUp();
@@ -2324,7 +2335,7 @@ async function syncWorktreeToHead(ctx: ImplementContext, prNumber: number, prHea
   if (from !== null) {
    return reconcileRecordedRebase(ctx, { here, prHead, from, label, dirty, dirtyNote });
   }
-  throw new ParkSignal(foreignPushParkOutcome({ here, label, prHead, branch, dirtyNote }));
+  throw new ParkSignal(foreignPushParkOutcome({ here, label, prHead, branch, dirtyNote }), { kind: "head-mismatch", how: "foreign", here, prHead });
  }
  if (dirty.length > 0) {
   throw new ParkSignal(
@@ -2816,20 +2827,21 @@ async function checkedWorkerPass(
  // with whatever the next git call carries.
  await assertGitUntouched(ctx.canonical, snapshot);
 
- const fail = (detail: string, substrateCapped?: CapSignal): PassResult => ({
+ const fail = (detail: string, substrateCapped?: CapSignal, reason?: ParkCause): PassResult => ({
   workerExit: result.code,
   snapshot,
   sha: before,
   failure: {
    status: "failed",
    detail: `${detail} (worker log: ${log})`,
+   reason,
    workerExit: result.code,
    failureOutcome: result.code !== 0 ? workerOutcome(result, "worker-session", ctx.workerSource ?? "command") : failedOperations.get(ctx) ?? { kind: "code", operation: "implementation-gate", evidence: detail, action: "repair the failed gate and resume" },
    ...(substrateCapped === undefined ? {} : { substrateCapped }),
   },
  });
  const stopped = hookStopReason(result.stdout, lines);
- if (stopped !== null) throw new ParkSignal(policyBlockedOutcome({ pass, reason: stopped, log }));
+ if (stopped !== null) throw new ParkSignal(policyBlockedOutcome({ pass, reason: stopped, log }), { kind: "policy-blocked" });
  // The worker said the node cannot be done yet: park on its reason, before
  // any commit it made is tested or pushed.
  const blocked = result.code !== 0 ? null : result.blockedReport === undefined
@@ -2852,7 +2864,7 @@ async function checkedWorkerPass(
    ctx.substrate === undefined || map.workerBackend?.kind === "ssh"
     ? null
     : await confirmCap(ctx.substrate, journal, { lines, stderr: result.stderr, readers: ctx.substrateReaders });
-  if (capSignal !== null) return fail(substrateCappedOutcome(capSignal), capSignal);
+  if (capSignal !== null) return fail(substrateCappedOutcome(capSignal), capSignal, { kind: "substrate-capped" });
   return fail(`worker exited ${result.code}: ${tail(result)}`);
  }
  // A base merge brings in the base's manifests and lockfile: the tests must
@@ -2872,7 +2884,7 @@ async function checkedWorkerPass(
   return { workerExit: result.code, snapshot, sha, unchanged: true };
  }
  if ((!optionalFix && sha === before) || (await commitsAhead(worktree, map.base)) === 0) {
-  return fail(nothingCommitted(spec));
+  return fail(nothingCommitted(spec), undefined, "adoptionFailure" in spec && spec.adoptionFailure !== undefined ? { kind: "tests-failed" } : undefined);
  }
  if (spec.kind === "build") {
   const note = await blockerNoteBranch(worktree, map.base);
@@ -2882,7 +2894,7 @@ async function checkedWorkerPass(
  // commit unpushed still credits the substrate that actually wrote it.
  if (sha !== before) recordHead(ctx, sha);
  const gate = await checkOnCurrentBase(ctx, testCommand, { label: pass, mergeFirst: false, worker: { baseTip }, ...workerGateBudget(ctx).forPass(spec) });
- if (gate.failure !== undefined) return fail(gate.failure);
+ if (gate.failure !== undefined) return fail(gate.failure, undefined, gate.reason);
  return { workerExit: result.code, snapshot: gate.snapshot, sha: gate.sha, ...(sha === before ? { adopted: true } : {}) };
 }
 
@@ -2893,6 +2905,7 @@ async function testBaseTip(ctx: ImplementContext): Promise<string | null> {
 
 interface GateRefusal {
  detail: string;
+ reason?: ParkCause;
  mayBeBehindBase: boolean;
 }
 
@@ -2944,7 +2957,7 @@ async function checkPass(
  if (verdict.kind === "failed") {
   const { tests, failing, detail } = verdict;
   failedOperations.set(ctx, processOutcome(tests, "supervisor-tests"));
-  return { detail, mayBeBehindBase: tests.timedOut !== true && failing.length === 0 && (await headSha(worktree)) === sha };
+  return { detail, reason: { kind: "tests-failed" }, mayBeBehindBase: tests.timedOut !== true && failing.length === 0 && (await headSha(worktree)) === sha };
  }
  if (verdict.worktreeIsStale) {
   const restored = await restoreWorktree(ctx, sha);
@@ -3004,7 +3017,7 @@ async function blockedPark(
   const failed = base.code === 0 ? await restoreWorktree(ctx, base.stdout.trim()) : `no merge base with origin/${map.base}`;
   if (failed !== null) outcome += ` — the note's commits stay in the worktree (${failed}): drop them before a resume`;
  }
- return new ParkSignal(outcome);
+ return new ParkSignal(outcome, { kind: "blocked", reason: report.reason, resume: report.resume.length > 0 ? report.resume : NO_RESUME_CONDITION });
 }
 
 /** The one line the park posts for a filed or linked prerequisite. */

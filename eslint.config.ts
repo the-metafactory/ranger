@@ -39,6 +39,14 @@ export const LIVENESS = {
  message: "Ask src/liveness.ts whether a worker is live: isActiveStatus, hasLiveOwner, isStaleOwner or reservationPending.",
 };
 
+const PARK_REASON_OWNER = "src/park-reason.ts";
+const PARK_TEXT_MESSAGE = "Only src/park-reason.ts reads why a row parked from its sentence. Ask parkReason(row).";
+export const PARK_TEXT = [
+ { selector: "ImportSpecifier[imported.name=/^([A-Z_]+_OUTCOME|parseHeadPark|parseBlockedOutcome|infrastructureProbeHead|parkedProbeNames|isGateFailedOutcome)$/]", message: PARK_TEXT_MESSAGE },
+ { selector: "CallExpression[callee.property.name=/^(test|exec)$/] > .arguments:matches(MemberExpression[property.name='outcome'], LogicalExpression[left.property.name='outcome'])", message: PARK_TEXT_MESSAGE },
+ { selector: "CallExpression[callee.property.name=/^(includes|match)$/][callee.object.property.name='outcome']", message: PARK_TEXT_MESSAGE },
+];
+
 export default defineConfig(
  js.configs.recommended,
  tseslint.configs.strictTypeChecked,
@@ -97,11 +105,12 @@ export default defineConfig(
  },
  {
   files: ["src/**/*.ts"],
-  ignores: [TEST_MODE_OWNER, LIVENESS_OWNER],
-  rules: { "no-restricted-syntax": ["error", ...TEST_MODE, LIVENESS] },
+  ignores: [TEST_MODE_OWNER, LIVENESS_OWNER, PARK_REASON_OWNER],
+  rules: { "no-restricted-syntax": ["error", ...TEST_MODE, LIVENESS, ...PARK_TEXT] },
  },
- { files: [TEST_MODE_OWNER], rules: { "no-restricted-syntax": ["error", LIVENESS] } },
- { files: [LIVENESS_OWNER], rules: { "no-restricted-syntax": ["error", ...TEST_MODE] } },
+ { files: [TEST_MODE_OWNER], rules: { "no-restricted-syntax": ["error", LIVENESS, ...PARK_TEXT] } },
+ { files: [LIVENESS_OWNER], rules: { "no-restricted-syntax": ["error", ...TEST_MODE, ...PARK_TEXT] } },
+ { files: [PARK_REASON_OWNER], rules: { "no-restricted-syntax": ["error", ...TEST_MODE, LIVENESS] } },
  {
   // Same test-file carve-out as cortex: tests build any-typed mocks and
   // inject failures through unsafe casts.
