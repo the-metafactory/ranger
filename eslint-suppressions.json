@@ -1762,17 +1762,11 @@
     }
   },
   "test/serve-gitlab.test.ts": {
-    "@typescript-eslint/no-implied-eval": {
-      "count": 1
-    },
     "ranger/no-comments": {
       "count": 5
     }
   },
   "test/serve-parked.test.ts": {
-    "@typescript-eslint/no-implied-eval": {
-      "count": 1
-    },
     "@typescript-eslint/non-nullable-type-assertion-style": {
       "count": 5
     },
@@ -1789,11 +1783,8 @@
     }
   },
   "test/serve.test.ts": {
-    "@typescript-eslint/no-implied-eval": {
-      "count": 2
-    },
     "ranger/no-comments": {
-      "count": 11
+      "count": 10
     }
   },
   "test/substrate-usage.test.ts": {

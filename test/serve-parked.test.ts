@@ -18,7 +18,7 @@ import {
  reviewCapHeadMovedOutcome,
  reviewCapOutcome,
 } from "../src/outcomes.ts";
-import { assembleState, createHandler, DETAIL_CONCURRENCY, renderPage, ServeReader, servedMaps, stateFromJournal, type StateInputs } from "../src/serve.ts";
+import { assembleState, createHandler, DETAIL_CONCURRENCY, ServeReader, servedMaps, stateFromJournal, type StateInputs } from "../src/serve.ts";
 import {
  type ActionRunner,
  checkRunsFromPages,
@@ -34,6 +34,7 @@ import {
  type ActionDeps,
  uncheckedNeedsEye,
 } from "../src/serve-parked.ts";
+import { openDashboardPage, viewDashboardPage, viewOnlyHandler } from "./dashboard-page.ts";
 
 /**
  * Node #54 — "Needs you": parked and failed rows, why ranger stopped them,
@@ -328,6 +329,25 @@ const entryInputs = (over: Partial<NeedsYouInputs> = {}): NeedsYouInputs => ({
  ...over,
 });
 
+const pageState = (over: Partial<StateInputs> = {}) => assembleState({
+ maps: [{ ...MAP, walk: "full", lane: "visual", servedOnly: false }],
+ reports: new Map(),
+ titles: new Map(),
+ workers: [],
+ laneHolders: { visual: null, headless: null },
+ paused: false,
+ spawnsToday: 0,
+ spawnCap: 10,
+ vetoed: () => false,
+ pidAlive: () => true,
+ refreshing: false,
+ refreshError: null,
+ now: new Date("2026-10-04T15:00:00Z"),
+ ...over,
+});
+
+const openPageOn = (state: ReturnType<typeof pageState>) => viewDashboardPage(() => state);
+
 describe("node #54 — CI, by the merge gate's rules", () => {
  const done = (conclusion: string) => ({ status: "completed", conclusion });
  test("all skipped or all neutral is not green: the close needs one success to cite", () => {
@@ -352,10 +372,19 @@ describe("node #54 — CI, by the merge gate's rules", () => {
  test("an unreadable check-runs read refuses the merge and says so", () => {
   expect(mergeRefusal(greenPr({ ci: "unreadable" }))).toBe("the check runs could not be read");
  });
- test("a failed PR read is carried on the entry, not shown as merely unread", () => {
+ test("a card shows why its node parked: the reason class and its detail", async () => {
+  const outcome = "0 blocker(s) and 1 major(s) remain after 5 sage round(s) on PR #687 — good-enough is the principal's call (design §4/§7)";
+  const page = await openPageOn(pageState({ needsYou: needsYouEntries(entryInputs({ workers: [row({ status: "parked", outcome })] })) }));
+  expect(page.all("span", "needsyou").map((s) => s.text)).toContain("review cap");
+  expect(page.text("needsyou")).toContain("1 major(s) and 0 blocker(s) still open after 5 sage round(s) (cap 5)");
+ });
+
+ test("a failed PR read is carried on the entry, not shown as merely unread", async () => {
   const [e] = needsYouEntries(entryInputs({ prs: () => null, prError: () => "HTTP 502" }));
   expect(e.pr).toMatchObject({ number: 687, view: null, error: "HTTP 502" });
-  expect(renderPage("token")).toContain("the read failed: ");
+  const page = await openPageOn(pageState({ needsYou: [e] }));
+  expect(page.text("needsyou")).toContain("PR #687 · the read failed: HTTP 502");
+  expect(page.text("needsyou")).not.toContain("not read yet");
  });
  test("a malformed page makes the whole read unreadable rather than dropping it", () => {
   expect(checkRunsFromPages([{ check_runs: [done("success")] }, { message: "Bad gateway" }])).toBeNull();
@@ -945,13 +974,19 @@ describe("node #54 — the actions and their guards", () => {
   expect(await res.json()).toMatchObject({ ok: false, code: 1, stderr: expect.stringContaining("lane is held by #700") });
  });
 
- test("the page puts Needs you above Needs your decision, and says to reload on a stale token", () => {
-  const page = renderPage(TOKEN);
-  expect(page.indexOf("<h2>Needs you</h2>")).toBeGreaterThan(0);
-  expect(page.indexOf("<h2>Needs you</h2>")).toBeLessThan(page.indexOf("<h2>Needs your decision</h2>"));
-  expect(page).toContain("reload the page");
-  const script = page.split("<script>")[1].split("</script>")[0];
-  expect(() => new Function(script)).not.toThrow();
+ test("the page puts Needs you above Needs your decision", async () => {
+  const page = await openPageOn(pageState());
+  expect(page.all("h2").map((h) => h.text).slice(0, 2)).toEqual(["Needs you", "Needs your decision"]);
+ });
+
+ test("after the dashboard restarts, an action from the old page says to reload it", async () => {
+  let handler = viewOnlyHandler(() => pageState(), "a".repeat(48));
+  const page = await openDashboardPage({ url: "http://127.0.0.1:7311/", fetch: (request) => handler(request) });
+  await page.click("Refresh");
+  expect(page.text("msg")).toBe("Refreshing the frontier…");
+  handler = viewOnlyHandler(() => pageState(), "b".repeat(48));
+  await page.click("Refresh");
+  expect(page.text("msg")).toBe("the dashboard restarted and this page's token is stale: reload the page");
  });
 });
 
@@ -1156,7 +1191,7 @@ describe("node #54 — details read a few at a time, and an unread label never r
   expect(peak).toBeGreaterThan(1);
  });
 
- test("an awaiting-merge row whose labels are unknown is named, never hidden behind 'nothing waits'", () => {
+ test("an awaiting-merge row whose labels are unknown is named, never hidden behind 'nothing waits'", async () => {
   const waiting = row({ nodeId: "433", status: "awaiting-merge", outcome: null });
   const known = row({ nodeId: "434", status: "awaiting-merge", outcome: null });
   const foreign = row({ nodeId: "435", status: "awaiting-merge", root: 99 });
@@ -1183,8 +1218,9 @@ describe("node #54 — details read a few at a time, and an unread label never r
    needsYouUnchecked: [{ key: `${SEELITE}#433`, error: "HTTP 502" }],
   });
   expect(state.needsYouUnchecked).toEqual([{ key: `${SEELITE}#433`, error: "HTTP 502" }]);
-  const page = renderPage("token");
-  expect(page).toContain("not yet checked for needs-eye");
-  expect(page).toContain("if (unchecked.length === 0) box.append(empty(\"Nothing needs your attention.");
+  expect((await openPageOn(state)).text("needsyou")).toBe(
+   `1 awaiting-merge row(s) not yet checked for needs-eye (${SEELITE}#433): the label read failed — ${SEELITE}#433: HTTP 502`,
+  );
+  expect((await openPageOn(pageState())).text("needsyou")).toBe("Nothing needs your attention.");
  });
 });

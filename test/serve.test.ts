@@ -21,16 +21,16 @@ import {
  createHandler,
  launchPlan,
  type MapRead,
- renderPage,
  ServeReader,
  stateFromJournal,
  type ServeMap,
  type StateInputs,
 } from "../src/serve.ts";
 import { selectCandidates } from "../src/walk.ts";
-import { needsYouEntries } from "../src/serve-parked.ts";
+import { awaitingMergeEntries, needsYouEntries } from "../src/serve-parked.ts";
 import { approvalVersion } from "../src/approval-spec.ts";
 import { REX_BIN } from "../src/launch.ts";
+import { openDashboardPage } from "./dashboard-page.ts";
 
 /**
  * #37 — `ranger serve`: the state the dashboard shows, the launch it may make,
@@ -251,17 +251,52 @@ describe("#37 — the state the dashboard shows", () => {
   expect(assembleState(inputs()).maps[0].next.nodeId).toBe(tickFirst.id);
  });
 
- test("the page's inline script parses (string-built client code has no compile step)", () => {
-  const page = renderPage("tok");
-  const body = page.slice(page.indexOf("<script>") + "<script>".length, page.indexOf("</script>"));
-  expect(body.length).toBeGreaterThan(0);
-  expect(() => new Function(body)).not.toThrow();
- });
 
- test("an awaiting-merge job offers Merge now, wired to the guarded merge action", () => {
-  const page = renderPage("tok");
-  expect(page).toContain('mergeButton(waiting, "Merge now")');
-  expect(page).toContain('act("merge", n, { sha: merge.headSha })');
+ describe("Merge now on an awaiting-merge job", () => {
+  const SHA = "4b2109fa".padEnd(40, "0");
+  const TOKEN = "m".repeat(48);
+  const open = async (answer: boolean) => {
+   const workers = [worker({ status: "awaiting-merge" })];
+   const awaitingMerge = awaitingMergeEntries({
+    maps: [walked], workers, events: () => [], labels: () => [], titleOf: () => "the waiting one", reviewRounds: 2, exists: () => true,
+    prs: () => ({ number: 12, url: `https://github.com/${REPO}/pull/12`, state: "open", merged: false, draft: false,
+     headSha: SHA, mergeable: true, ci: "green", readAt: "2026-10-03T10:04:00Z" }),
+   });
+   const runs: string[][] = [];
+   const handler = createHandler({
+    port: 7311, token: TOKEN, getState: () => assembleState(inputs({ workers, awaitingMerge })), refresh: () => {},
+    launch: () => { throw new Error("no launch"); }, verifyGrilling: async () => null,
+    actions: {
+     run: async (argv) => (runs.push(argv), { code: 0, stderr: "" }), env: {}, rangerBin: "/r", configPath: "/c",
+     readPr: async () => awaitingMerge[0].pr?.view ?? null, exists: () => true,
+    },
+   });
+   const page = await openDashboardPage({ url: "http://127.0.0.1:7311/", fetch: handler, confirm: () => answer });
+   return { page, runs };
+  };
+
+  test("confirmed, it sends one merge request with the pinned head and the page token", async () => {
+   const { page, runs } = await open(true);
+   await page.click("Merge now", "current");
+   expect(page.confirms).toEqual([
+    `Squash-merge PR #12 on ${REPO} at head ${SHA}?\n\n` +
+     "The merge desk's gate is checked first (CI, mergeable, base, sage review and probes at this head); the merge is refused unless it passes. " +
+     "It runs under gh's configured login: the machine account's GH_TOKEN, GITHUB_TOKEN and GH_CONFIG_DIR are stripped, but the account itself is not checked. " +
+     "Then the map's merge desk runs at once and starts the close; check that the node closed (a failed spawn or a refused close leaves it open).",
+   ]);
+   expect(page.actions).toEqual([{ method: "POST", path: "/api/merge", token: TOKEN, body: { key: walked.key, id: "50", sha: SHA } }]);
+   expect(runs).toContainEqual(["gh", "pr", "merge", "12", "--repo", REPO, "--squash", "--match-head-commit", SHA]);
+   expect(page.text("msg")).toBe("merge #50 ran; the merge desk started its close.");
+   expect(page.text("current")).toContain("merge #50: exit 0");
+  });
+
+  test("declined, it sends nothing", async () => {
+   const { page, runs } = await open(false);
+   await page.click("Merge now", "current");
+   expect(page.confirms).toHaveLength(1);
+   expect(page.actions).toEqual([]);
+   expect(runs).toEqual([]);
+  });
  });
 
  test("serve imports no graph write, directly or through another module", async () => {
@@ -698,7 +733,7 @@ describe("#37 — the launch endpoint refuses", () => {
   expect(res.status).toBe(403);
  });
 
- test("the page carries the token for its own requests, and refuses to be framed", async () => {
+ test("the page refuses to be framed", async () => {
   const { handler } = setup();
   const res = await handler(
    new Request(`http://127.0.0.1:${PORT}/`, { headers: { host: `127.0.0.1:${PORT}` } }),
@@ -706,7 +741,6 @@ describe("#37 — the launch endpoint refuses", () => {
   expect(res.status).toBe(200);
   expect(res.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
   expect(res.headers.get("x-frame-options")).toBe("DENY");
-  expect(await res.text()).toContain(TOKEN);
  });
 });
 
@@ -881,18 +915,61 @@ describe("node #58 — the Build now endpoint", () => {
   }
  });
 
- test("the page has a Build now button whose confirm names the lane holder", async () => {
-  const { handler } = setup();
-  const res = await handler(
-   new Request(`http://127.0.0.1:${PORT}/`, { headers: { host: `127.0.0.1:${PORT}` } }),
-  );
-  const page = await res.text();
-  expect(page).toContain("Build now");
-  expect(page).toContain("/api/build-now");
-  expect(page).toContain("Builds beside #");
-  // The page's script is a template literal: an unescaped "\n" would break it.
-  const script = page.split("<script>")[1].split("</script>")[0];
-  expect(() => new Function(script)).not.toThrow();
+ describe("the page's Build now button", () => {
+  const url = `http://127.0.0.1:${PORT}/`;
+  const oneNode = (over: Partial<StateInputs> = {}) =>
+   assembleState(inputs({ reports: new Map([[walked.key, report([entry("10", "task")])]]), ...over }));
+  const question = "Build #10 — node 10 now?\n\nClaims it under the machine account and starts its worker (ranger build-now --force).";
+
+  for (const section of ["next", "auto"]) {
+   test(`in #${section}, confirmed, sends the node once and shows the verb's failure and output`, async () => {
+    const { handler, built } = setup(() => oneNode());
+    const page = await openDashboardPage({ url, fetch: handler, confirm: () => true });
+    await page.click("Build now", section);
+    expect(page.confirms).toEqual([question]);
+    expect(page.actions).toEqual([{ method: "POST", path: "/api/build-now", token: TOKEN, body: { key: walked.key, id: "10" } }]);
+    expect(built).toHaveLength(1);
+    expect(page.text("msg")).toBe("build-now #10 exited 1 — refused or failed.");
+    expect(page.text("out")).toBe("ranger build-now: the headless implement lane is held by #663");
+   });
+  }
+
+  test("its confirm names the lane holder it builds beside, and declined it sends nothing", async () => {
+   const { handler, built } = setup(() => oneNode({ laneHolders: { visual: null, headless: worker({ nodeId: "663" }) } }));
+   const page = await openDashboardPage({ url, fetch: handler, confirm: () => false });
+   await page.click("Build now", "next");
+   expect(page.confirms).toEqual([`${question}\n\nBuilds beside #663 (${REPO}#1, running), which holds the headless lane.`]);
+   expect(page.actions).toEqual([]);
+   expect(built).toEqual([]);
+  });
+
+  test("a build the server refuses shows the server's reason", async () => {
+   let state = oneNode();
+   const { handler, built } = setup(() => state);
+   const page = await openDashboardPage({ url, fetch: handler, confirm: () => true });
+   state = oneNode({ reports: new Map([[walked.key, report([])]]) });
+   await page.click("Build now", "next");
+   expect(page.text("msg")).toBe(`Could not build #10: #10 is not walkable on ${walked.key}'s frontier`);
+   expect(built).toEqual([]);
+  });
+
+  test("a request that never reaches the server shows why, for an action and for the 15 s state read", async () => {
+   const { handler } = setup(() => oneNode());
+   let down = "";
+   const page = await openDashboardPage({
+    url, confirm: () => true,
+    fetch: (request) => {
+     if (new URL(request.url).pathname === down) throw new Error("connection refused");
+     return handler(request);
+    },
+   });
+   down = "/api/build-now";
+   await page.click("Build now", "next");
+   expect(page.text("msg")).toBe("Could not build #10: connection refused");
+   down = "/api/state";
+   await page.advance(15_000);
+   expect(page.text("msg")).toBe("Could not read state: connection refused");
+  });
  });
 });
 
