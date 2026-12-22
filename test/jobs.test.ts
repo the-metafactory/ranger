@@ -7,7 +7,7 @@ import type { ExecutionRunFinishedEvent } from "@the-metafactory/myelin";
 import { runJobEnqueue } from "../src/cli.ts";
 import { ConfigError, loadConfig, type RangerConfig } from "../src/config.ts";
 import type { RunOptions, RunResult } from "../src/exec.ts";
-import { jobPass, jobPrompt, runJob, JOB_RESULT_ENV, type SpawnJobArgs } from "../src/jobs.ts";
+import { commandScript, failureReason, jobPass, jobPrompt, outputTail, runJob, JOB_RESULT_ENV, type SpawnJobArgs } from "../src/jobs.ts";
 import { openJournal, type Journal } from "../src/journal.ts";
 import { ledgerResultRef } from "../src/run-ledger.ts";
 
@@ -427,6 +427,103 @@ describe("node #301 — scheduled jobs", () => {
   for (const bad of ["https://x", "soma:/abs", "soma:a/../b", "soma:", "soma:a b"]) expect(ledgerResultRef(bad, "succeeded")).toBeUndefined();
   expect(ledgerResultRef("soma:outputs/a.md", "failed")).toBeUndefined();
  });
+
+const { skill: _skill, substrates: _substrates, ...SHORT_BASE } = SHORT;
+const commandJob = (command: string, extra: object = {}) => ({ ...SHORT_BASE, command, ...extra });
+
+describe("O19 — a command job runs without a model session", () => {
+ test("a job names exactly one of skill or command, and a command job takes no session options", () => {
+  expect(() => rig([commandJob("bun run.ts send")])).not.toThrow();
+  expect(() => rig([{ ...SHORT, command: "bun run.ts send" }])).toThrow(ConfigError);
+  expect(() => rig([SHORT_BASE])).toThrow("a job names exactly one of skill or command");
+  expect(() => rig([commandJob("x", { host: "macjcf.local" })])).toThrow("a command job runs here without a session");
+  expect(() => rig([commandJob("x", { claudeSession: { settings: "/tmp/s.json" } })])).toThrow(ConfigError);
+  expect(() => rig([commandJob("x", { prompt: "do it" })])).toThrow("no studio, host, pi, claudeSession or prompt");
+ });
+
+ test("the supervisor runs the command through /bin/sh in the job's cwd, on the wall clock, with no substrate", async () => {
+  const r = rig([commandJob("bun run.ts send")]);
+  const runId = await startedRun(r);
+  const s = session({}, "seelite daily probes: green at 12345678");
+  const outcome = await runJob(runId, { config: r.config, journal: r.journal, runSession: s.runSession, ledger: r.ledger });
+  expect(outcome).toMatchObject({ status: "succeeded", result: "seelite daily probes: green at 12345678" });
+  expect(outcome.substrate).toBeUndefined();
+  const call = s.calls[0];
+  expect([call.bin, ...call.args]).toEqual(["/bin/sh", "-c", "bun run.ts send\nexit $?"]);
+  expect(call.opts).toMatchObject({ cwd: "/tmp", timeoutMs: 90 * 60_000, processGroup: true });
+  expect(call.opts.env?.[JOB_RESULT_ENV]).toBeString();
+  expect(r.journal.getJobRun(runId)).toMatchObject({ status: "succeeded", substrate: null, pgid: null });
+  expect(r.journal.laneHolder("visual")).toBeNull();
+  expect(r.envelopes[0].input.payload).toMatchObject({ outcome: "succeeded" });
+ });
+
+ test("a non-zero exit fails the run with the command's result line as the reason", async () => {
+  const r = rig([commandJob("bun run.ts send")]);
+  const runId = await startedRun(r);
+  const line = "seelite daily probes: NOT FINISHED at 12345678, the time budget ran out; reds so far: probe-a.mjs";
+  const outcome = await runJob(runId, { config: r.config, journal: r.journal, runSession: session({ code: 2 }, line).runSession, ledger: r.ledger });
+  expect(outcome).toMatchObject({ status: "failed", reason: `exit 2: ${line}`, result: line });
+  expect(r.journal.getJobRun(runId)).toMatchObject({ status: "failed", reason: `exit 2: ${line}`, result: line });
+  expect(r.envelopes[0].input.payload).toMatchObject({ outcome: "failed" });
+ });
+
+ test("a failure with no result line carries the tail of the output", async () => {
+  const r = rig([commandJob("bun run.ts send")]);
+  const runId = await startedRun(r);
+  const outcome = await runJob(runId, { config: r.config, journal: r.journal,
+   runSession: session({ code: 1, stdout: "x".repeat(1000), stderr: "error: boom" }).runSession, ledger: r.ledger });
+  expect(outcome.status).toBe("failed");
+  expect(outcome.reason).toStartWith("exit 1: …");
+  expect(outcome.reason).toEndWith("error: boom");
+  expect(outcome.reason!.length).toBeLessThan(320);
+ });
+
+ test("a command killed at the wall clock fails as budget and is not retried", async () => {
+  const r = rig([commandJob("bun run.ts send")]);
+  const runId = await startedRun(r);
+  const outcome = await runJob(runId, { config: r.config, journal: r.journal,
+   runSession: session({ code: -1, timedOut: true, stdout: "suite running" }).runSession, ledger: r.ledger });
+  expect(outcome).toMatchObject({ status: "failed", reason: "budget: suite running" });
+  expect(r.journal.getJobRun(runId)).toMatchObject({ status: "failed" });
+  expect(r.envelopes).toHaveLength(1);
+ });
+
+ test("requireResult: a clean exit with no result fails as no result", async () => {
+  const r = rig([commandJob("true", { requireResult: true })]);
+  const runId = await startedRun(r);
+  expect(await runJob(runId, { config: r.config, journal: r.journal, runSession: session().runSession, ledger: r.ledger }))
+   .toMatchObject({ status: "failed", reason: "no result" });
+ });
+
+ test("end to end: a real command writes its result line and its exit code fails the run", async () => {
+  const r = rig([commandJob(`printf 'NOT FINISHED, reds so far: probe-a.mjs\\n' > "$${JOB_RESULT_ENV}"; echo working; exit 2`, { wallClockMin: 1 })]);
+  const runId = await startedRun(r);
+  const outcome = await runJob(runId, { config: r.config, journal: r.journal, ledger: r.ledger });
+  expect(outcome).toMatchObject({ status: "failed", reason: "exit 2: NOT FINISHED, reds so far: probe-a.mjs", result: "NOT FINISHED, reds so far: probe-a.mjs" });
+  expect(r.journal.getJobRun(runId)).toMatchObject({ status: "failed", result: "NOT FINISHED, reds so far: probe-a.mjs" });
+  expect(readFileSync(outcome.log!, "utf8")).toContain("on command — exit 2");
+ });
+
+ test("the shell stays the group's parent, so a crashed run's group is found by the command's text", async () => {
+  const child = Bun.spawn(["/bin/sh", "-c", commandScript("sleep 5")]);
+  await Bun.sleep(300);
+  const ps = Bun.spawnSync(["ps", "-ww", "-o", "command=", "-p", String(child.pid)]).stdout.toString();
+  child.kill();
+  expect(ps).toContain("sleep 5");
+ });
+
+ test("failureReason names budget, exit and no result, with an optional detail", () => {
+  expect(failureReason({ code: 0 }, null, false)).toBeUndefined();
+  expect(failureReason({ code: 0 }, null, true)).toBe("no result");
+  expect(failureReason({ code: 3 }, "r", true)).toBe("exit 3");
+  expect(failureReason({ code: 3 }, "r", true, "r")).toBe("exit 3: r");
+  expect(failureReason({ code: -1, timedOut: true }, null, false, "tail")).toBe("budget: tail");
+ });
+
+ test("outputTail keeps short output whole", () => {
+  expect(outputTail({ code: 1, stdout: "a", stderr: "b" })).toBe("a\nb");
+ });
+});
 
 describe("node #506 — job slots beside implement workers", () => {
  const TOOL = "acme/tool";
