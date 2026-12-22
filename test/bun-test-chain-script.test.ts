@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunTestChain } from "../src/implement.ts";
+import { bunTestChain } from "../src/bun-failures.ts";
 
 const command = "bun run test && bunx tsc --noEmit && bun run lint";
 const script = "bun test --parallel=2 --timeout=60000";

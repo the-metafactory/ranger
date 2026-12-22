@@ -42,6 +42,11 @@
       "count": 16
     }
   },
+  "src/bun-failures.ts": {
+    "ranger/no-silent-catch": {
+      "count": 1
+    }
+  },
   "src/candidates.ts": {
     "ranger/no-comments": {
       "count": 7
@@ -364,10 +369,10 @@
       "count": 2
     },
     "ranger/no-comments": {
-      "count": 252
+      "count": 248
     },
     "ranger/no-silent-catch": {
-      "count": 5
+      "count": 4
     }
   },
   "src/intake.ts": {
@@ -1426,7 +1431,7 @@
       "count": 6
     },
     "ranger/no-comments": {
-      "count": 203
+      "count": 199
     }
   },
   "test/implement-rig.ts": {

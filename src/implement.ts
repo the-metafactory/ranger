@@ -8,7 +8,7 @@ import { fileStemFor, parseForgeRef } from "./forge-ref.ts";
 import { lanePort } from "./forge-lanes.ts";
 import type { ResolvedToken } from "./token-gate.ts";
 import { nodeUrl, changeRequestLabel, changeRequestNoun, changeRequestUrl, ciRunNoun, ciRunText, forgeName } from "./forge-text.ts";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -19,6 +19,7 @@ import { deployMerged } from "./deploy.ts";
 import { githubReleaseReads, parkForRelease, type ReleaseReads } from "./release.ts";
 import { mapKey } from "./maps.ts";
 import type { RangerConfig, RangerMapConfig } from "./config.ts";
+import { bunTestChain, coverageInPlay, failedTests, failuresAllNamed, failuresNotAtBase, mostFailing, packageTestScript, testIdentity, testsNotAtBase, type FailedTest } from "./bun-failures.ts";
 import { exitText, runCmd, type RunOptions, type RunResult } from "./exec.ts";
 import { captureProcessGroup, TIMEOUT_CAPTURE_LIMIT_MS } from "./timeout-capture.ts";
 import {
@@ -3344,228 +3345,10 @@ export function allFailedTestNames(result: RunResult): string[] {
  return [...new Set(failedTests(result).map((t) => t.name))];
 }
 
-/**
- * One `(fail)` line: its name, the test file whose header preceded it (""
- * when none did), and its cause: the error bun printed for it, as failingCause
- * normalizes it ("" when bun printed none).
- */
-export interface FailedTest {
- file: string;
- name: string;
- cause: string;
-}
-
-/** bun's recap of the failures, printed after more than 20 passes outside AI mode: `4 tests failed:`. */
-const RECAP = /^\d+ tests? failed:$/;
-
-/**
- * An error line as a cause: absolute paths and digits masked, so the same
- * error in the node's worktree and in a fresh clone of the base (another
- * directory, other timings) reads the same, while an assertion and a
- * TypeError, or two different messages, do not.
- */
-function failingCause(line: string): string {
- return line
-  .trim()
-  .replace(/(?:\/[^\s'"`():,]+)+/g, "<path>")
-  .replace(/\d+/g, "N");
-}
-
-/**
- * Every `(fail)` line a run prints, in order and with repeats: two tests
- * with one title are two failures. bun heads each file's results with its
- * path relative to the checkout (`test/a.test.ts:`), the same in a fresh
- * clone of the base; a `(fail)` line takes the last header in its stream.
- * Its cause is the last error line (`error: …`, `TypeError: …`) printed
- * since the previous result line or header, and a timeout note bun prints
- * after it (`  ^ this test timed out after 50ms.`). The last, not the first:
- * a test's own `console.error` output shares the stream and comes before
- * the error bun prints for it, just above the `(fail)` line. bun 1.3.14
- * prints no nested `cause`, only the outer error.
- *
- * bun's recap of the failures repeats each `(fail)` line after the last
- * file: a stream's lines stop counting at its recap header. A test that
- * prints that header itself makes the count fall short of bun's summary,
- * which gates (failuresAllNamed); it never waives.
- */
-export function failedTests(result: RunResult): FailedTest[] {
- const tests: FailedTest[] = [];
- for (const stream of [result.stdout, result.stderr]) {
-  let file = "";
-  let cause = "";
-  let last: FailedTest | null = null;
-  for (const line of stream.split("\n")) {
-   if (RECAP.test(line)) break;
-   const header = /^(\S[^:]*\.[cm]?[jt]sx?):$/.exec(line);
-   const m = /^\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/.exec(line);
-   if (m) {
-    last = { file, name: m[1].trim(), cause };
-    tests.push(last);
-   } else if (last !== null && /^\s+\^ this test timed out/.test(line)) {
-    last.cause = [last.cause, failingCause(line.replace(/^\s+\^\s*/, ""))].filter((c) => c !== "").join(" / ");
-    continue;
-   } else if (/^(?:error|[A-Z]\w*Error)(?:: |$)/.test(line)) {
-    cause = failingCause(line);
-   }
-   if (header || m || /^\((?:pass|skip|todo)\) /.test(line)) {
-    if (header) file = header[1];
-    cause = "";
-    if (!m) last = null;
-   }
-  }
- }
- return tests;
-}
-
-/** A failing test as an event names it: `file: name`, or the bare name when no header preceded it. */
-function testIdentity(t: FailedTest): string {
- return t.file === "" ? t.name : `${t.file}: ${t.name}`;
-}
-
-/**
- * Whether the run's failures are all bun's named ones, as far as the output
- * shows: bun's summary counts as many failing tests as there are `(fail)`
- * lines, no error is reported outside a test (a file that does not load, an
- * unhandled error between tests), and no TypeScript diagnostic (`error
- * TS2322:`) shows a typecheck failing beside the tests. bun counts a file
- * that fails to load as a failing test with no `(fail)` line, so a shared
- * named failure must not hide it. A run without bun's summary is not
- * accounted for. Another step's failure in the command that prints none of
- * these is not seen here: testsRedAtBase waives only the `bun test` step
- * (bunTestChain) and runs every other step on its own, which must pass.
- * The `(fail)` lines are failedTests', without bun's recap.
- */
-export function failuresAllNamed(result: RunResult): boolean {
- const out = `${result.stdout}\n${result.stderr}`;
- const lines = failedTests(result).length;
- const counted = [...out.matchAll(/^\s*(\d+) fail$/gm)];
- const errors = [...out.matchAll(/^\s*(\d+) errors?$/gm)].reduce((n, m) => n + Number(m[1]), 0);
- return (
-  counted.length > 0 &&
-  counted.reduce((n, m) => n + Number(m[1]), 0) === lines &&
-  errors === 0 &&
-  !/^# Unhandled error/m.test(out) &&
-  !/\berror TS\d+:/m.test(out)
- );
-}
-
-/**
- * The branch's failing tests the base run does not fail as often, file,
- * title and cause alike: each counts once per `(fail)` line, so a second
- * failing test sharing a title with a base-red one is not waived by it, and
- * a test that fails another way at the base (an assertion there, a
- * TypeError on the branch) is not the base's failure.
- */
-export function failuresNotAtBase(branch: FailedTest[], base: FailedTest[]): string[] {
- const said = (cause: string) => (cause === "" ? "no error line" : `"${cause}"`);
- const there = failureCounts(base);
- return [...failureCounts(branch)].flatMap(([k, n]) => {
-  const at = there.get(k) ?? 0;
-  if (n <= at) return [];
-  const [id, cause] = k.split("\u0000");
-  const otherwise = [...new Set(base.filter((t) => testIdentity(t) === id && t.cause !== cause).map((t) => said(t.cause)))];
-  if (at === 0 && otherwise.length > 0) return [`${id} (fails with ${said(cause)} on the branch, ${otherwise.join(" / ")} at the base)`];
-  return [n === 1 && at === 0 ? id : `${id} (${n} on the branch, ${at} at the base)`];
- });
-}
-
-function failureKey(t: FailedTest): string {
- return `${testIdentity(t)}\u0000${t.cause}`;
-}
-
-function failureCounts(tests: FailedTest[]): Map<string, number> {
- const n = new Map<string, number>();
- for (const t of tests) n.set(failureKey(t), (n.get(failureKey(t)) ?? 0) + 1);
- return n;
-}
-
-function testsNotAtBase(branch: FailedTest[], base: FailedTest[]): FailedTest[] {
- const here = failureCounts(branch);
- const there = failureCounts(base);
- const seen = new Set<string>();
- return branch.filter((t) => {
-  const k = failureKey(t);
-  if (seen.has(k)) return false;
-  seen.add(k);
-  return (here.get(k) ?? 0) > (there.get(k) ?? 0);
- });
-}
-
-/**
- * Several runs at one merge base as one: each failure (file, title and
- * cause) as many times as the run failing it most often has it, so a flaky
- * base's reruns add the failures they caught, never a count no single run
- * showed.
- */
-export function mostFailing(runs: FailedTest[][]): FailedTest[] {
- const most = new Map<string, FailedTest[]>();
- for (const run of runs) {
-  const byKey = new Map<string, FailedTest[]>();
-  for (const t of run) byKey.set(failureKey(t), [...(byKey.get(failureKey(t)) ?? []), t]);
-  for (const [k, tests] of byKey) if (tests.length > (most.get(k)?.length ?? 0)) most.set(k, tests);
- }
- return [...most.values()].flat();
-}
-
 const RERUNNABLE_FILE = /^[\w@+,%-][\w.@+,%-]*(?:\/[\w@+,%-][\w.@+,%-]*)*$/;
 
 /** How many times a red merge base reruns the files holding the branch failures it did not share. */
 export const BASE_RERUNS = 2;
-
-/**
- * Whether the run reports coverage the way bun enforces a threshold: its
- * coverage table printed, or `--coverage` in the command. A missed
- * threshold fails the run with no `(fail)` line and no failing count (bun
- * 1.3.14 prints only the table and exits 1), so a shared failing test beside
- * it cannot be told apart from a coverage regression.
- */
-export function coverageInPlay(testCommand: string, result: RunResult): boolean {
- return /(?:^|\s)--coverage(?:[\s=]|$)/.test(testCommand) || /^\s*File\s+\|\s+% (?:Funcs|Lines)/m.test(`${result.stdout}\n${result.stderr}`);
-}
-
-/** One step of a test command: plain words, nothing the shell expands, redirects or chains. */
-const PLAIN_STEP = /^[\w./@:=+,%-]+(?: +[\w./@:=+,%-]+)*$/;
-
-const plainBunTest = (step: string): boolean => PLAIN_STEP.test(step) && /^bun test(?: |$)/.test(step);
-
-const PACKAGE_TEST_STEPS = new Set(["bun run test", "npm test", "npm run test"]);
-
-function packageTestScript(cwd: string): unknown {
- const pkg: unknown = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
- if (typeof pkg !== "object" || pkg === null || !("scripts" in pkg)) return undefined;
- const scripts = pkg.scripts;
- if (typeof scripts !== "object" || scripts === null || "pretest" in scripts || "posttest" in scripts) return undefined;
- return "test" in scripts ? scripts.test : undefined;
-}
-
-/**
- * A test command a base-red waiver can split: plain steps joined by `&&`,
- * exactly one of them `bun test`. A `bun run test`, `npm test` or
- * `npm run test` step (PACKAGE_TEST_STEPS) stands for the package's `test`
- * script, read through `readTestScript`, and counts only when that script is
- * a plain `bun test` step. `bun` is that step, `rest` every other
- * step, in order, joined by `&&` ("" when the command is `bun test` alone).
- * Null for any other shape (`;`, `||`, a pipe, quotes, an expansion, two bun
- * steps, an unresolved script): what failed beside bun cannot be
- * told apart.
- */
-export function bunTestChain(command: string, readTestScript?: () => unknown): { bun: string; rest: string } | null {
- const steps = command.split("&&").map((s) => s.trim());
- if (!steps.every((s) => PLAIN_STEP.test(s))) return null;
- for (let i = 0; i < steps.length; i++) {
-  if (!PACKAGE_TEST_STEPS.has(steps[i])) continue;
-  try {
-   const script = readTestScript?.();
-   if (typeof script !== "string" || !plainBunTest(script.trim())) return null;
-   steps[i] = script.trim();
-  } catch {
-   return null;
-  }
- }
- const bun = steps.filter(plainBunTest);
- if (bun.length !== 1) return null;
- return { bun: bun[0], rest: steps.filter((s) => s !== bun[0]).join(" && ") };
-}
 
 /** One waived supervisor test run: the branch head, its merge base, the base-red tests, and the other steps that passed alone. */
 export interface TestsBaseRed {
