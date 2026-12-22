@@ -24,7 +24,7 @@ import { runCmd } from "../src/exec.ts";
 import * as graphWrite from "../src/graph-write.ts";
 import type { IssueComment, ChangeRequest } from "../src/forge.ts";
 import type { CheckRun } from "../src/github.ts";
-import { BASE_RERUNS, baseRedChecksKey, testsReceipt, type ForgePort } from "../src/implement.ts";
+import { baseRedChecksKey, type ForgePort } from "../src/implement.ts";
 import { baseMergeMarker, probeMarker, recordedBaseMerges, recordedProbes, recordedReviews, reviewMarker } from "./pass-markers.ts";
 import { Database } from "bun:sqlite";
 import { openJournal, type Journal } from "../src/journal.ts";
@@ -52,6 +52,7 @@ import { eligibleCodexReading } from "./fixtures/substrate-readings.ts";
 import { BOT, FakeGitHub, fixturesBin, implementWorker, loadSequence, rig, savedEnv, seedProbeOnBase, type Rig } from "./implement-rig.ts";
 
 const DEAD_PID = 2_147_483_646;
+const BASE_RERUNS = 2;
 
 /** Inject the backend contract at the real supervisor/adoption seam. */
 function remoteBackend(r: Rig, opts: { status?: RemoteTestStatus; mutate?: (request: TestRequest) => Promise<void>; wrongHead?: boolean; infra?: boolean } = {}) {
@@ -3849,15 +3850,6 @@ describe("implement lane (node #23)", () => {
    expect(reviewed(r).some((d) => d.includes("a TypeScript diagnostic") && d.endsWith("the merge-base check did not run — the failures gate"))).toBe(true);
    expect(r.github.prs.size).toBe(0);
   }, 60_000);
-
-  test("the receipts say which runs were waived, and passed only when none was", () => {
-   expect(testsReceipt("bun test", "in the supervisor", [])).toBe("`bun test` passed in the supervisor before every push.");
-   const head = "a".repeat(40);
-   const base = "b".repeat(40);
-   const receipt = testsReceipt("bun test && bunx tsc --noEmit", "in the supervisor", [{ head, base, names: ["test/a.test.ts: grp > `x`"], rest: "bunx tsc --noEmit" }]);
-   expect(receipt).not.toContain("passed in the supervisor");
-   expect(receipt).toBe("`bun test && bunx tsc --noEmit` ran in the supervisor before every push. It passed every time but these, whose failures were not gating: at `aaaaaaaa` it failed only on tests its merge base `bbbbbbbb` fails too (`test/a.test.ts: grp > 'x'`); the other steps, `bunx tsc --noEmit`, passed on their own.");
-  });
 
   for (const [what, opts] of [
    ["whose install failed",{ install: "case \"$PWD\" in *ranger-test-retry-*) echo \"(fail) shared\"; echo \" 1 fail\"; exit 3 ;; esac", test: "echo \"(fail) shared\"; echo \" 1 fail\"; exit 1" }],

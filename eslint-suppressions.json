@@ -345,19 +345,13 @@
   },
   "src/implement.ts": {
     "@typescript-eslint/no-confusing-void-expression": {
-      "count": 7
+      "count": 6
     },
     "@typescript-eslint/no-non-null-assertion": {
       "count": 8
     },
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 2
-    },
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unsafe-return": {
-      "count": 1
     },
     "@typescript-eslint/non-nullable-type-assertion-style": {
       "count": 3
@@ -369,10 +363,10 @@
       "count": 2
     },
     "ranger/no-comments": {
-      "count": 248
+      "count": 194
     },
     "ranger/no-silent-catch": {
-      "count": 4
+      "count": 3
     }
   },
   "src/intake.ts": {
@@ -1022,6 +1016,11 @@
     },
     "ranger/no-comments": {
       "count": 9
+    }
+  },
+  "src/test-verdict.ts": {
+    "ranger/no-silent-catch": {
+      "count": 1
     }
   },
   "src/token-gate.ts": {

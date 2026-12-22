@@ -261,3 +261,13 @@ export function signalProcessGroup(pgid: number, signal: NodeJS.Signals): boolea
 export function exitText(result: RunResult, timeoutMs: number): string {
  return result.timedOut === true ? `timed out after ${timeoutMs / 1000} s` : `exit ${result.code}`;
 }
+
+export function tail(result: RunResult, dropPartialLine = false): string {
+ const output = result.stderr.trim() || result.stdout.trim();
+ let start = Math.max(0, output.length - 600);
+ if (dropPartialLine && start > 0 && output[start - 1] !== "\n") {
+  const newline = output.indexOf("\n", start);
+  start = newline === -1 ? output.length : newline + 1;
+ }
+ return output.slice(start);
+}
