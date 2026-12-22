@@ -493,11 +493,61 @@ describe("scribeAfterMerge: the Scribe's pass before the close", () => {
   expect(none).not.toContain("Defaults taken");
  });
 
- test("ranger#357: a settled round files nothing: its majors stay on the PR, journalled", async () => {
-  const filings = await scribeAfterMerge(ctx, { ...pr(), mergeCommitSha: null }, { ...REVIEW, settled: 1 });
-  expect(filings).toEqual({});
-  expect(fake.calls).toEqual([]);
-  expect(events()).toContainEqual(expect.stringContaining("left round 2's 1 settled major(s) on PR #42"));
+ const settled = (round = 2, file = "src/system-sweep-view.ts", line = 17, title = "Beacon readings inherit the shipment lead's lifecycle") => ({
+  ...REVIEW, round, settled: 1, nits: 0,
+  body: `### CodeQuality\n\n- **[important]** \`${file}:${line}\` — **${title}**\n  A real defect found outside the delta.\n\n- **[nit]** \`other.ts:1\` — **A nit**\n  Do not file this.`,
+ });
+
+ test("a settled major on a merged PR files one propose node and names it on the merge card", async () => {
+  const edits: string[] = [];
+  ctx.journal.updateWorker("1", ctx.map.repo, { mergeMessageId: "merge-card" });
+  ctx.editMergeCard = async (id, content) => { expect(id).toBe("merge-card"); edits.push(content); };
+  const filings = await scribeAfterMerge(ctx, { ...pr(), mergeCommitSha: null }, settled());
+  expect(filings).toEqual({ settled: [{ title: "Beacon readings inherit the shipment lead's lifecycle", outcome: { node: "300" } }] });
+  expect(fake.nodes.get("300")).toMatchObject({ parent: "1", autonomy: "propose" });
+  const body = fake.nodes.get("300")!.body!;
+  expect(body).toContain("src/system-sweep-view.ts:17");
+  expect(body).toContain("Beacon readings inherit the shipment lead's lifecycle");
+  expect(body).toContain("A real defect found outside the delta.");
+  expect(body).toContain(pr().webUrl);
+  expect(body).not.toContain("Do not file this");
+  expect(edits[0]).toContain("follow-up node #300 (propose)");
+  const receipt = closeResolution(ctx, { ...pr(), headSha: REVIEW.sha, state: "merged" } as never, settled(), 2,
+   { state: "green", runId: 1, runUrl: "u", runName: "build", snapshot: "" }, undefined, filings);
+  expect(receipt).toContain("filed as node #300");
+ });
+
+ test("restatements across rounds and resumed closes file once by title and file, ignoring line and text", async () => {
+  const rounds = [settled(), { ...settled(3, undefined, 90), body: settled(3, undefined, 90).body.replace("A real defect", "Restated defect") }];
+  const clean = { ...REVIEW, round: 4, majors: 0, nits: 0 };
+  const merged = { ...pr(), mergeCommitSha: null };
+  const filings = await scribeAfterMerge(ctx, merged, clean, rounds);
+  expect(filings.settled).toHaveLength(1);
+  expect(await scribeAfterMerge(ctx, merged, clean, rounds)).toEqual(filings);
+  expect(fake.calls.filter(c => c.startsWith("add"))).toHaveLength(1);
+ });
+
+ test("different titles or files remain separate settled findings", async () => {
+  const rounds = [settled(), settled(3, "other.ts"), settled(4, undefined, 17, "Another defect")];
+  const filings = await scribeAfterMerge(ctx, { ...pr(), mergeCommitSha: null }, rounds[2], rounds);
+  expect(filings.settled).toHaveLength(3);
+  expect(fake.calls.filter(c => c.startsWith("add"))).toHaveLength(3);
+ });
+
+ test("a settled filing failure is journalled and returned without stopping the post-merge pass", async () => {
+  fake.state.addFails = new GraphWriteError("filing unavailable");
+  const filings = await scribeAfterMerge(ctx, pr(), settled());
+  expect(filings.settled?.[0].outcome).toEqual({ error: "filing unavailable" });
+  expect(filings.landmines).toMatchObject({ count: 1 });
+  expect(events()).toContainEqual(expect.stringContaining("FAILED: filing unavailable"));
+ });
+
+ test("a merge card edit failure is journalled without discarding the filed node", async () => {
+  ctx.journal.updateWorker("1", ctx.map.repo, { mergeMessageId: "merge-card" });
+  ctx.editMergeCard = async () => { throw new Error("Discord unavailable"); };
+  const filings = await scribeAfterMerge(ctx, { ...pr(), mergeCommitSha: null }, settled());
+  expect(filings.settled?.[0].outcome).toEqual({ node: "300" });
+  expect(ctx.journal.listEvents(ctx.map.repo, 50).some(e => e.detail?.includes("merge card FAILED: Error: Discord unavailable"))).toBe(true);
  });
 
  test("a clean review and a merge with no marker comments file nothing", async () => {

@@ -958,7 +958,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   }
   const rebaseHold = unseenRebaseHold(rebases[0], gate.headSha);
   const settled = last !== undefined && (last.settled ?? 0) > 0
-   ? `sage round ${last.round} settled ${last.settled} major(s) outside what the head added since the last clean round; they are listed on ${cr}, not filed`
+   ? `sage round ${last.round} settled ${last.settled} major(s) outside what the head added since the last clean round; ranger will file propose follow-up nodes after merge and name them on this card`
    : null;
   if (map.autoMerge && !needsEye && superseded === null && settled === null && rebaseHold === null) {
    const merge = await autoMerge({ row, pr, headSha: gate.headSha, cardTitle: title, rebases, ...(rebasePr === undefined ? {} : { rebasePr }) });
@@ -1016,7 +1016,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
      ? [`Note: ${superseded}; the reviewer may have missed it, check before you merge.${map.autoMerge ? " Auto-merge is held on this head for that reason." : ""}`]
      : []),
     ...(settled !== null
-     ? [`Note: ${settled}. Read them before you merge; ask for a follow-up only if one is worth it.${map.autoMerge ? " Auto-merge is held on this head for that reason." : ""}`]
+     ? [`Note: ${settled}. Read them before you merge.${map.autoMerge ? " Auto-merge is held on this head for that reason." : ""}`]
      : []),
     ...(rebaseHold !== null
      ? [`Note: ${rebaseHold}. Confirm the moved head is ranger's rebase before you merge.${map.autoMerge ? " Auto-merge is held for that reason." : ""}`]

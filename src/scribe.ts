@@ -240,6 +240,45 @@ export interface SpawningNode {
 /** The longest review text a split-out node quotes; GitHub caps an issue body at 65536 characters. */
 export const REVIEW_TEXT_MAX = 40_000;
 
+export interface SettledFinding {
+ file: string;
+ line: number;
+ title: string;
+ text: string;
+}
+
+export function settledReviewFindings(body: string): SettledFinding[] {
+ const heads = [...body.matchAll(/^- \*\*\[([^\]\n]+)\]\*\* `([^`\n]+):(\d+)` — (.+)$/gm)];
+ return heads.flatMap((head, index) => {
+  if (head[1] !== "blocker" && head[1] !== "important") return [];
+  const tail = body.slice(head.index + head[0].length, heads[index + 1]?.index ?? body.length);
+  const text = tail.split(/^#{1,6} /m)[0].trim();
+  return [{ file: head[2], line: Number(head[3]), title: head[4].replace(/^\*\*(.*)\*\*$/, "$1").trim(), text }];
+ });
+}
+
+export function settledFindingKey(finding: Pick<SettledFinding, "file" | "title">): string {
+ return createHash("sha256").update(JSON.stringify([finding.title, finding.file])).digest("hex");
+}
+
+export function settledFindingSpec(repo: string, node: SpawningNode, pr: ChangeRequestRef, finding: SettledFinding): AddSpec {
+ return {
+  ...build(),
+  title: titled("Settled review finding", finding.title),
+  once: `ranger:settled-review:${node.id}:${pr.number}:${settledFindingKey(finding)}`,
+  checkpoint: `settled-finding-${settledFindingKey(finding).slice(0, 16)}`,
+  body: [
+   "## Deliverable", "",
+   "Address this finding, or decline it with a reason in the close receipt.", "",
+   "## Settled review finding", "",
+   `Raised on ${changeRequestLabel(repo, pr.number)} (${pr.url}), outside the reviewed delta. Filed after merge below node #${node.id} (${node.title}).`, "",
+   ...fenced(`${finding.file}:${finding.line} — ${finding.title}\n\n${finding.text}`), "",
+   "## Acceptance criteria", "",
+   "- The finding is addressed in a merged change or declined in the close receipt with a reason.",
+  ].join("\n"),
+ };
+}
+
 /**
  * Split-out-of-review (design §6, template 1): the findings the last sage
  * round left on a merged change, filed after the merge as one node below the
