@@ -2827,7 +2827,7 @@ async function checkedWorkerPass(
  // with whatever the next git call carries.
  await assertGitUntouched(ctx.canonical, snapshot);
 
- const fail = (detail: string, substrateCapped?: CapSignal, reason?: ParkCause): PassResult => ({
+ const fail = (detail: string, { substrateCapped, reason }: { substrateCapped?: CapSignal; reason?: ParkCause } = {}): PassResult => ({
   workerExit: result.code,
   snapshot,
   sha: before,
@@ -2864,7 +2864,7 @@ async function checkedWorkerPass(
    ctx.substrate === undefined || map.workerBackend?.kind === "ssh"
     ? null
     : await confirmCap(ctx.substrate, journal, { lines, stderr: result.stderr, readers: ctx.substrateReaders });
-  if (capSignal !== null) return fail(substrateCappedOutcome(capSignal), capSignal, { kind: "substrate-capped" });
+  if (capSignal !== null) return fail(substrateCappedOutcome(capSignal), { substrateCapped: capSignal, reason: { kind: "substrate-capped" } });
   return fail(`worker exited ${result.code}: ${tail(result)}`);
  }
  // A base merge brings in the base's manifests and lockfile: the tests must
@@ -2884,7 +2884,7 @@ async function checkedWorkerPass(
   return { workerExit: result.code, snapshot, sha, unchanged: true };
  }
  if ((!optionalFix && sha === before) || (await commitsAhead(worktree, map.base)) === 0) {
-  return fail(nothingCommitted(spec), undefined, "adoptionFailure" in spec && spec.adoptionFailure !== undefined ? { kind: "tests-failed" } : undefined);
+  return fail(nothingCommitted(spec), "adoptionFailure" in spec && spec.adoptionFailure !== undefined ? { reason: { kind: "tests-failed" } } : {});
  }
  if (spec.kind === "build") {
   const note = await blockerNoteBranch(worktree, map.base);
@@ -2894,7 +2894,7 @@ async function checkedWorkerPass(
  // commit unpushed still credits the substrate that actually wrote it.
  if (sha !== before) recordHead(ctx, sha);
  const gate = await checkOnCurrentBase(ctx, testCommand, { label: pass, mergeFirst: false, worker: { baseTip }, ...workerGateBudget(ctx).forPass(spec) });
- if (gate.failure !== undefined) return fail(gate.failure, undefined, gate.reason);
+ if (gate.failure !== undefined) return fail(gate.failure, { reason: gate.reason });
  return { workerExit: result.code, snapshot: gate.snapshot, sha: gate.sha, ...(sha === before ? { adopted: true } : {}) };
 }
 

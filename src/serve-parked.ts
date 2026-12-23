@@ -38,7 +38,7 @@ import {
  PROBE_FILE,
  RESPAWNED_EVENT,
 } from "./outcomes.ts";
-import { parkReason, substrateCapped, type ParkCause, type ParkedRow, type ParkReason } from "./park-reason.ts";
+import { parkReason, probesFailed, substrateCapped, type ParkCause, type ParkedRow, type ParkReason } from "./park-reason.ts";
 
 const ID_PATTERN = /^\d+$/;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -135,7 +135,6 @@ const firstLine = (text: string): string => text.split("\n")[0].trim();
 
 const CAUSE_CLASS: Partial<Record<ParkCause["kind"], ReasonClass>> = {
  "review-cap": "review cap",
- "probes-failed": "probes failed",
  "policy-blocked": "policy blocked",
  "blocked": "blocked",
  "substrate-capped": "substrate capped",
@@ -146,7 +145,7 @@ function recoveryClass(reason: ParkReason, kind: RecoveryState["kind"]): ReasonC
  if (kind === "infrastructure") return "transient";
  const cause = reason.kind === "recovery" && reason.recovery === kind ? reason.cause : null;
  if (cause === null) return "other";
- return cause.kind === "merge-gate" && cause.check === "probes" ? "probes failed" : CAUSE_CLASS[cause.kind] ?? "other";
+ return probesFailed(cause) ? "probes failed" : CAUSE_CLASS[cause.kind] ?? "other";
 }
 
 /**
@@ -196,7 +195,7 @@ export function classifyReason(
      : `${sage.majors} major(s) and ${sage.blockers} blocker(s) still open after ${round} sage round(s) (cap ${reviewRounds})`,
   };
  }
- if (parked.kind === "probes-failed" || (parked.kind === "merge-gate" && parked.check === "probes")) {
+ if (probesFailed(parked)) {
   const probes = parked.kind === "probes-failed" ? parked.probes : [];
   if (probes.length > 0) return { class: "probes failed", detail: `failed: ${probes.join(", ")}`, probes };
   // The outcome named none (a cut or a timed-out retry): the first run's

@@ -139,16 +139,19 @@ export function parkReason(row: ParkedRow): ParkReason {
 }
 
 export function substrateCapped(row: ParkedRow): boolean {
- const stored = storedPark(row);
- return stored === undefined ? SUBSTRATE_CAPPED_OUTCOME.test(row.outcome ?? "") : stored.reason.kind === "substrate-capped";
+ return parkReason(row).kind === "substrate-capped" || SUBSTRATE_CAPPED_OUTCOME.test(row.outcome ?? "");
 }
 
 export function heldByFreshStart(row: ParkedRow): boolean {
  return storedPark(row)?.freshStart ?? row.outcome?.includes(FRESH_START_FAILURE) ?? false;
 }
 
+export function probesFailed(reason: ParkReason): boolean {
+ return reason.kind === "probes-failed" || (reason.kind === "merge-gate" && reason.check === "probes");
+}
+
 export function gateFailed(reason: ParkReason): boolean {
- return reason.kind === "probes-failed" || reason.kind === "tests-failed" || (reason.kind === "merge-gate" && reason.check === "probes");
+ return probesFailed(reason) || reason.kind === "tests-failed";
 }
 
 export function parkedAs(row: ParkedRow, park: Park): boolean {

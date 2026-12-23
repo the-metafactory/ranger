@@ -83,6 +83,16 @@ describe("the journal's park write", () => {
  });
 });
 
+test.each<[string, Park["reason"]]>([
+ ["merge gate failed (ci-green): build hit its rate limit", { kind: "merge-gate", check: "ci-green" }],
+ ["tests (bun test) failed after the worker (exit 1) — output tail: api hit its rate limit", { kind: "tests-failed" }],
+ ["worker exited 1: the api hit its capacity limit", OTHER],
+])("a park that names a limit shows as capped whatever reason is stored: %s", (sentence, reason) => {
+ journal.updateWorker(ID, REPO, { status: "parked", park: { sentence, reason } });
+ expect(parkReason(row())).toEqual(reason);
+ expect(shown()).toBe("substrate capped");
+});
+
 describe("a stored reason that cannot be trusted", () => {
  test("an older ranger that changes the outcome and not the column leaves no reason a reader trusts", () => {
   journal.updateWorker(ID, REPO, { status: "parked", park: opaque });
