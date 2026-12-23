@@ -357,10 +357,15 @@ export async function openPassLedger(
    record = reviewRecord([...record.reviews, review]);
   },
   recordPass: async (pass, push) => {
-   if (pass.kind === "finish-fix") await push?.();
-   await port.post(passRecord(pass), RECORDING[pass.kind]);
-   if (pass.kind === "finish-fix") finishPasses += 1;
-   else await push?.();
+   const post = () => port.post(passRecord(pass), RECORDING[pass.kind]);
+   if (pass.kind === "finish-fix") {
+    await push?.();
+    await post();
+    finishPasses += 1;
+   } else {
+    await post();
+    await push?.();
+   }
    if (push !== undefined) landed[pass.kind] += 1;
   },
  };
