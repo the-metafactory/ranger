@@ -2100,10 +2100,8 @@ function workerGateBudget(ctx: ImplementContext): WorkerGateBudget {
  return budget;
 }
 
-const recordMachineMerge = (ctx: ImplementContext, github: ForgePort, prNumber: number) => async (sha: string, stale: StaleBase): Promise<void> => {
- ctx.journal.assertGeneration(ctx.node.ref.id, ctx.map.repo, ctx.generation, "record the base merge");
- await github.postComment(ctx.map.repo, prNumber, passRecord({ kind: "base-merge", sha, base: ctx.map.base, stale, mergedBy: "ranger" }), ctx.token);
-};
+const recordMachineMerge = (ctx: ImplementContext, github: ForgePort, prNumber: number) => (sha: string, stale: StaleBase): Promise<void> =>
+ passPort(ctx, github, prNumber).post(passRecord({ kind: "base-merge", sha, base: ctx.map.base, stale, mergedBy: "ranger" }), "record the base merge");
 
 async function mergesLeftOnPr(ctx: ImplementContext, github: ForgePort, prNumber: number, head: string): Promise<number> {
  const comments = await github.listComments(ctx.map.repo, prNumber, ctx.token);
