@@ -27,40 +27,43 @@ const failure = async (run: Promise<unknown>): Promise<Error> => {
  return error as Error;
 };
 
+const readSigner = (file: string) => readPrivateSecretJson(file, "Signer file");
+
 describe.each<[string, string, (path: string) => Promise<unknown>]>([
- ["NATS credentials", accountCreds(account), readNatsCredentials],
- ["a signer file", JSON.stringify(signer), readPrivateSecretJson],
- ["a GitHub App key", pem, readGitHubAppKey],
-])("%s", (_name, content, read) => {
+ ["NATS credentials file", accountCreds(account), readNatsCredentials],
+ ["Signer file", JSON.stringify(signer), readSigner],
+ ["GitHub App key file", pem, readGitHubAppKey],
+])("%s", (name, content, read) => {
  beforeEach(async () => { await writeFile(path, content, { mode: 0o600 }); });
 
- test.each([0o600, 0o400])("load at mode %o", async (mode) => {
+ test.each([0o600, 0o400])("loads at mode %o", async (mode) => {
   await chmod(path, mode);
   expect(await read(path)).toBeTruthy();
  });
 
- test.each([0o640, 0o604, 0o644, 0o610, 0o601])("are refused at mode %o, naming the rule and not the content", async (mode) => {
+ test.each([0o640, 0o604, 0o644, 0o610, 0o601])("is refused at mode %o, naming the file and the rule but not the content", async (mode) => {
   await chmod(path, mode);
   const error = await failure(read(path));
+  expect(error.message).toStartWith(`${name} must be`);
   expect(error.message).toContain("without group/world access");
   expect(String(error.stack)).not.toContain(content.slice(0, 40));
  });
 
- test("are refused with a second hard link", async () => {
+ test("is refused with a second hard link", async () => {
   await link(path, join(root, "copy"));
   expect((await failure(read(path))).message).toContain("one link");
  });
 
- test("are refused when larger than a secret can be", async () => {
+ test("is refused when larger than a secret can be", async () => {
   await truncate(path, 65_537);
-  expect((await failure(read(path))).message).toContain("too large");
+  expect((await failure(read(path))).message).toBe(`${name} is too large`);
  });
 });
 
 test("a signer file that is not JSON is refused without echoing it", async () => {
  await writeFile(path, "secretseed", { mode: 0o600 });
- const error = await failure(readPrivateSecretJson(path));
- expect(error.message).toContain("not valid JSON");
+ const error = await failure(readSigner(path));
+ expect(error.message).toBe("Signer file is not valid JSON");
  expect(`${String(error.stack)}${String(error.cause)}`).not.toContain("secretseed");
 });
 

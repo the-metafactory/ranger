@@ -27,7 +27,7 @@ function parseNatsCredentials(text: string): NatsCredentials {
 
 /** Path and permission failures propagate unchanged; unusable content raises InvalidNatsCredentials. */
 export async function readNatsCredentials(path: string): Promise<NatsCredentials> {
- return parseNatsCredentials(await readPrivateSecret(path));
+ return parseNatsCredentials(await readPrivateSecret(path, "NATS credentials file"));
 }
 
 /** Writes the checked blocks as transport.creds in a private directory; the SDK authenticates with this file only. */

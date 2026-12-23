@@ -218,7 +218,7 @@ export async function startBusWorker(input: BusWorkerInput, injected: BusWorkerI
 
 export async function runBusWorkerCommand(options: { config: string; executorConfig: string; signer: string; outboxRoot: string }, signal: AbortSignal): Promise<void> {
  const bus: unknown = await readPrivateJson(options.config), executor: unknown = await readPrivateJson(options.executorConfig);
- const key = SignerSchema.parse(await readPrivateSecretJson(options.signer));
+ const key = SignerSchema.parse(await readPrivateSecretJson(options.signer, "Signer file"));
  const worker = await startBusWorker({ bus, executor, outboxRoot: options.outboxRoot, signer: { issuer: key.issuer, seed: Buffer.from(key.seed, "base64") }, offerings: [{ capability: BUS_TEST_CAPABILITY, scopes: ["local"] }] },
   { diagnostic: code => { process.stderr.write(`ranger remote-test bus-worker: ${code}\n`); } });
  try {

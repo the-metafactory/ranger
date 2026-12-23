@@ -108,7 +108,7 @@ async function loadConfigs(path: string): Promise<{ bus: BusConfig; ssh: SshConf
 
 async function loadSigner(path: string, bus: BusConfig): Promise<BusSigner> {
  let parsed: z.infer<typeof SignerFileSchema>;
- try { parsed = SignerFileSchema.parse(await readPrivateSecretJson(path)); }
+ try { parsed = SignerFileSchema.parse(await readPrivateSecretJson(path, "Signer file")); }
  catch { throw new BusProducerRefusal("signer", "Signer file is missing, unsafe or invalid"); }
  if (!bus.issuers.some(entry => entry.issuer === parsed.issuer)) throw new BusProducerRefusal("unauthorized", "Signer is not a configured issuer");
  return { issuer: parsed.issuer, seed: Buffer.from(parsed.seed, "base64") };

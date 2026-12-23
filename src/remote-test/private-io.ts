@@ -18,22 +18,22 @@ export class UnsafeSecretFile extends Error {
  override readonly name = "UnsafeSecretFile";
 }
 
-export async function readPrivateSecret(path: string): Promise<string> {
+export async function readPrivateSecret(path: string, name: string): Promise<string> {
  const file = await open(await privateOperatorPath(path, true), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
  try {
   const info = await file.stat();
   if (!info.isFile() || info.nlink !== 1 || !isOperatorPrivate(info)) {
-   throw new UnsafeSecretFile("Secret file must be an operator-owned regular file with one link, without group/world access (mode 0600)");
+   throw new UnsafeSecretFile(`${name} must be an operator-owned regular file with one link, without group/world access (mode 0600)`);
   }
-  if (info.size > SECRET_BYTES) throw new UnsafeSecretFile("Secret file is too large");
+  if (info.size > SECRET_BYTES) throw new UnsafeSecretFile(`${name} is too large`);
   return await file.readFile("utf8");
  } finally { await file.close(); }
 }
 
-export async function readPrivateSecretJson(path: string): Promise<unknown> {
- const text = await readPrivateSecret(path);
+export async function readPrivateSecretJson(path: string, name: string): Promise<unknown> {
+ const text = await readPrivateSecret(path, name);
  try { return JSON.parse(text) as unknown; }
- catch { throw new UnsafeSecretFile("Secret file is not valid JSON"); }
+ catch { throw new UnsafeSecretFile(`${name} is not valid JSON`); }
 }
 
 export async function reserve(path: string) {

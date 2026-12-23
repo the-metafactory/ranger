@@ -216,7 +216,7 @@ export async function runPrHeadSubmitter(config: RangerConfig, run: PrHeadSubmit
  if (!settings) return [];
  const bus = validateBusConfig(await readPrivateJson(settings.busConfigFile));
  const ssh = validateSshConfig(await readPrivateJson(bus.ssh.configFile));
- const signer = z.object({ issuer: z.string() }).passthrough().parse(await readPrivateSecretJson(settings.signerFile));
+ const signer = z.object({ issuer: z.string() }).passthrough().parse(await readPrivateSecretJson(settings.signerFile, "Signer file"));
  const bindings: PrProfileBinding[] = [];
  for (const binding of bus.issuers.find(entry => entry.issuer === signer.issuer)?.bindings ?? []) {
   const profile = ssh.profiles.find(p => p.profileId === binding.profileId && p.profileDigest === binding.profileDigest);
