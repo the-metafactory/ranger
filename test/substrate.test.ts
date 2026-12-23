@@ -35,7 +35,7 @@ import {
  selectForReview,
  type SubstrateConfig,
 } from "../src/substrate-policy.ts";
-import { recordedReviews, reviewMarker } from "../src/implement.ts";
+import { recordedReviews, reviewMarker } from "./pass-markers.ts";
 import { sageReview } from "../src/review.ts";
 import { resolveWorkerCommand, type RunNodeContext } from "../src/worker.ts";
 import { runCmd } from "../src/exec.ts";

@@ -352,3 +352,18 @@ export async function rig(opts: {
  };
  return { dir, origin, canonical, journal, statePath, ctx, github, calls, announced };
 }
+
+/** Land the probes (default scripts/probe-hud.mjs) on origin's main and fetch them, so the merge base has them. */
+export async function seedProbeOnBase(r: Rig, names: string[] = ["probe-hud.mjs"]): Promise<void> {
+ const seed = join(r.dir, "seed");
+ const git = async (args: string[], cwd: string) => {
+  const run = await runCmd("git", args, { cwd, env: { ...process.env, ...GIT_ENV } });
+  if (run.code !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
+ };
+ mkdirSync(join(seed, "scripts"), { recursive: true });
+ for (const name of names) writeFileSync(join(seed, "scripts", name), `// ${name}\n`);
+ await git(["add", "-A"], seed);
+ await git(["commit", "-m", "add the probes"], seed);
+ await git(["push", r.origin, "main"], seed);
+ await git(["fetch", "origin"], r.canonical);
+}

@@ -94,6 +94,21 @@ import { blockerNoteBranch, changesBesideReport, discardBlockedReport, leftBlock
 import { ReviewError, SageLensFailure, sageReview, type ReviewVerdict } from "./review.ts";
 import { SUSPICIOUS_REVIEW_ROUND } from "./review-round.ts";
 import {
+ baseMergeWhy,
+ gatingFindings,
+ openPassLedger,
+ PASS_LIMITS,
+ passRecord,
+ recordedPasses,
+ unrecordedBaseMerges,
+ writtenByTool,
+ type PassLedger,
+ type PassPort,
+ type RecordedProbe,
+ type RecordedReview,
+ type StaleBase,
+} from "./pass-ledger.ts";
+import {
  confirmCap,
  hookStopReason,
  selectSubstrate,
@@ -342,77 +357,6 @@ export function reviewedRoundDetail(round: number, verdict: Pick<ReviewVerdict, 
  return `round ${round} @ ${verdict.commitId.slice(0, 8)}: ${verdict.verdict}, ${verdict.blockers} blocker(s), ${verdict.majors} major(s)`;
 }
 
-/** The review-round marker ranger writes into each review comment it posts. */
-export function reviewMarker(round: number, v: Pick<ReviewVerdict, "commitId" | "blockers" | "majors" | "nits"> & { settled?: number }, substrate?: string, carried?: string): string {
- const base = `<!-- ranger:review round=${round} sha=${v.commitId} blockers=${v.blockers} majors=${v.majors} nits=${v.nits}`;
- const settled = v.settled === undefined || v.settled === 0 ? "" : ` settled=${v.settled}`;
- return `${base}${settled}${carried === undefined ? "" : ` carried=${carried}`}${substrate === undefined ? "" : ` substrate=${substrate}`} -->`;
-}
-
-export interface RecordedReview {
- round: number;
- sha: string;
- blockers: number;
- majors: number;
- nits: number;
- settled?: number;
- /** The substrate the review ran on (node #45); undefined for old markers. */
- substrate?: string;
- carried?: string;
- /** The review text, without the marker — the fix pass's input on a resume. */
- body: string;
-}
-
-const MARKER = /^<!-- ranger:review round=(\d+) sha=([0-9a-f]{7,64}) blockers=(\d+) majors=(\d+) nits=(\d+)((?:\s+[\w-]+=[^\s<>]+)*) -->/;
-
-/**
- * The durable review record on the PR: markers in comments the MACHINE
- * ACCOUNT wrote. A marker in anyone else's comment is ignored — otherwise a
- * third party could forge a clean verdict or reset the round cap. The marker
- * counts only at the start of the comment, where reviewComment writes it, so
- * a marker quoted inside review text never reads as a round.
- */
-export function recordedReviews(
- comments: IssueComment[],
- botIdentity: string,
-): RecordedReview[] {
- const out: RecordedReview[] = [];
- for (const c of comments) {
-  if (c.author !== botIdentity) continue;
-  const m = c.body.match(MARKER);
-  if (m === null) continue;
-  const fields = new Map(m[6].trim().split(/\s+/).filter(Boolean).map(field => {
-   const equals = field.indexOf("=");
-   return [field.slice(0, equals), field.slice(equals + 1)];
-  }));
-  const carried = fields.get("carried");
-  const substrate = fields.get("substrate");
-  const settled = fields.get("settled");
-  if (carried !== undefined && !/^[0-9a-f]{7,64}$/.test(carried)) continue;
-  if (substrate !== undefined && !/^\w+$/.test(substrate)) continue;
-  if (settled !== undefined && (!/^\d+$/.test(settled) || Number(settled) > Number(m[4]))) continue;
-  out.push({
-   round: Number(m[1]),
-   sha: m[2],
-   blockers: Number(m[3]),
-   majors: Number(m[4]),
-   nits: Number(m[5]),
-   ...(settled === undefined ? {} : { settled: Number(settled) }),
-   carried,
-   substrate,
-   body: c.body.replace(MARKER, "").trim(),
-  });
- }
- return out.sort((a, b) => a.round - b.round);
-}
-
-function reviewRounds(reviews: RecordedReview[]): number {
- return reviews.reduce((round, review) => Math.max(round, review.round), 0);
-}
-
-/** The hidden markers ranger and sage write into their own PR comments. */
-const TOOL_MARKER = /<!--\s*(?:ranger|sage):/;
-
 /** How many principal rulings a fix pass carries, newest kept, and how long each may be. */
 export const MAX_RULINGS = 20;
 export const MAX_RULING_CHARS = 4000;
@@ -432,84 +376,15 @@ export const MAX_RULING_CHARS = 4000;
 export function principalRulings(comments: IssueComment[], principal: string | undefined): string[] {
  if (principal === undefined || principal === "") return [];
  return comments
-  .filter((c) => c.author === principal && !TOOL_MARKER.test(c.body))
+  .filter((c) => c.author === principal && !writtenByTool(c.body))
   .map((c) => c.body.trim())
   .filter((body) => body !== "")
   .slice(-MAX_RULINGS)
   .map((body) => (body.length > MAX_RULING_CHARS ? `${body.slice(0, MAX_RULING_CHARS)}\n[… cut at ${MAX_RULING_CHARS} characters]` : body));
 }
 
-/**
- * The review that stands at `sha`: the one with the highest round among the
- * reviews of that head (a tied round falls to the later one in the input),
- * whatever the earlier rounds there found, a genuine major included (node
- * #106). Once a newer round is posted at a head, an errored round there no
- * longer pins it. Nothing in the implement loop posts that round: the loop
- * reviews only a head with no review, so the newer round is a rerun posted
- * under the machine account; a same-head retry belongs to the review-budget
- * node.
- *
- * The risk this accepts: an LLM reviewer can flag a real major in one round
- * and miss it in the next, and the newer, clean round then stands. The
- * marker carries no error or completeness field, so this cannot tell an
- * errored lens from a real finding. `supersededAtHead` names every major a
- * clean round set aside; the journal carries it, and the merge desk holds
- * auto-merge on such a head and posts the manual merge card naming it, so
- * the principal checks the set-aside major before the PR can merge.
- *
- * Only the machine account's markers are recorded (recordedReviews), so a
- * third party cannot post the round that clears a head. Older reviews stay
- * in the record untouched.
- */
-export function reviewAtHead<R extends { round: number; sha: string }>(reviews: R[], sha: string): R | undefined {
- let standing: R | undefined;
- for (const r of reviews) {
-  if (r.sha === sha && (standing === undefined || r.round >= standing.round)) standing = r;
- }
- return standing;
-}
-
-/** The fields that decide whether a review gates its head. */
-type GatedReview = { round: number; sha: string; blockers: number; majors: number };
-
-/** The review standing at `sha` and the older gating ones a clean standing review sets aside, oldest first. */
-function setAsideAtHead<R extends GatedReview>(reviews: R[], sha: string): { standing: R | undefined; older: R[] } {
- const standing = reviewAtHead(reviews, sha);
- if (standing === undefined || gatingFindings(standing) > 0) return { standing, older: [] };
- const older = reviews
-  .filter((r) => r !== standing && r.sha === sha && gatingFindings(r) > 0)
-  .sort((a, b) => a.round - b.round);
- return { standing, older };
-}
-
-/**
- * The older reviews at `sha` whose blockers or majors the clean review
- * standing there sets aside, oldest first. Empty when the standing review
- * gates itself, or when no older round at the head had a gating finding.
- */
-export function supersededAtHead<R extends GatedReview>(reviews: R[], sha: string): R[] {
- return setAsideAtHead(reviews, sha).older;
-}
-
-/** One line naming the gating findings a clean same-head round set aside; null when none. */
-export function supersededNote<R extends GatedReview>(reviews: R[], sha: string): string | null {
- const { standing, older } = setAsideAtHead(reviews, sha);
- if (older.length === 0 || standing === undefined) return null;
- const rounds = older.map((r) => `round ${r.round} (${r.blockers} blocker(s), ${r.majors} major(s))`).join(", ");
- return `sage ${rounds} at ${sha.slice(0, 8)} superseded by the clean round ${standing.round} at the same head (no code change between them)`;
-}
-
 export { parseFailedProbes };
 export { NEEDS_EYE_LABEL } from "./labels.ts";
-
-/**
- * The findings that gate a PR: blockers and majors (principal, 2026-10-03),
- * less the majors a review after a clean round found outside its delta
- * (ranger#357).
- */
-export function gatingFindings(r: { blockers: number; majors: number; settled?: number }): number {
- return r.blockers + r.majors - (r.settled ?? 0);
-}
 
 /** The paths a review's blocker and important findings name, for linesAddedSince (ranger#357). */
 export function findingPaths(body: string): string[] {
@@ -531,66 +406,6 @@ export function settledMajors(review: { blockers: number; majors: number; body: 
  if (findings.length !== review.majors) return 0;
  const inDelta = findings.some((f) => added.get(f[2])?.has(Number(f[3])) !== false);
  return inDelta ? 0 : review.majors;
-}
-
-export interface RecordedProbe {
- sha: string;
- passed: boolean;
- /** Probes the selector chose ("?" when the output did not say). */
- selected: string;
- mode: string;
- /**
-  * Probes that failed twice at this head and fail at its merge base too:
-  * the base is red on them, so they do not gate this branch. Undefined when
-  * every probe passed.
-  */
- baseRed?: string[];
- /** Base results reused from twice-confirmed assertion failures. */
- baseRedCache?: { sha: string; probes: string[] };
- /** Probes whose second base run did not confirm the first run's assertions. */
- baseRedUnconfirmed?: { sha: string; probes: string[]; exit: number };
- carried?: string;
-}
-
-const PROBE_MARKER =
- /<!-- ranger:probes sha=([0-9a-f]{7,64}) result=(pass|fail) selected=(\d+|\?) mode=([\w-]+)(?: base-red=([\w.,-]+))?(?: base-red-cache-sha=([0-9a-f]{40}) base-red-cache=([\w.,-]+))?(?: base-red-unconfirmed-sha=([0-9a-f]{40}) base-red-unconfirmed-exit=(-?\d+) base-red-unconfirmed=([\w.,-]+))?(?: carried=([0-9a-f]{64}|[0-9a-f]{40}))? -->/;
-
-export function probeMarker(p: RecordedProbe): string {
- const baseRed = p.baseRed !== undefined && p.baseRed.length > 0 ? ` base-red=${p.baseRed.join(",")}` : "";
- const cache = p.baseRedCache;
- const cached = cache !== undefined && cache.probes.length > 0 ? ` base-red-cache-sha=${cache.sha} base-red-cache=${cache.probes.join(",")}` : "";
- const confirmation = p.baseRedUnconfirmed;
- const unconfirmed = confirmation !== undefined && confirmation.probes.length > 0
-  ? ` base-red-unconfirmed-sha=${confirmation.sha} base-red-unconfirmed-exit=${confirmation.exit} base-red-unconfirmed=${confirmation.probes.join(",")}` : "";
- const carried = p.carried === undefined ? "" : ` carried=${p.carried}`;
- return `<!-- ranger:probes sha=${p.sha} result=${p.passed ? "pass" : "fail"} selected=${p.selected} mode=${p.mode}${baseRed}${cached}${unconfirmed}${carried} -->`;
-}
-
-/** Probe runs recorded on the PR by the MACHINE ACCOUNT (anyone else's markers are ignored). */
-export function recordedProbes(
- comments: IssueComment[],
- botIdentity: string,
-): RecordedProbe[] {
- const out: RecordedProbe[] = [];
- for (const c of comments) {
-  if (c.author !== botIdentity) continue;
-  const m = c.body.match(PROBE_MARKER);
-  if (m === null) continue;
-  const baseRed = m[5]?.split(",").filter((n) => PROBE_FILE.test(n));
-  const cached = m[7]?.split(",").filter((n) => PROBE_FILE.test(n));
-  const unconfirmed = m[10]?.split(",").filter((n) => PROBE_FILE.test(n));
-  out.push({
-   sha: m[1],
-   passed: m[2] === "pass",
-   selected: m[3],
-   mode: m[4],
-   ...(baseRed !== undefined && baseRed.length > 0 ? { baseRed } : {}),
-   ...(cached !== undefined && cached.length > 0 ? { baseRedCache: { sha: m[6], probes: cached } } : {}),
-   ...(unconfirmed !== undefined && unconfirmed.length > 0 ? { baseRedUnconfirmed: { sha: m[8], probes: unconfirmed, exit: Number(m[9]) } } : {}),
-   ...(m[11] ? { carried: m[11] } : {}),
-  });
- }
- return out;
 }
 
 export function probeRetryCommandFor(template: string, nodeId: string, failed: string[]): string {
@@ -648,7 +463,7 @@ async function probeCarryEvidence(ctx: ImplementContext, last: RecordedProbe, pr
 async function tryCarryProbes(ctx: ImplementContext, github: ForgePort, prNumber: number, live: ChangeRequest, comments: IssueComment[]): Promise<RecordedProbe | undefined> {
  const { map, journal, node, token, botIdentity } = ctx;
  const template = map.commands.probeSelect;
- const last = recordedProbes(comments, botIdentity).at(-1);
+ const last = recordedPasses(comments, botIdentity).probes.at(-1);
  if (template === undefined || last?.passed !== true) return undefined;
  const nodeId = node.ref.id;
  const repo = map.repo;
@@ -665,7 +480,7 @@ async function tryCarryProbes(ctx: ImplementContext, github: ForgePort, prNumber
  const out = result.stdout.trim();
  journal.assertGeneration(nodeId, repo, ctx.generation, "carry the probes");
  await github.postComment(repo, prNumber, [
-  probeMarker(record),
+  passRecord({ kind: "probes", ...record }),
   `**Probes — carried** to \`${live.headSha.slice(0, 8)}\` from the pass at \`${probed.slice(0, 8)}\`: ${commits} commit(s) with no merge between them, and the map's probe selector picks no probe for that change.`,
   "",
   "```",
@@ -703,7 +518,7 @@ async function probeFinalHead(
  const nodeId = node.ref.id;
  const live = await github.getPr(repo, prNumber, token);
  const comments = await github.listComments(repo, prNumber, token);
- const existing = recordedProbes(comments, botIdentity).find((p) => p.sha === live.headSha && p.passed);
+ const existing = recordedPasses(comments, botIdentity).passingProbeAt(live.headSha);
  if (existing !== undefined) return { record: existing };
 
  if ((await headSha(worktree)) !== live.headSha) {
@@ -1472,7 +1287,7 @@ function probeComment(
  const out = (result.stdout + (result.stderr ? `\n${result.stderr}` : "")).trim();
  const clipped = out.length > 20_000 ? `…${out.slice(-20_000)}` : out;
  return [
-  probeMarker(p),
+  passRecord({ kind: "probes", ...p }),
   `**Probes — ${p.passed ? "passed" : "failed"}** at \`${p.sha.slice(0, 8)}\` (selection ${p.mode}, ${p.selected} probe(s); ${attempts} run(s))${baseRedNote(repo, p)}`,
   "",
   ...(failing.length === 0
@@ -1597,8 +1412,8 @@ export function resolvePhase(pr: ChangeRequest | null): ImplementPhase | "pr-clo
  return "review";
 }
 
-async function tryCarryReview(ctx: ImplementContext, reviews: RecordedReview[], live: ChangeRequest): Promise<RecordedReview | undefined> {
- const previous = reviews.at(-1);
+async function tryCarryReview(ctx: ImplementContext, ledger: PassLedger, live: ChangeRequest): Promise<RecordedReview | undefined> {
+ const previous = ledger.reviews.at(-1);
  if (previous === undefined || gatingFindings(previous) !== 0) return undefined;
  const { map, journal, node, worktree } = ctx;
  const proof = await baseOnlyMergePatchId(worktree, map.base, previous.sha, live.headSha);
@@ -1607,11 +1422,10 @@ async function tryCarryReview(ctx: ImplementContext, reviews: RecordedReview[], 
   return undefined;
  }
  const body = `Review carried from \`${previous.sha}\` to \`${live.headSha}\`: base-only merges with unchanged stable patch-id \`${proof.patchId}\` and matching whitespace-sensitive patch-id.\n\n${previous.body}`;
- journal.assertGeneration(node.ref.id, map.repo, ctx.generation, "carry review");
- const github = ctx.github ?? lanePort(ctx.config, map.repo);
- await github.postComment(map.repo, live.iid, `${reviewMarker(previous.round, { ...previous, commitId: live.headSha }, previous.substrate, previous.sha)}\n${body}`, ctx.token);
+ const carried = { ...previous, sha: live.headSha, carried: previous.sha, body };
+ await ledger.recordReview(carried, `${passRecord({ kind: "review", ...carried })}\n${body}`);
  journal.recordEvent("review-carried", { nodeId: node.ref.id, repo: map.repo, detail: `round ${previous.round} carried from ${previous.sha} to ${live.headSha}; patch-id ${proof.patchId}` });
- return { ...previous, sha: live.headSha, carried: previous.sha, body };
+ return carried;
 }
 
 const failedOperations = new WeakMap<ImplementContext, OperationOutcome>();
@@ -1808,20 +1622,8 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
  const open = pr as ChangeRequest;
  journal.updateWorker(nodeId, ctx.map.repo, { phase: "review", prNumber: open.iid });
  const opening = await github.listComments(repo, open.iid, token);
- let reviews = recordedReviews(opening, botIdentity);
- // A base merge pass moves the head without a finding to answer: each one
- // that landed in the PR's head grants the round that reviews the merged
- // branch. A marker whose merge was never pushed (a crash between the two)
- // grants nothing and uses up none of the node's merge passes.
  const openingHead = (await github.getPr(repo, open.iid, token)).headSha;
- let baseMerges = await landedBaseMerges(worktree, recordedBaseMerges(opening, botIdentity), openingHead);
- // A CI fix pass grants its round the same way.
- let ciFixes = ciFixState(recordedCiFixes(opening, botIdentity), openingHead).used;
- let probeFixes = ciFixState(recordedProbeFixes(opening, botIdentity), openingHead).used;
- const finishMarkers = recordedFinishFixes(opening, botIdentity);
- let finishPasses = finishMarkers.length;
- let finishFixes = finishMarkers.filter((r) => r.sha !== r.red).length;
- const capNow = () => config.workers.reviewRounds + baseMerges + ciFixes + probeFixes + finishFixes;
+ const ledger = await openPassLedger(passPort(ctx, github, open.iid), { comments: opening, machine: botIdentity, head: openingHead, reviewRounds: config.workers.reviewRounds });
  let probe: RecordedProbe | undefined;
  // The head whose set-aside major is already journaled: once per head per
  // run, as the loop re-reads an unchanged head on every pass.
@@ -1837,20 +1639,14 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const merged = await prepareWorktree(ctx, { at: "base-merge", testCommand, head: pushedHead, ...(stale === undefined ? {} : { stale }) });
   workerExit = merged.workerExit;
   if (merged.failure !== undefined) return merged.failure;
-  // The marker first: a merged head pushed without one would read as an
-  // unreviewed head at the cap. A marker whose push never happens counts
-  // for nothing (landedBaseMerges), so a crash between them costs nothing.
-  fence("record the base merge");
-  await github.postComment(repo, open.iid, baseMergeMarker(merged.sha, base, stale), token);
-  await publishPass(
+  await ledger.recordPass({ kind: "base-merge", sha: merged.sha, base, ...(stale === undefined ? {} : { stale }) }, () => publishPass(
    ctx,
    github,
    open.iid,
    merged,
    "push base merge",
-   `base merge pass ${baseMerges + 1} @ ${merged.sha.slice(0, 8)}: ${baseMergeWhy(base, stale)}`,
-  );
-  baseMerges += 1;
+   `base merge pass ${ledger.baseMerges.used + 1} @ ${merged.sha.slice(0, 8)}: ${baseMergeWhy(base, stale)}`,
+  ));
   return undefined;
  };
  /**
@@ -1881,19 +1677,17 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
    return "ready";
   }
   if (!workerFixableCi(ci)) return "ready";
-  const recorded = ciFixState(recordedCiFixes(await github.listComments(repo, open.iid, token), botIdentity), head);
-  if (recorded.foundNothing) return "ready";
-  // This run's own count bounds the loop too, whatever the PR's markers say.
-  const used = Math.max(recorded.used, ciFixes);
-  if (used >= MAX_CI_FIXES) {
+  const budget = await ledger.fixBudget("ci-fix", head);
+  if (budget.foundNothing) return "ready";
+  if (budget.left === 0) {
    journal.recordEvent("reviewed", {
     nodeId,
     repo,
-    detail: `CI is red at ${head.slice(0, 8)} (${ci.reason}), but the node has used its ${MAX_CI_FIXES} CI fix pass(es): it goes ready, and the merge desk parks it`.slice(0, 400),
+    detail: `CI is red at ${head.slice(0, 8)} (${ci.reason}), but the node has used its ${PASS_LIMITS.ciFix} CI fix pass(es): it goes ready, and the merge desk parks it`.slice(0, 400),
    });
    return "ready";
   }
-  if (baseMerges < MAX_BASE_MERGES) {
+  if (ledger.baseMerges.left > 0) {
    // The fetch carries the write credential: the state must still be the known-good one (node #81).
    await trustedSnapshot(journal, ctx.canonical, { repo, nodeId }, mapKey(map));
    await fastForwardCanonical(ctx.canonical, base, gitCredential(repo, token));
@@ -1912,17 +1706,13 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const fixed = await workerPass(ctx, testCommand, { kind: "ci-fix", red: head, reason: ci.reason, log, rulings });
   workerExit = fixed.workerExit;
   if (fixed.failure !== undefined) return fixed.failure;
-  // The marker first, as a base merge's: a fix pushed without one would
-  // read as an unreviewed head at the cap.
-  fence("record the CI fix");
   if (fixed.unchanged === true) {
-   await github.postComment(repo, open.iid, ciFixMarker({ sha: head, red: head, reason: ci.reason }), token);
+   await ledger.recordPass({ kind: "ci-fix", sha: head, red: head, reason: ci.reason });
    journal.recordEvent("reviewed", { nodeId, repo, detail: `CI fix pass at ${head.slice(0, 8)} found nothing in the branch to change: it goes ready, and the merge desk parks it` });
    return "ready";
   }
-  await github.postComment(repo, open.iid, ciFixMarker({ sha: fixed.sha, red: head, reason: ci.reason }), token);
-  await publishPass(ctx, github, open.iid, fixed, "push CI fix", `CI fix pass ${used + 1} @ ${fixed.sha.slice(0, 8)}: CI was red at ${head.slice(0, 8)}`);
-  ciFixes += 1;
+  await ledger.recordPass({ kind: "ci-fix", sha: fixed.sha, red: head, reason: ci.reason }, () =>
+   publishPass(ctx, github, open.iid, fixed, "push CI fix", `CI fix pass ${budget.used + 1} @ ${fixed.sha.slice(0, 8)}: CI was red at ${head.slice(0, 8)}`));
   return "again";
  };
  const probeTierOrFixPass = async (head: string): Promise<"ready" | "again" | ImplementOutcome> => {
@@ -1931,15 +1721,14 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const failure = tier.failure;
   if (failure === undefined) return "ready";
   if (failure.branchFixable.length === 0) throw new ParkSignal(failure.parkOutcome);
-  const recorded = ciFixState(recordedProbeFixes(await github.listComments(repo, open.iid, token), botIdentity), head);
-  const used = Math.max(recorded.used, probeFixes);
-  if (recorded.foundNothing || used >= MAX_PROBE_FIXES) {
+  const budget = await ledger.fixBudget("probe-fix", head);
+  if (budget.foundNothing || budget.left === 0) {
    journal.recordEvent("reviewed", {
     nodeId,
     repo,
-    detail: (recorded.foundNothing
+    detail: (budget.foundNothing
      ? `probes still fail at ${head.slice(0, 8)}, where a probe fix pass found nothing in the branch to change: it parks`
-     : `probes still fail at ${head.slice(0, 8)} (${failure.branchFixable.join(", ")}), but the node has used its ${MAX_PROBE_FIXES} probe fix pass(es): it parks`).slice(0, 400),
+     : `probes still fail at ${head.slice(0, 8)} (${failure.branchFixable.join(", ")}), but the node has used its ${PASS_LIMITS.probeFix} probe fix pass(es): it parks`).slice(0, 400),
    });
    throw new ParkSignal(failure.parkOutcome);
   }
@@ -1952,20 +1741,18 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const fixed = await workerPass(ctx, testCommand, { kind: "probe-fix", red: head, failed: failure.branchFixable, summary: failure.failureSummary, rulings });
   workerExit = fixed.workerExit;
   if (fixed.failure !== undefined) return fixed.failure;
-  fence("record the probe fix");
   if (fixed.unchanged === true) {
-   await github.postComment(repo, open.iid, probeFixMarker({ sha: head, red: head, failed: failure.branchFixable }), token);
+   await ledger.recordPass({ kind: "probe-fix", sha: head, red: head, failed: failure.branchFixable });
    journal.recordEvent("reviewed", { nodeId, repo, detail: `probe fix pass at ${head.slice(0, 8)} found nothing in the branch to change: it parks` });
    throw new ParkSignal(failure.parkOutcome);
   }
-  await github.postComment(repo, open.iid, probeFixMarker({ sha: fixed.sha, red: head, failed: failure.branchFixable }), token);
-  await publishPass(ctx, github, open.iid, fixed, "push probe fix", `probe fix pass ${used + 1} @ ${fixed.sha.slice(0, 8)}: probes failed at ${head.slice(0, 8)}`);
-  probeFixes += 1;
+  await ledger.recordPass({ kind: "probe-fix", sha: fixed.sha, red: head, failed: failure.branchFixable }, () =>
+   publishPass(ctx, github, open.iid, fixed, "push probe fix", `probe fix pass ${budget.used + 1} @ ${fixed.sha.slice(0, 8)}: probes failed at ${head.slice(0, 8)}`));
   probe = undefined;
   return "again";
  };
  const finishPass = async (head: string, review: RecordedReview): Promise<"again" | "merge" | ImplementOutcome> => {
-  if (finishPasses >= MAX_FINISH_FIXES) return "merge";
+  if (ledger.finishLeft <= 0) return "merge";
   journal.recordEvent("reviewed", {
    nodeId,
    repo,
@@ -1975,14 +1762,9 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const fixed = await workerPass(ctx, testCommand, { kind: "finish-fix", round: review.round, red: head, body: review.body, rulings });
   workerExit = fixed.workerExit;
   if (fixed.failure !== undefined) return fixed.failure;
-  if (fixed.unchanged !== true) await publishPass(ctx, github, open.iid, fixed, "push finish fix", `finish pass @ ${fixed.sha.slice(0, 8)}: round ${review.round} left ${leftWork(review)} change(s) at ${head.slice(0, 8)}`);
-  fence("record the finish pass");
-  await github.postComment(repo, open.iid, finishFixMarker({ sha: fixed.sha, red: head }), token);
-  finishPasses += 1;
-  if (fixed.unchanged !== true) {
-   finishFixes += 1;
-   return "again";
-  }
+  const push = () => publishPass(ctx, github, open.iid, fixed, "push finish fix", `finish pass @ ${fixed.sha.slice(0, 8)}: round ${review.round} left ${leftWork(review)} change(s) at ${head.slice(0, 8)}`);
+  await ledger.recordPass({ kind: "finish-fix", sha: fixed.sha, red: head }, fixed.unchanged === true ? undefined : push);
+  if (fixed.unchanged !== true) return "again";
   journal.recordEvent("reviewed", { nodeId, repo, detail: `finish pass at ${head.slice(0, 8)} committed nothing: the merge goes on` });
   return "merge";
  };
@@ -1990,8 +1772,8 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   const live = await github.getPr(repo, open.iid, token);
   // Whatever reviews or fixes this head works on a tree at it (ranger issue #228).
   await prepareWorktree(ctx, { at: "pr-head", prNumber: open.iid, prHead: live.headSha });
-  baseMerges = Math.max(baseMerges, await landedBaseMerges(worktree, recordedBaseMerges(await github.listComments(repo, open.iid, token), botIdentity), live.headSha));
-  const cap = capNow();
+  await ledger.headRead(live.headSha);
+  const { cap } = ledger;
   const report = await unansweredBlock(ctx);
   if (report !== null) {
    const rulings = principalRulings(await github.listComments(repo, open.iid, token), principalLoginForRepo(config, repo));
@@ -2005,20 +1787,18 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
   }
   const here = await headSha(worktree);
   if (here !== live.headSha) {
-   const checked = checkedResume?.sha === here ? checkedResume : await checkOnCurrentBase(ctx, testCommand, { label: "resumed worktree", mergeFirst: true, mergesLeft: () => Promise.resolve(MAX_BASE_MERGES - baseMerges), recordMerge: recordMachineMerge(ctx, github, open.iid) });
+   const checked = checkedResume?.sha === here ? checkedResume : await checkOnCurrentBase(ctx, testCommand, { label: "resumed worktree", mergeFirst: true, mergesLeft: () => Promise.resolve(ledger.baseMerges.left), recordMerge: recordMachineMerge(ctx, github, open.iid) });
    if (checked.failure !== undefined) return { status: "failed", detail: checked.failure, workerExit: null };
    await publishPass(ctx, github, open.iid, { sha: checked.sha, snapshot: checked.snapshot, workerExit: null, adopted: true }, "push resumed worktree", `resumed worktree pushed ${branch} from PR head ${live.headSha} to worktree head ${checked.sha}`);
-   const comments = await github.listComments(repo, open.iid, token);
-   ciFixes = Math.max(ciFixes, ciFixState(recordedCiFixes(comments, botIdentity), checked.sha).used);
-   probeFixes = Math.max(probeFixes, ciFixState(recordedProbeFixes(comments, botIdentity), checked.sha).used);
+   await ledger.worktreePushed(checked.sha);
    continue;
   }
   if (!staleMerged) {
    // A head the merge desk sent back because no CI ran on it merges in any
    // base commit it lacks: the push is what starts CI (noCiStep).
    const noCi = journal.listCiAbsent(repo, nodeId).some((s) => s.head === live.headSha && s.step === "sent-back");
-   const verdict = await prepareWorktree(ctx, { at: "stale-base", limit: noCi || gateParkResume ? 0 : config.workers.maxBehindBase, budgetLeft: baseMerges < MAX_BASE_MERGES });
-   if (gateParkResume && verdict.kind === "budget-spent") throw new ParkSignal(baseConflictOutcome({ repo, pr: open.iid, base, passes: baseMerges }));
+   const verdict = await prepareWorktree(ctx, { at: "stale-base", limit: noCi || gateParkResume ? 0 : config.workers.maxBehindBase, budgetLeft: ledger.baseMerges.left > 0 });
+   if (gateParkResume && verdict.kind === "budget-spent") throw new ParkSignal(baseConflictOutcome({ repo, pr: open.iid, base, passes: ledger.baseMerges.used }));
    if (verdict.kind !== "within-limit") staleMerged = true;
    if (verdict.kind === "merge") {
     const failed = await mergeBaseIn(live.headSha, verdict.stale);
@@ -2035,12 +1815,9 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     if (checkedResume.failure !== undefined) return { status: "failed", detail: checkedResume.failure, workerExit: null };
    }
   }
-  let current = reviewAtHead(reviews, live.headSha);
-  if (current === undefined && reviewer !== null) {
-   current = await tryCarryReview(ctx, reviews, live);
-   if (current !== undefined) reviews = [...reviews, current];
-  }
-  const superseded = supersededNote(reviews, live.headSha);
+  let current = ledger.reviewAt(live.headSha);
+  if (current === undefined && reviewer !== null) current = await tryCarryReview(ctx, ledger, live);
+  const superseded = ledger.supersededAt(live.headSha);
   if (superseded !== null && notedSha !== live.headSha) {
    journal.recordEvent("reviewed", { nodeId, repo, detail: superseded });
    notedSha = live.headSha;
@@ -2052,7 +1829,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     journal.updateWorker(nodeId, ctx.map.repo, { phase: "awaiting-review" });
     throw new ParkSignal(gitlabReviewHoldOutcome({ repo, pr: open.iid }));
    }
-   const rounds = reviewRounds(reviews);
+   const { rounds } = ledger;
    if (rounds >= cap) {
     throw new ParkSignal(reviewCapHeadMovedOutcome({ repo, rounds, pr: open.iid }));
    }
@@ -2109,17 +1886,10 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
      `sage reviewed ${verdict.commitId.slice(0, 8)} but ${changeRequestLabel(repo, open.iid)}'s head is ${live.headSha.slice(0, 8)} — the head moved during review`,
     );
    }
-   const clean = reviews.filter((r) => gatingFindings(r) === 0 && r.sha !== verdict.commitId).at(-1);
+   const clean = ledger.reviews.filter((r) => gatingFindings(r) === 0 && r.sha !== verdict.commitId).at(-1);
    const added = clean === undefined ? null : await linesAddedSince(worktree, clean.sha, verdict.commitId, findingPaths(verdict.body));
    const settled = added === null ? 0 : settledMajors(verdict, added);
    const anchor = settled > 0 && clean !== undefined ? { round: clean.round, sha: clean.sha } : undefined;
-   fence("post review");
-   await github.postComment(
-    repo,
-    open.iid,
-    reviewComment(round, verdict, reviewSubstrate, { settled, anchor }),
-    token,
-   );
    current = {
     round,
     sha: verdict.commitId,
@@ -2130,7 +1900,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     substrate: reviewSubstrate,
     body: verdict.body,
    };
-   reviews = [...reviews, current];
+   await ledger.recordReview(current, reviewComment(round, verdict, reviewSubstrate, { settled, anchor }));
    journal.recordEvent("reviewed", {
     nodeId,
     repo,
@@ -2187,8 +1957,8 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
     if (probed === "again") continue;
     return probed;
    }
-   if (baseMerges >= MAX_BASE_MERGES) {
-    throw new ParkSignal(baseConflictOutcome({ repo, pr: open.iid, base, passes: baseMerges }));
+   if (ledger.baseMerges.left <= 0) {
+    throw new ParkSignal(baseConflictOutcome({ repo, pr: open.iid, base, passes: ledger.baseMerges.used }));
    }
    const failed = await mergeBaseIn(live.headSha);
    if (failed !== undefined) return failed;
@@ -2229,7 +1999,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
  }
 
  // The run-node awake hold covers this informational capture step too.
- const final = reviews[reviews.length - 1];
+ const final = ledger.reviews[ledger.reviews.length - 1];
  let labels: string[] = [];
  try { if (map.commands.views) labels = await github.issueLabels(repo, Number(nodeId), token); }
  catch (error) {
@@ -2265,7 +2035,7 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
  // ---- ready → awaiting merge ----
  fence("mark ready");
  const messages = await branchMessages(worktree, map.base);
- const body = refuseClosingKeyword(ctx, `the ready ${changeRequestNoun(repo)} description`, readyBody(ctx, final, reviewRounds(reviews), probe, defaultsFromMessages(messages ?? ""), ablationSection(await branchAblationReport(worktree, messages))));
+ const body = refuseClosingKeyword(ctx, `the ready ${changeRequestNoun(repo)} description`, readyBody(ctx, final, ledger.rounds, probe, defaultsFromMessages(messages ?? ""), ablationSection(await branchAblationReport(worktree, messages))));
  await github.updatePrBody(repo, open.iid, body, token);
  await github.markReady(repo, await github.getPr(repo, open.iid, token), token);
  journal.updateWorker(nodeId, ctx.map.repo, {
@@ -2286,12 +2056,10 @@ async function runImplementFlow(ctx: ImplementContext): Promise<ImplementOutcome
  };
 }
 
-/** Base merge passes one node gets before a still-conflicting branch parks. */
-const MAX_BASE_MERGES = 2;
 const workerGateBudgets = new WeakMap<ImplementContext, WorkerGateBudget>();
 
 class WorkerGateBudget {
- private prePrMergesSpent = 0;
+ private readonly prePrMerges = unrecordedBaseMerges();
 
  constructor(private readonly ctx: ImplementContext) {}
 
@@ -2300,12 +2068,12 @@ class WorkerGateBudget {
  }
 
  spendPrePrMerge(): void {
-  this.prePrMergesSpent += 1;
+  this.prePrMerges.spend();
  }
 
  async mergesLeft(spentByThisPass = 0): Promise<number> {
   const prNumber = this.prNumber;
-  if (prNumber === null) return MAX_BASE_MERGES - this.prePrMergesSpent;
+  if (prNumber === null) return this.prePrMerges.left();
   const ctx = this.ctx;
   return await mergesLeftOnPr(ctx, ctx.github ?? lanePort(ctx.config, ctx.map.repo), prNumber, await headSha(ctx.worktree)) - spentByThisPass;
  }
@@ -2332,14 +2100,27 @@ function workerGateBudget(ctx: ImplementContext): WorkerGateBudget {
  return budget;
 }
 
-const recordMachineMerge = (ctx: ImplementContext, github: ForgePort, prNumber: number) => async (sha: string, stale: StaleBase): Promise<void> => {
- ctx.journal.assertGeneration(ctx.node.ref.id, ctx.map.repo, ctx.generation, "record the base merge");
- await github.postComment(ctx.map.repo, prNumber, baseMergeMarker(sha, ctx.map.base, stale, "ranger"), ctx.token);
-};
+const recordMachineMerge = (ctx: ImplementContext, github: ForgePort, prNumber: number) => (sha: string, stale: StaleBase): Promise<void> =>
+ passPort(ctx, github, prNumber).post(passRecord({ kind: "base-merge", sha, base: ctx.map.base, stale, mergedBy: "ranger" }), "record the base merge");
 
 async function mergesLeftOnPr(ctx: ImplementContext, github: ForgePort, prNumber: number, head: string): Promise<number> {
  const comments = await github.listComments(ctx.map.repo, prNumber, ctx.token);
- return MAX_BASE_MERGES - await landedBaseMerges(ctx.worktree, recordedBaseMerges(comments, ctx.botIdentity), head);
+ return recordedPasses(comments, ctx.botIdentity).baseMergesLeft(head, landedIn(ctx.worktree));
+}
+
+const landedIn = (worktree: string): PassPort["landed"] => async (sha, head) =>
+ (await safeGit(["merge-base", "--is-ancestor", sha, head], { cwd: worktree, timeoutMs: 30_000 })).code === 0;
+
+function passPort(ctx: ImplementContext, github: ForgePort, prNumber: number): PassPort {
+ const { map, token } = ctx;
+ return {
+  comments: () => github.listComments(map.repo, prNumber, token),
+  post: async (body, action) => {
+   ctx.journal.assertGeneration(ctx.node.ref.id, map.repo, ctx.generation, action);
+   await github.postComment(map.repo, prNumber, body, token);
+  },
+  landed: landedIn(ctx.worktree),
+ };
 }
 
 interface BaseMergeInput {
@@ -2350,178 +2131,12 @@ interface BaseMergeInput {
  stale?: StaleBase;
 }
 
-/** The base is informational: any ref name the config accepts must still parse. */
-const BASE_MERGE_MARKER = /<!-- ranger:base-merge sha=([0-9a-f]{7,64})(?: base=[^\s>]*)? -->/;
-
-/**
- * A branch merged up for trailing its base (ranger issue #231): how far, and
- * the configured limit. `ciRed` is set when CI was red at the head: CI tests
- * the branch merged into its base, so any drift can be the cause, and the
- * limit does not apply.
- */
-export interface StaleBase {
- behind: number;
- limit: number;
- ciRed?: string;
-}
-
-/** Why a base merge pass ran, in the words the marker, the journal and the push detail share. */
-export function baseMergeWhy(base: string, stale?: StaleBase): string {
- if (stale === undefined) return `origin/${base} conflicted with the branch`;
- if (stale.ciRed !== undefined) return `CI was red (${stale.ciRed.slice(0, 200)}) and the branch was ${stale.behind} commit(s) behind origin/${base}`;
- return `the branch was ${stale.behind} commit(s) behind origin/${base} (limit ${stale.limit})`;
-}
-
-export function baseMergeMarker(sha: string, base: string, stale?: StaleBase, mergedBy = "a worker"): string {
- return `<!-- ranger:base-merge sha=${sha} base=${base} -->\n**Base merge** — ${baseMergeWhy(base, stale)}, so ${mergedBy} merged it in at \`${sha.slice(0, 8)}\`. The next sage round reviews the merged branch.`;
-}
-
-/** Base merge passes recorded on the PR by the MACHINE ACCOUNT (anyone else's markers are ignored). */
-export function recordedBaseMerges(comments: IssueComment[], botIdentity: string): { sha: string }[] {
- const out: { sha: string }[] = [];
- for (const c of comments) {
-  if (c.author !== botIdentity) continue;
-  const m = c.body.match(BASE_MERGE_MARKER);
-  if (m !== null) out.push({ sha: m[1] });
- }
- return out;
-}
-
-/**
- * CI fix passes one node gets before a red CI parks at the merge desk. A
- * dedicated budget, like the base merges', rather than a share of the review
- * rounds: a PR that used its rounds on sage findings would otherwise get no
- * CI fix at all. Each fix that lands grants the sage round reviewing it.
- */
-export const MAX_CI_FIXES = 2;
-
-const CI_FIX_MARKER = /<!-- ranger:ci-fix sha=([0-9a-f]{7,64}) red=([0-9a-f]{7,64}) -->/;
-
-/** One recorded CI fix pass: the red head it answered and the commit it made (`sha === red`: it changed nothing). */
-export interface CiFixRecord {
- sha: string;
- red: string;
-}
-
-export function ciFixMarker(r: CiFixRecord & { reason: string }): string {
- const what = r.sha === r.red
-  ? "and a worker found nothing in the branch to change. Ranger reruns the failed jobs once before it parks the node for the principal."
-  : `so a worker fixed it at \`${r.sha.slice(0, 8)}\`. The next sage round reviews the fix.`;
- return `<!-- ranger:ci-fix sha=${r.sha} red=${r.red} -->\n**CI fix pass** — CI was red at \`${r.red.slice(0, 8)}\` (${r.reason.slice(0, 300)}), ${what}`;
-}
-
-function recordedFixes(comments: IssueComment[], botIdentity: string, marker: RegExp): CiFixRecord[] {
- const out: CiFixRecord[] = [];
- for (const c of comments) {
-  if (c.author !== botIdentity) continue;
-  const m = c.body.match(marker);
-  if (m !== null) out.push({ sha: m[1], red: m[2] });
- }
- return out;
-}
-
-/** CI fix passes recorded on the PR by the MACHINE ACCOUNT (anyone else's markers are ignored). */
-export function recordedCiFixes(comments: IssueComment[], botIdentity: string): CiFixRecord[] {
- return recordedFixes(comments, botIdentity, CI_FIX_MARKER);
-}
-
-/**
- * Probe fix passes one node gets before probes that still fail on the
- * branch's own account park it. Its own budget, like the CI fixes': the
- * marker on the PR carries it across a run-node restart, and each fix that
- * lands grants the sage round reviewing it.
- */
-export const MAX_PROBE_FIXES = 1;
-
-const PROBE_FIX_MARKER = /<!-- ranger:probe-fix sha=([0-9a-f]{7,64}) red=([0-9a-f]{7,64}) -->/;
-
-export function probeFixMarker(r: CiFixRecord & { failed: string[] }): string {
- const what = r.sha === r.red
-  ? "and a worker found nothing in the branch to change. Ranger leaves it for the principal."
-  : `so a worker fixed it at \`${r.sha.slice(0, 8)}\`. The next sage round reviews the fix, and the probes run again.`;
- return `<!-- ranger:probe-fix sha=${r.sha} red=${r.red} -->\n**Probe fix pass** — probes failed at \`${r.red.slice(0, 8)}\` on this branch (${r.failed.filter((n) => PROBE_FILE.test(n)).join(", ")}), ${what}`;
-}
-
-/** Probe fix passes recorded on the PR by the MACHINE ACCOUNT (anyone else's markers are ignored). */
-export function recordedProbeFixes(comments: IssueComment[], botIdentity: string): CiFixRecord[] {
- return recordedFixes(comments, botIdentity, PROBE_FIX_MARKER);
-}
-
-/**
- * Finish passes one node gets: one. A marker, posted once the pass's
- * commits are pushed or it committed nothing, spends it across a run-node
- * restart; one whose fix landed grants the sage round reviewing it.
- */
-export const MAX_FINISH_FIXES = 1;
-
-const FINISH_FIX_MARKER = /<!-- ranger:finish-fix sha=([0-9a-f]{7,64}) red=([0-9a-f]{7,64}) -->/;
-
-export function finishFixMarker(r: CiFixRecord): string {
- const what = r.sha === r.red
-  ? "and the worker committed nothing. The findings left open are filed after the merge."
-  : `so a worker answered them at \`${r.sha.slice(0, 8)}\`. The next sage round reviews the fix.`;
- return `<!-- ranger:finish-fix sha=${r.sha} red=${r.red} -->\n**Finish pass** — the sage round at \`${r.red.slice(0, 8)}\` had no blocker or major but asked behavior, check or unclassified-impact changes, ${what}`;
-}
-
-/** Finish passes recorded on the PR by the MACHINE ACCOUNT (anyone else's markers are ignored). */
-export function recordedFinishFixes(comments: IssueComment[], botIdentity: string): CiFixRecord[] {
- return recordedFixes(comments, botIdentity, FINISH_FIX_MARKER);
-}
-
-/**
- * What the recorded CI (or probe) fix passes leave at `head`. `used` counts the fixes
- * that moved the branch off a red head; a marker whose red head is still the
- * head was never pushed (a crash between the two) and counts for nothing.
- * `foundNothing`: a pass already ran at this head and changed nothing, so no
- * other one runs there.
- */
-export function ciFixState(fixes: CiFixRecord[], head: string): { used: number; foundNothing: boolean } {
- return {
-  used: new Set(fixes.filter((f) => f.sha !== f.red && f.red !== head).map((f) => f.red)).size,
-  foundNothing: fixes.some((f) => f.sha === f.red && f.red === head),
- };
-}
-
 /**
  * A red CI a worker may fix: a run concluded `failure`. A cancelled,
  * timed-out or unnamed red is no code's fault, and stays the principal's.
  */
 export function workerFixableCi(ci: CiVerdict): ci is Extract<CiVerdict, { state: "red" | "pending" }> & { failed: CiFailedRun[] } {
  return ci.state === "red" && (ci.failed ?? []).some((f) => f.conclusion === "failure" && f.advisory !== true);
-}
-
-const CI_RERUN_MARKER = /<!-- ranger:ci-rerun sha=([0-9a-f]{7,64}) -->/;
-
-/**
- * The record of the one automatic rerun of a red head's failed jobs (node
- * #521). The merge desk asks for that rerun and writes this to the change
- * request in the same pass, so the same head never buys a second one: a red
- * again there parks for the principal.
- */
-export function ciRerunMarker(r: { sha: string; jobs: string[] }): string {
- const what = (r.jobs.length === 0 ? "the failed jobs" : r.jobs.join(", ")).slice(0, 300);
- return `<!-- ranger:ci-rerun sha=${r.sha} -->\n**CI rerun** — a CI fix pass at \`${r.sha.slice(0, 8)}\` found nothing in the branch to change, so ranger asked the CI to rerun the failed job(s) (${what}) once. A red again at this head is the principal's.`;
-}
-
-/** CI reruns recorded on the change request by the MACHINE ACCOUNT, by the head each one answered. */
-export function recordedCiReruns(comments: IssueComment[], botIdentity: string): { sha: string }[] {
- const out: { sha: string }[] = [];
- for (const c of comments) {
-  if (c.author !== botIdentity) continue;
-  const m = CI_RERUN_MARKER.exec(c.body);
-  if (m !== null) out.push({ sha: m[1] });
- }
- return out;
-}
-
-/** How many recorded base merges landed: their merge commit is in the PR's head. */
-async function landedBaseMerges(worktree: string, merges: { sha: string }[], head: string): Promise<number> {
- let landed = 0;
- for (const { sha } of new Map(merges.map((m) => [m.sha, m])).values()) {
-  const inside = await safeGit(["merge-base", "--is-ancestor", sha, head], { cwd: worktree, timeoutMs: 30_000 });
-  if (inside.code === 0) landed += 1;
- }
- return landed;
 }
 
 /** Push a pass's commits through the vetted push, record them, and wait for GitHub to show the head. */
@@ -2640,7 +2255,7 @@ async function staleBaseVerdict(ctx: ImplementContext, limit: number, budgetLeft
  journal.recordEvent("reviewed", {
   nodeId: ctx.node.ref.id,
   repo: ctx.map.repo,
-  detail: `${branch} is ${behind} commit(s) behind origin/${base} (limit ${limit}), but the node has used its ${MAX_BASE_MERGES} base merge pass(es): no stale-base merge runs`,
+  detail: `${branch} is ${behind} commit(s) behind origin/${base} (limit ${limit}), but the node has used its ${PASS_LIMITS.baseMerge} base merge pass(es): no stale-base merge runs`,
  });
  return { kind: "budget-spent" };
 }
@@ -2653,7 +2268,7 @@ async function mergeBaseBeforeTests(ctx: ImplementContext, budgetLeft: boolean):
  const nodeId = ctx.node.ref.id;
  const dirty = await dirtyFiles(worktree);
  if (dirty.length > 0 || !budgetLeft) {
-  const why = dirty.length > 0 ? `the worktree has uncommitted changes (${firstDirtyFiles(dirty)})` : `the node has used its ${MAX_BASE_MERGES} base merge pass(es)`;
+  const why = dirty.length > 0 ? `the worktree has uncommitted changes (${firstDirtyFiles(dirty)})` : `the node has used its ${PASS_LIMITS.baseMerge} base merge pass(es)`;
   journal.recordEvent("worktree-prepared", { nodeId, repo: map.repo, detail: `${branch} is ${behind} commit(s) behind origin/${map.base}, but ${why}: it is not moved before the tests`.slice(0, 400) });
   return {};
  }
@@ -3582,14 +3197,12 @@ async function closeAfterMerge(
    `${changeRequestLabel(repo, pr.iid)} merged, but no successful ${ciRunNoun(repo)} on its head ${pr.headSha.slice(0, 8)} — nothing for the close to cite`,
   );
  }
- const reviews = recordedReviews(await github.listComments(repo, pr.iid, token), botIdentity);
+ const passes = recordedPasses(await github.listComments(repo, pr.iid, token), botIdentity);
+ const { reviews } = passes;
  const final = reviews[reviews.length - 1];
-
- const probe = recordedProbes(await github.listComments(repo, pr.iid, token), botIdentity).find(
-  (p) => p.sha === pr.headSha && p.passed,
- );
+ const probe = passes.passingProbeAt(pr.headSha);
  const filings = await scribeAfterMerge(ctx, pr, final, reviews);
- const resolution = closeResolution(ctx, pr, final, reviewRounds(reviews), success, probe, filings);
+ const resolution = closeResolution(ctx, pr, final, passes.rounds, success, probe, filings);
  const resolutionFile = join(tmpdir(), `ranger-close-${fileStemFor(repo, nodeId)}.md`);
  writeFileSync(resolutionFile, resolution, "utf8");
 
@@ -3717,7 +3330,7 @@ export function reviewComment(
    ? `**Suspicious:** round ${round} is past ${SUSPICIOUS_REVIEW_ROUND}; the review is not converging.`
    : "",
  ].filter(Boolean);
- const head = `${reviewMarker(round, { ...verdict, settled }, substrate)}\n**Sage review — round ${round}** (offline, machine evidence; not a human sign-off)\n\n${notes.map((n) => `${n}\n\n`).join("")}`;
+ const head = `${passRecord({ kind: "review", round, sha: verdict.commitId, blockers: verdict.blockers, majors: verdict.majors, nits: verdict.nits, settled, substrate })}\n**Sage review — round ${round}** (offline, machine evidence; not a human sign-off)\n\n${notes.map((n) => `${n}\n\n`).join("")}`;
  const room = COMMENT_BUDGET - head.length;
  const body =
   verdict.body.length <= room

@@ -11,28 +11,17 @@ import type { ChangeRequest } from "../src/forge.ts";
 import type { CheckRun } from "../src/github.ts";
 import type { FrontierEntry } from "../src/graph.ts";
 import {
- ciFixMarker,
  checkpointArtifacts,
- ciFixState,
- gatingFindings,
  implementBranchFor,
- MAX_PROBE_FIXES,
  MAX_RULING_CHARS,
  MAX_RULINGS,
  principalRulings,
- probeFixMarker,
- recordedCiFixes,
- recordedProbeFixes,
- recordedReviews,
  resolvePhase,
- reviewAtHead,
- reviewMarker,
- supersededAtHead,
  findingPaths,
  settledMajors,
- supersededNote,
  workerFixableCi,
 } from "../src/implement.ts";
+import { baseMergeMarker, probeMarker, recordedProbes } from "./pass-markers.ts";
 import { FencedError, openJournal } from "../src/journal.ts";
 import { parseFailedProbes, parseFailedSteps, probeFailureSummary, probesFailedOutcome } from "../src/outcomes.ts";
 import { evaluateMergeGate } from "../src/merge-gate.ts";
@@ -237,63 +226,7 @@ describe("closing keywords (#588 fail-open path, node #128 per forge)", () => {
  });
 });
 
-describe("review markers (F2 resume record)", () => {
- const verdict = { verdict: "approved", summary: "", commitId: SHA, blockers: 1, majors: 2, nits: 3, body: "" };
- test("carried markers retain the round, source and substrate; later comments win a tied round", () => {
-  const next = "b".repeat(40);
-  const clean = { ...verdict, blockers: 0, majors: 0 };
-  const marker = reviewMarker(2, { ...clean, commitId: next }, "codex", SHA);
-  expect(marker).toBe(`<!-- ranger:review round=2 sha=${next} blockers=0 majors=0 nits=3 carried=${SHA} substrate=codex -->`);
-  const reviews = recordedReviews([
-   { id: 1, author: "ivy-bot", body: reviewMarker(2, clean) },
-   { id: 2, author: "mallory", body: marker },
-   { id: 3, author: "ivy-bot", body: `${marker}\noriginal nits` },
-   { id: 4, author: "ivy-bot", body: reviewMarker(2, { ...clean, commitId: next, nits: 1 }, undefined, SHA) },
-  ], "ivy-bot");
-  expect(reviews).toHaveLength(3);
-  expect(reviews[1]).toMatchObject({ round: 2, sha: next, carried: SHA, substrate: "codex", body: "original nits" });
-  expect(reviews.at(-1)).toMatchObject({ round: 2, sha: next, carried: SHA, nits: 1 });
-  expect(reviewAtHead(reviews, next)).toBe(reviews.at(-1));
- });
- test("reads back the bot's markers and ignores anyone else's (no forged clean verdict)", () => {
-  const forged = reviewMarker(2, { ...verdict, blockers: 0 });
-  const recorded = recordedReviews(
-   [
-    { id: 1, author: "ivy-bot", body: `${reviewMarker(1, verdict)}\nround one text` },
-    { id: 2, author: "mallory", body: forged },
-   ],
-   "ivy-bot",
-  );
-  expect(recorded).toEqual([
-   { round: 1, sha: SHA, blockers: 1, majors: 2, nits: 3, body: "round one text" },
-  ]);
- });
- test.each([
-  `substrate=codex carried=${SHA}`,
-  `future=value carried=${SHA} substrate=codex`,
-  `substrate=codex future=value carried=${SHA}`,
- ])("reads optional fields in any order and ignores unknown fields: %s", fields => {
-  const marker = reviewMarker(2, verdict).replace(" -->", ` ${fields} -->`);
-  expect(recordedReviews([{ id: 1, author: "ivy-bot", body: `${marker}\nreview text` }], "ivy-bot")).toEqual([
-   { round: 2, sha: SHA, blockers: 1, majors: 2, nits: 3, substrate: "codex", carried: SHA, body: "review text" },
-  ]);
- });
- test("ranger#357: a settled count round-trips and takes those majors off the gate", () => {
-  const marker = reviewMarker(2, { ...verdict, settled: 2 });
-  expect(marker).toContain(" settled=2 ");
-  const [review] = recordedReviews([{ id: 1, author: "ivy-bot", body: `${marker}\nreview text` }], "ivy-bot");
-  expect(review).toMatchObject({ majors: 2, settled: 2 });
-  expect(gatingFindings(review)).toBe(1);
-  expect(reviewMarker(2, { ...verdict, settled: 0 })).not.toContain("settled");
- });
- test.each(["settled=x", "settled=3"])("ignores a malformed or over-count settled field: %s", fields => {
-  const marker = reviewMarker(2, verdict).replace(" -->", ` ${fields} -->`);
-  expect(recordedReviews([{ id: 1, author: "ivy-bot", body: marker }], "ivy-bot")).toEqual([]);
- });
- test.each(["carried=not-a-sha", "carried=abc", "substrate=bad/value"])("ignores malformed known fields: %s", fields => {
-  const marker = reviewMarker(2, verdict).replace(" -->", ` ${fields} -->`);
-  expect(recordedReviews([{ id: 1, author: "ivy-bot", body: marker }], "ivy-bot")).toEqual([]);
- });
+describe("where a resume picks up (F2)", () => {
  test("phase resolves from the PR: none → implement, open → review, merged → close, closed → pr-closed", () => {
   expect(resolvePhase(null)).toBe("implement");
   expect(resolvePhase(pr())).toBe("review");
@@ -317,68 +250,6 @@ describe("review markers (F2 resume record)", () => {
   ];
   expect(checkpointArtifacts({ probes }, "acme/widgets", "main")).toEqual(["test/a.test.ts", "docs/b.md", "c.md"]);
   expect(checkpointArtifacts({}, "acme/widgets", "main")).toEqual([]);
- });
-});
-
-describe("node #106 — newest-same-head-review-wins: the newest review at a head is the one that stands", () => {
- const at = (round: number, sha: string, majors: number, author = "ivy-bot") => ({
-  id: round,
-  author,
-  body: `${reviewMarker(round, { commitId: sha, blockers: 0, majors, nits: 0 })}\nround ${round}`,
- });
- test("rounds 12 (1 major) and 13 (clean) on one head: round 13 stands, in either comment order", () => {
-  for (const comments of [[at(12, SHA, 1), at(13, SHA, 0)], [at(13, SHA, 0), at(12, SHA, 1)]]) {
-   expect(reviewAtHead(recordedReviews(comments, "ivy-bot"), SHA)).toMatchObject({ round: 13, majors: 0 });
-  }
- });
- test("a genuine major in the newest review at the head still stands (the gate holds)", () => {
-  const current = reviewAtHead(recordedReviews([at(12, SHA, 0), at(13, SHA, 1)], "ivy-bot"), SHA);
-  expect(current).toMatchObject({ round: 13, majors: 1 });
- });
- test("the accepted risk: a real major the newer clean round missed no longer gates, and is named as superseded", () => {
-  // The marker cannot tell an errored lens from a real finding, so a reviewer
-  // that misses in round 13 a major it found in round 12 clears the head.
-  // supersededNote names what was set aside, for the journal and the cards.
-  const reviews = recordedReviews([at(12, SHA, 1), at(13, SHA, 0)], "ivy-bot");
-  expect(reviewAtHead(reviews, SHA)).toMatchObject({ round: 13, majors: 0 });
-  expect(supersededAtHead(reviews, SHA).map((r) => r.round)).toEqual([12]);
-  expect(supersededNote(reviews, SHA)).toBe(
-   `sage round 12 (0 blocker(s), 1 major(s)) at ${SHA.slice(0, 8)} superseded by the clean round 13 at the same head (no code change between them)`,
-  );
- });
- test("nothing is named superseded when the standing round gates, no older round gated, or the major was on another head", () => {
-  for (const comments of [[at(12, SHA, 1), at(13, SHA, 1)], [at(12, SHA, 0), at(13, SHA, 0)], [at(12, OTHER, 1), at(13, SHA, 0)], [at(13, SHA, 0)]]) {
-   const reviews = recordedReviews(comments, "ivy-bot");
-   expect(supersededAtHead(reviews, SHA)).toEqual([]);
-   expect(supersededNote(reviews, SHA)).toBeNull();
-  }
- });
- test("a marker quoted inside a machine-account comment's text never reads as a round", () => {
-  const quoted = { id: 99, author: "ivy-bot", body: `**Sage review**\n> ${at(14, SHA, 0).body}` };
-  const current = reviewAtHead(recordedReviews([at(12, SHA, 1), quoted], "ivy-bot"), SHA);
-  expect(current).toMatchObject({ round: 12, majors: 1 });
- });
- test("a clean newer round posted by anyone but the machine account never clears the head", () => {
-  const current = reviewAtHead(recordedReviews([at(12, SHA, 1), at(13, SHA, 0, "mallory")], "ivy-bot"), SHA);
-  expect(current).toMatchObject({ round: 12, majors: 1 });
- });
- test("unsorted input: the highest round at the head stands, whatever the array order", () => {
-  const reviews = [{ round: 13, sha: SHA }, { round: 11, sha: SHA }, { round: 12, sha: SHA }, { round: 14, sha: OTHER }];
-  expect(reviewAtHead(reviews, SHA)).toMatchObject({ round: 13 });
-  // A tied round falls to the later one in the input.
-  const tied = [{ round: 5, sha: SHA, tag: "first" }, { round: 5, sha: SHA, tag: "second" }];
-  expect(reviewAtHead(tied, SHA)?.tag).toBe("second");
- });
- test("selection by head is unchanged: another head's newer round never stands here", () => {
-  const reviews = recordedReviews([at(1, OTHER, 1), at(2, SHA, 0), at(3, OTHER, 0)], "ivy-bot");
-  expect(reviewAtHead(reviews, SHA)).toMatchObject({ round: 2 });
-  expect(reviewAtHead(reviews, OTHER)).toMatchObject({ round: 3 });
-  expect(reviewAtHead(reviews, "c".repeat(40))).toBeUndefined();
- });
- test("history stays intact: every round is still recorded with its own findings", () => {
-  const reviews = recordedReviews([at(12, SHA, 1), at(13, SHA, 0)], "ivy-bot");
-  reviewAtHead(reviews, SHA);
-  expect(reviews.map((r) => [r.round, r.majors, r.body])).toEqual([[12, 1, "round 12"], [13, 0, "round 13"]]);
  });
 });
 
@@ -559,7 +430,7 @@ describe("probe tier (#23 follow-up)", () => {
   expect(() => probeCommandFor("x {node}", '1"; rm -rf ~')).toThrow();
  });
  test("summary parsing and forged probe markers", async () => {
-  const { parseProbeSummary, probeMarker, recordedProbes } = await import("../src/implement.ts");
+  const { parseProbeSummary } = await import("../src/implement.ts");
   expect(parseProbeSummary("probe selection: semantic\nreason: x\nselected: 4\n")).toEqual({ selected: "4", mode: "semantic" });
   expect(parseProbeSummary("No browser probes selected")).toEqual({ selected: "?", mode: "unknown" });
   const pass = probeMarker({ sha: SHA, passed: true, selected: "4", mode: "semantic" });
@@ -568,7 +439,6 @@ describe("probe tier (#23 follow-up)", () => {
   ]);
  });
  test("O11: a carried marker names the probed head and reads back", async () => {
-  const { probeMarker, recordedProbes } = await import("../src/implement.ts");
   const carried = { sha: SHA, passed: true, selected: "0", mode: "none", carried: OTHER };
   expect(probeMarker(carried)).toContain(`carried=${OTHER} -->`);
   expect(recordedProbes([{ id: 1, author: "ivy-bot", body: probeMarker(carried) }], "ivy-bot")).toEqual([carried]);
@@ -895,7 +765,6 @@ describe("principal rulings on the PR bind the fix pass (ranger issue #230)", ()
 describe("a branch far behind its base is merged up (ranger issue #231)", () => {
  test("the base merge prompt and marker name how far behind, not a conflict", async () => {
   const { assembleImplementPrompt } = await import("../src/prompt.ts");
-  const { baseMergeMarker } = await import("../src/implement.ts");
   const prompt = assembleImplementPrompt({
    repo: "acme/widgets",
    node: { id: "9", title: "t", body: "b", kind: "task", autonomy: "auto", url: "u" },
@@ -918,8 +787,6 @@ describe("a branch far behind its base is merged up (ranger issue #231)", () => 
 });
 
 describe("CI fix passes (soma #795/#796)", () => {
- const RED = "c".repeat(40);
- const FIX = "d".repeat(40);
  test("only a run concluded failure is a worker's to fix", () => {
   const red = (conclusion: string) => githubCiVerdict("acme/widgets", [...GREEN, { id: 4, name: "lint", status: "completed", conclusion }]);
   expect(red("failure")).toMatchObject({ state: "red", failed: [{ id: 4, name: "lint", conclusion: "failure" }] });
@@ -931,27 +798,6 @@ describe("CI fix passes (soma #795/#796)", () => {
   const mixed = githubCiVerdict("acme/widgets", [...GREEN, { id: 4, name: "lint", status: "completed", conclusion: "failure" }, { id: 5, name: "codecov", status: "completed", conclusion: "failure" }], { advisoryChecks: ["codecov"] });
   expect(workerFixableCi(mixed)).toBe(true);
   expect(workerFixableCi({ state: "red", reason: "pipeline 30 is failed" })).toBe(false); // no named runs (GitLab)
- });
- test("markers are read from the machine account only, and count fixes that moved the head off a red one", () => {
-  const marker = (sha: string, red: string, author = "ivy-bot") => ({ id: 1, author, body: ciFixMarker({ sha, red, reason: "CI failed: lint=failure" }) });
-  const fixes = recordedCiFixes([marker(FIX, RED), marker(SHA, SHA, "drive-by")], "ivy-bot");
-  expect(fixes).toEqual([{ sha: FIX, red: RED }]);
-  expect(ciFixState(fixes, FIX)).toEqual({ used: 1, foundNothing: false });
-  // A fix whose red head is still the head was never pushed: it counts for nothing.
-  expect(ciFixState(fixes, RED)).toEqual({ used: 0, foundNothing: false });
-  expect(ciFixState([...fixes, { sha: FIX, red: FIX }], FIX)).toEqual({ used: 1, foundNothing: true });
-  expect(marker(FIX, FIX).body).toContain("found nothing in the branch to change");
- });
- test("probe fix markers are their own budget: CI fix markers do not count against it, nor it against them", () => {
-  const probeFix = (sha: string, red: string, author = "ivy-bot") => ({ id: 2, author, body: probeFixMarker({ sha, red, failed: ["probe-hud.mjs"] }) });
-  const ciFix = { id: 1, author: "ivy-bot", body: ciFixMarker({ sha: FIX, red: RED, reason: "CI failed: lint=failure" }) };
-  const comments = [ciFix, probeFix(FIX, RED), probeFix(SHA, SHA, "drive-by")];
-  expect(recordedProbeFixes(comments, "ivy-bot")).toEqual([{ sha: FIX, red: RED }]);
-  expect(recordedCiFixes(comments, "ivy-bot")).toEqual([{ sha: FIX, red: RED }]);
-  expect(recordedProbeFixes([ciFix], "ivy-bot")).toEqual([]);
-  expect(ciFixState(recordedProbeFixes(comments, "ivy-bot"), FIX).used).toBeGreaterThanOrEqual(MAX_PROBE_FIXES);
-  expect(probeFix(FIX, RED).body).toContain("probes failed at `cccccccc` on this branch (probe-hud.mjs)");
-  expect(probeFix(FIX, FIX).body).toContain("found nothing in the branch to change");
  });
 });
 

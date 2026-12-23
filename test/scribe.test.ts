@@ -6,7 +6,8 @@ import { loadConfig } from "../src/config.ts";
 import * as exec from "../src/exec.ts";
 import { runCmd } from "../src/exec.ts";
 import { GraphAddUnattached, graphAdd, graphLink, GraphWriteError, type AddSpec } from "../src/graph-write.ts";
-import { closeResolution, scribeAfterMerge, scribeIscLine, type ImplementContext, type RecordedReview } from "../src/implement.ts";
+import { closeResolution, scribeAfterMerge, scribeIscLine, type ImplementContext } from "../src/implement.ts";
+import type { RecordedReview } from "../src/pass-ledger.ts";
 import { FencedError, Journal } from "../src/journal.ts";
 import {
  assertFilable,

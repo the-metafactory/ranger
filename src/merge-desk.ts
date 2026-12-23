@@ -13,20 +13,11 @@ import { redactViewsReason, viewsCard, viewsCardMessage, viewsDirectory } from "
 import { NEEDS_EYE_LABEL } from "./labels.ts";
 import {
  probePassText,
- ciFixState,
- ciRerunMarker,
- gatingFindings,
- MAX_CI_FIXES,
- recordedCiFixes,
- recordedCiReruns,
- recordedProbes,
- recordedReviews,
- reviewAtHead,
  reviewComment,
  reviewedRoundDetail,
- supersededNote,
  workerFixableCi,
 } from "./implement.ts";
+import { gatingFindings, passRecord, recordedPasses, type RecordedProbe, type RecordedReview } from "./pass-ledger.ts";
 import type { Journal, WorkerRow, WorkerPatch } from "./journal.ts";
 import { evaluateMergeGate, type MergeGateInput, type MergeGateResult } from "./merge-gate.ts";
 import type { IssueComment, ChangeRequest, CiFailedRun, CiVerdict, ForgePort, MergeOutcome, RebaseOutcome } from "./forge.ts";
@@ -69,7 +60,7 @@ import { parseVerdictBlock, ReviewError } from "./review.ts";
  * base that broke the check each PR added). The row, awaiting merge or
  * CI-only parked, goes back to run-node like any send-back: it merges the
  * base in if the base moved, else a CI fix pass reads the failed logs. The
- * node gets MAX_CI_FIXES of them. A pass at this head that found nothing to
+ * node gets PASS_LIMITS.ciFix of them. A pass at this head that found nothing to
  * change buys the head one rerun of its failed jobs (node #521), recorded on
  * the change request before the desk parks; a red again at that head parks on
  * CI as before, where a rerun that turns CI green still moves the row on.
@@ -121,8 +112,6 @@ export interface MergeDeskResult {
  errors: string[];
 }
 
-type Review = ReturnType<typeof recordedReviews>[number];
-type Probe = ReturnType<typeof recordedProbes>[number];
 /** One recorded rebase pass (`journal.recordRebase`). */
 type RebaseRecord = ReturnType<Journal["listRebases"]>[number];
 
@@ -160,13 +149,13 @@ function headEvidence(
  comments: IssueComment[],
  headSha: string,
  botIdentity: string,
-): { last?: Review; probe?: Probe; superseded: string | null; latestSha: string | null } {
- const reviews = recordedReviews(comments, botIdentity);
+): { last?: RecordedReview; probe?: RecordedProbe; superseded: string | null; latestSha: string | null } {
+ const passes = recordedPasses(comments, botIdentity);
  return {
-  last: reviewAtHead(reviews, headSha),
-  probe: recordedProbes(comments, botIdentity).find((p) => p.sha === headSha && p.passed),
-  superseded: supersededNote(reviews, headSha),
-  latestSha: reviews.at(-1)?.sha ?? null,
+  last: passes.reviewAt(headSha),
+  probe: passes.passingProbeAt(headSha),
+  superseded: passes.supersededAt(headSha),
+  latestSha: passes.reviews.at(-1)?.sha ?? null,
  };
 }
 
@@ -237,7 +226,7 @@ function sendBackReason(
  repo: string,
  pr: ChangeRequest,
  base: string,
- evidence: { last: Review | undefined; missingProbes: boolean; rebased: { from: string; seen: boolean } | null },
+ evidence: { last: RecordedReview | undefined; missingProbes: boolean; rebased: { from: string; seen: boolean } | null },
 ): string | null {
  const { last, missingProbes, rebased } = evidence;
  const head = pr.headSha.slice(0, 8);
@@ -260,7 +249,7 @@ function advisoryLine(advisory: readonly string[] | undefined): string[] {
   : [`Advisory check run(s) did not pass: ${advisory.join(", ")}; they do not gate the merge.`];
 }
 
-function gateInput(map: RangerMapConfig, pr: ChangeRequest, ci: CiVerdict, last?: Review, probe?: Probe): MergeGateInput {
+function gateInput(map: RangerMapConfig, pr: ChangeRequest, ci: CiVerdict, last?: RecordedReview, probe?: RecordedProbe): MergeGateInput {
  return {
   pr,
   ci,
@@ -330,7 +319,7 @@ export async function recordOperatorReview(args: {
  if (verdict.commitId !== pr.headSha) {
   return { refused: `sage read ${verdict.commitId.slice(0, 8)}, but ${cr}'s live head is ${pr.headSha.slice(0, 8)}` };
  }
- const round = (recordedReviews(await github.listComments(map.repo, prNumber, token), args.botIdentity).at(-1)?.round ?? 0) + 1;
+ const round = recordedPasses(await github.listComments(map.repo, prNumber, token), args.botIdentity).rounds + 1;
  await github.postComment(map.repo, prNumber, reviewComment(round, verdict), token);
  journal.recordEvent("reviewed", {
   nodeId,
@@ -554,7 +543,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
  ): Promise<"requested" | "already" | "unavailable"> {
   const head = pr.headSha;
   const cr = changeRequestLabel(repo, pr.iid);
-  if (recordedCiReruns(comments, botIdentity).some((r) => r.sha === head)) return "already";
+  if (recordedPasses(comments, botIdentity).ciReruns.some((r) => r.sha === head)) return "already";
   if (github.rerunFailedJobs === undefined) return "unavailable";
   const failed = ci.failed.filter((run) => run.conclusion === "failure" && run.advisory !== true);
   if (failed.length === 0) return "unavailable";
@@ -570,7 +559,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
    return "unavailable";
   }
   try {
-   await github.postComment(repo, pr.iid, ciRerunMarker({ sha: head, jobs: failed.map((run) => run.name) }), token);
+   await github.postComment(repo, pr.iid, passRecord({ kind: "ci-rerun", sha: head, jobs: failed.map((run) => run.name) }), token);
   } catch (error) {
    result.errors.push(`#${row.nodeId}: reran ${jobs} job(s) at ${head.slice(0, 8)}, but the rerun record on ${cr} did not post (${redactViewsReason(String(error), process.env).slice(-200)}) — a second rerun may be asked for next tick`);
   }
@@ -747,7 +736,7 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   row: WorkerRow,
   pr: ChangeRequest,
   title: string,
-  at: { reason: string | null; ciPark: boolean; last: Review | undefined; probe: Probe | undefined },
+  at: { reason: string | null; ciPark: boolean; last: RecordedReview | undefined; probe: RecordedProbe | undefined },
  ): Promise<{ why: string | null; ci?: CiVerdict; noCi: boolean }> {
   if (at.reason !== null || at.ciPark) return { why: at.reason, noCi: false };
   const ci = await github.ciVerdictFor(repo, pr.headSha, token, "merge", map.advisoryChecks);
@@ -881,8 +870,8 @@ export async function runMergeDesk(ctx: MergeDeskContext): Promise<MergeDeskResu
   // passes left and none already found nothing at this head; else it parks
   // on CI (a CI-only park stays parked, quietly).
   if (gate.status === "fail" && gate.check === "ci-green" && workerFixableCi(verdict) && ctx.spawn !== undefined) {
-   const { used, foundNothing } = ciFixState(recordedCiFixes(comments, botIdentity), pr.headSha);
-   if (!foundNothing && used < MAX_CI_FIXES) {
+   const { used, left, foundNothing } = recordedPasses(comments, botIdentity).ciFixAt(pr.headSha);
+   if (!foundNothing && left > 0) {
     await sendBack(row, `CI is red at ${pr.headSha.slice(0, 8)} (${gate.reason})`, title);
     return;
    }
