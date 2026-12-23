@@ -42,6 +42,11 @@
       "count": 16
     }
   },
+  "src/bun-failures.ts": {
+    "ranger/no-silent-catch": {
+      "count": 1
+    }
+  },
   "src/candidates.ts": {
     "ranger/no-comments": {
       "count": 7
@@ -340,19 +345,13 @@
   },
   "src/implement.ts": {
     "@typescript-eslint/no-confusing-void-expression": {
-      "count": 7
+      "count": 6
     },
     "@typescript-eslint/no-non-null-assertion": {
       "count": 8
     },
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 2
-    },
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unsafe-return": {
-      "count": 1
     },
     "@typescript-eslint/non-nullable-type-assertion-style": {
       "count": 3
@@ -364,10 +363,10 @@
       "count": 2
     },
     "ranger/no-comments": {
-      "count": 252
+      "count": 194
     },
     "ranger/no-silent-catch": {
-      "count": 5
+      "count": 3
     }
   },
   "src/intake.ts": {
@@ -1019,6 +1018,11 @@
       "count": 9
     }
   },
+  "src/test-verdict.ts": {
+    "ranger/no-silent-catch": {
+      "count": 1
+    }
+  },
   "src/token-gate.ts": {
     "@typescript-eslint/no-unnecessary-template-expression": {
       "count": 1
@@ -1426,7 +1430,7 @@
       "count": 6
     },
     "ranger/no-comments": {
-      "count": 203
+      "count": 199
     }
   },
   "test/implement-rig.ts": {

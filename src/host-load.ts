@@ -57,3 +57,31 @@ export function hostBusy(read: HostLoad = realHostLoad, busyLoad?: number): stri
  const host = read();
  return isQuiet(host, busyLoad) ? null : `the host is busy (${describeLoad(host, busyLoad)})`;
 }
+
+export interface HostGate {
+ read: HostLoad;
+ busyLoad?: number;
+ pollMs: number;
+ maxMs: number;
+ note: (detail: string) => void;
+}
+
+export function busyHostNow(gate: HostGate): HostLoadReading | null {
+ const host = gate.read();
+ return isQuiet(host, gate.busyLoad) ? null : host;
+}
+
+export async function awaitQuietHost(gate: HostGate, run: string): Promise<HostLoadReading> {
+ const { read, busyLoad, pollMs, maxMs, note } = gate;
+ let host = read();
+ if (isQuiet(host, busyLoad)) return host;
+ const started = Date.now();
+ note(`${run} waits for the host: ${describeLoad(host, busyLoad)}`);
+ while (!isQuiet(host, busyLoad) && Date.now() - started < maxMs) {
+  await new Promise((r) => setTimeout(r, pollMs));
+  host = read();
+ }
+ const waited = Math.round((Date.now() - started) / 1000);
+ note(`${run} starts ${isQuiet(host, busyLoad) ? "" : "on a busy host "}after ${waited}s: ${describeLoad(host, busyLoad)}`);
+ return host;
+}
