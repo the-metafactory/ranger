@@ -12,7 +12,7 @@ import type { DurablePublisher } from "./bus-outbox.ts";
 import { busRuntimeStartArgs, type BusSigner } from "./bus-runtime.ts";
 import { Sha256Schema, type RemoteTestJob } from "./contract.ts";
 import { bindsNatsAccount, readNatsCredentials, writeNatsCredentialsSnapshot, type NatsCredentials } from "./nats-credentials.ts";
-import { readPrivateJson, reserve, saveJob } from "./private-io.ts";
+import { readPrivateJson, readPrivateSecretJson, reserve, saveJob } from "./private-io.ts";
 import { selectSshJob, stageCommittedSource, statusSshRemoteTest, validateSshConfig, type SshConfig, type SshOptions, type SshOutcome, type SshStageOutcome } from "./ssh-client.ts";
 
 const SOURCE_FIELDS = ["commitDigest", "treeDigest", "bundleDigest"] as const;
@@ -108,7 +108,7 @@ async function loadConfigs(path: string): Promise<{ bus: BusConfig; ssh: SshConf
 
 async function loadSigner(path: string, bus: BusConfig): Promise<BusSigner> {
  let parsed: z.infer<typeof SignerFileSchema>;
- try { parsed = SignerFileSchema.parse(await readPrivateJson(path)); }
+ try { parsed = SignerFileSchema.parse(await readPrivateSecretJson(path, "Signer file")); }
  catch { throw new BusProducerRefusal("signer", "Signer file is missing, unsafe or invalid"); }
  if (!bus.issuers.some(entry => entry.issuer === parsed.issuer)) throw new BusProducerRefusal("unauthorized", "Signer is not a configured issuer");
  return { issuer: parsed.issuer, seed: Buffer.from(parsed.seed, "base64") };

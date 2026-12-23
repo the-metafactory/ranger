@@ -227,8 +227,10 @@ describe("opt-in bus producer", () => {
    await writeFile(path("signer.json"), JSON.stringify({ version: 1, issuer, seed: "short" }), { mode: 0o600 });
    await refusal(runBusCommand(options(), injected), "signer");
    await writeJson("signer.json", { version: 1, issuer, seed: key.seed });
-   await chmod(path("signer.json"), 0o666);
-   await refusal(runBusCommand(options(), injected), "signer");
+   for (const mode of [0o666, 0o644]) {
+    await chmod(path("signer.json"), mode);
+    await refusal(runBusCommand(options(), injected), "signer");
+   }
    expect(calls.stage).toBe(0);
    expect(calls.publish).toEqual([]);
   });
@@ -263,6 +265,7 @@ describe("opt-in bus producer", () => {
   test.each([
    ["missing", async () => { await rm(path("private.creds")); }],
    ["group-writable", async () => { await chmod(path("private.creds"), 0o620); }],
+   ["world-readable", async () => { await chmod(path("private.creds"), 0o644); }],
    ["not a creds file", async () => { await writeFile(path("private.creds"), "secret-token-material\n", { mode: 0o600 }); }],
    ["a JWT that is not JSON", async () => { await writeFile(path("private.creds"), creds("e30.c2VjcmV0LXRva2Vu.sig"), { mode: 0o600 }); }],
    ["a JWT that is not a user", async () => { await writeFile(path("private.creds"), creds(userJwt({ iss: account, sub: `U${"A".repeat(55)}`, nats: { type: "account" } })), { mode: 0o600 }); }],

@@ -1,8 +1,7 @@
-import { constants } from "node:fs";
-import { open, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { privateOperatorPath } from "./baseline.ts";
+import { readPrivateSecret } from "./private-io.ts";
 
 /** The credentials file's content is unusable. Carries no file content. */
 export class InvalidNatsCredentials extends Error {
@@ -26,16 +25,9 @@ function parseNatsCredentials(text: string): NatsCredentials {
  } catch { return invalid(); }
 }
 
-/** Reads a private operator credentials file. Path and permission failures propagate unchanged; unusable content raises InvalidNatsCredentials. */
+/** Path and permission failures propagate unchanged; unusable content raises InvalidNatsCredentials. */
 export async function readNatsCredentials(path: string): Promise<NatsCredentials> {
- const file = await open(await privateOperatorPath(path, true), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
- let bytes: Buffer;
- try {
-  const info = await file.stat();
-  if (!info.isFile() || info.size > 65_536 || info.nlink !== 1) return invalid();
-  bytes = await file.readFile();
- } finally { await file.close(); }
- return parseNatsCredentials(bytes.toString("utf8"));
+ return parseNatsCredentials(await readPrivateSecret(path, "NATS credentials file"));
 }
 
 /** Writes the checked blocks as transport.creds in a private directory; the SDK authenticates with this file only. */

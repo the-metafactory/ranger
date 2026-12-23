@@ -14,7 +14,7 @@ import { executeRemoteTest, validateExecutorConfig, type ExecutorConfig } from "
 import { openJobLedger, ActiveRemoteTestJob, BusyRemoteTestExecutor, InterruptedRemoteTestJob, RemoteTestIdentityConflict, RevokedRemoteTestJob, type JobLedger } from "./job-ledger.ts";
 import { restoreSource, SourceError } from "./source.ts";
 import { bindsNatsAccount, InvalidNatsCredentials, readNatsCredentials, writeNatsCredentialsSnapshot, type NatsCredentials } from "./nats-credentials.ts";
-import { readPrivateJson } from "./private-io.ts";
+import { readPrivateJson, readPrivateSecretJson, UnsafeSecretFile } from "./private-io.ts";
 
 export type BusWorkerDecision = { kind: "ack" } | { kind: "nak"; delayMs: number } | { kind: "term"; reason: string };
 export interface BusWorkerTransport extends DurablePublisher {
@@ -41,7 +41,7 @@ const SignerSchema = z.object({ version: z.literal(1), issuer: z.string().regex(
 export const connectBusWorker = (start: typeof startMyelinRuntime) => async (bus: BusConfig, signer: BusSigner, directory: string): Promise<BusWorkerTransport> => {
  let credentials: NatsCredentials;
  try { credentials = await readNatsCredentials(bus.transport.credentialsFile); }
- catch (error) { if (error instanceof InvalidNatsCredentials) return refuse("credentials"); throw error; }
+ catch (error) { if (error instanceof InvalidNatsCredentials || error instanceof UnsafeSecretFile) return refuse("credentials"); throw error; }
  if (!bindsNatsAccount(credentials, bus.target.account)) return refuse("account_binding");
  const snapshot = await writeNatsCredentialsSnapshot(directory, credentials);
  for (const url of bus.transport.servers) {
@@ -218,7 +218,7 @@ export async function startBusWorker(input: BusWorkerInput, injected: BusWorkerI
 
 export async function runBusWorkerCommand(options: { config: string; executorConfig: string; signer: string; outboxRoot: string }, signal: AbortSignal): Promise<void> {
  const bus: unknown = await readPrivateJson(options.config), executor: unknown = await readPrivateJson(options.executorConfig);
- const key = SignerSchema.parse(await readPrivateJson(options.signer));
+ const key = SignerSchema.parse(await readPrivateSecretJson(options.signer, "Signer file"));
  const worker = await startBusWorker({ bus, executor, outboxRoot: options.outboxRoot, signer: { issuer: key.issuer, seed: Buffer.from(key.seed, "base64") }, offerings: [{ capability: BUS_TEST_CAPABILITY, scopes: ["local"] }] },
   { diagnostic: code => { process.stderr.write(`ranger remote-test bus-worker: ${code}\n`); } });
  try {
