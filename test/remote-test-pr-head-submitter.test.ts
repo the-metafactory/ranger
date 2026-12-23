@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
@@ -261,6 +261,13 @@ describe("PR listing, opt-in config and production producer integration", () => 
   const result = await runCmd("bun", ["src/cli.ts", "remote-test", "submit-pr-heads", "-c", join(root, "ranger.json")], { timeoutMs: 60_000 });
   expect(result.code).toBe(0); expect(result.stdout).toContain("0 submitted, 0 outcomes");
   expect(await readdir(root)).toEqual(["ranger.json"]);
+ });
+
+ test("a signer file that others can read is refused before anything is listed", async () => {
+  await privateConfig();
+  await chmod(join(root, "signer.json"), 0o644);
+  await expect(runPrHeadSubmitter(await config(settings()))).rejects.toThrow("without group/world access");
+  expect((await readdir(root)).includes("state")).toBe(false);
  });
 
  test("opt-in paths must be absolute and unknown settings are refused", async () => {

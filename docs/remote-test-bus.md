@@ -128,7 +128,7 @@ The job is the existing V1 schema with every identity field. `source.bundleDiges
 
 `authorizeBusProducer(config, {issuer, actor}, job)` finds the operator binding for an origin issuer that the caller has already verified. The actor must be absent or equal to the issuer. Delegated distinct actors refuse with `actor_mismatch`. The job's repository, profile ID and profile digest must match one binding of that issuer exactly, otherwise the call refuses with `unauthorized`. Permissions come only from the operator configuration and are never derived from job fields. The function does no cryptographic verification; consumers use `admitBusRequest` for that boundary.
 
-Keep the substituted configuration, issuer identities, endpoints, credentials and registry in operator-owned locations outside all Git repositories. Activation, credential issuance and gate promotion remain separate operator checkpoints.
+Keep the substituted configuration, issuer identities, endpoints, credentials and registry in operator-owned locations outside all Git repositories. The NATS credentials and signer files must also be closed to group and others and have one link; run `chmod 600` on each before you upgrade, because Ranger refuses them otherwise. Activation, credential issuance and gate promotion remain separate operator checkpoints.
 
 ## Opt-in worker lifecycle
 

@@ -15,7 +15,7 @@ import { privateOperatorPath } from "./baseline.ts";
 import { validateBusConfig } from "./bus-contract.ts";
 import { runBusCommand, type BusProducerInjected, type BusRunOutcome } from "./bus-producer.ts";
 import { type ProfileManifest, type RemoteTestJob } from "./contract.ts";
-import { readPrivateJson, saveJob } from "./private-io.ts";
+import { readPrivateJson, readPrivateSecretJson, saveJob } from "./private-io.ts";
 import { validateSshConfig } from "./ssh-client.ts";
 
 const repositoryName = /^[A-Za-z0-9_-][A-Za-z0-9._-]*\/[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
@@ -216,7 +216,7 @@ export async function runPrHeadSubmitter(config: RangerConfig, run: PrHeadSubmit
  if (!settings) return [];
  const bus = validateBusConfig(await readPrivateJson(settings.busConfigFile));
  const ssh = validateSshConfig(await readPrivateJson(bus.ssh.configFile));
- const signer = z.object({ issuer: z.string() }).passthrough().parse(await readPrivateJson(settings.signerFile));
+ const signer = z.object({ issuer: z.string() }).passthrough().parse(await readPrivateSecretJson(settings.signerFile));
  const bindings: PrProfileBinding[] = [];
  for (const binding of bus.issuers.find(entry => entry.issuer === signer.issuer)?.bindings ?? []) {
   const profile = ssh.profiles.find(p => p.profileId === binding.profileId && p.profileDigest === binding.profileDigest);
