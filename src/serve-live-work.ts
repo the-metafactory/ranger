@@ -2,8 +2,8 @@ import type { RangerConfig } from "./config.ts";
 import { nodeKey } from "./forge-ref.ts";
 import type { Journal, WorkerRow } from "./journal.ts";
 import type { LiveWorkFacts } from "./live-work-journal.ts";
-import { journalOutcome, NEEDS_EYE_CI_RECOVERED_OUTCOME } from "./outcomes.ts";
-import { type RecoveryState, recoveryReason } from "./recovery.ts";
+import { parkedAs, parkReason, recoveryPark } from "./park-reason.ts";
+import type { RecoveryState } from "./recovery.ts";
 import type { DashboardState } from "./serve.ts";
 import type { NeedsYouEntry } from "./serve-parked.ts";
 
@@ -23,10 +23,10 @@ function principalWait(read: ReadRecovery, worker: WorkerRow, card: NeedsYouEntr
  const recovery = unresolvedRecovery(read, worker);
  if (recovery) {
   if (card.status === "awaiting-merge") return false;
-  return recovery.kind === "human" && recovery.status === "exhausted" && worker.outcome === journalOutcome(recoveryReason(recovery));
+  return recovery.kind === "human" && recovery.status === "exhausted" && parkedAs(worker, recoveryPark(recovery));
  }
  if (card.status === "awaiting-merge") return card.reason.class === "needs-eye";
- return card.reason.class === "review cap" || NEEDS_EYE_CI_RECOVERED_OUTCOME.test(worker.outcome ?? "");
+ return card.reason.class === "review cap" || parkReason(worker).kind === "ci-recovered";
 }
 
 function pendingChecks(worker: WorkerRow, merge: NeedsYouEntry, now: number): boolean {

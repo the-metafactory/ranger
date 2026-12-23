@@ -1,7 +1,7 @@
 import { matchesPlacementBrief } from "./remote-test/placement-intent.ts";
 import { nodePreflight, selectNodeSubstrate, pinnedNodeSubstrate } from "./node-dependency.ts";
 import { OperationFailure, processOutcome, workerOutcome, failureOutcome, type OperationOutcome } from "./operation-outcome.ts";
-import { activeRecovery, activeRecoveryReason, completeRecovery, completeRecoveryChecks, nodeRecoveryScope, recordRecovery, recoveryHold, recoveryReason, refundRecoveryReservation, reserveRecovery } from "./recovery.ts";
+import { activeRecovery, activeRecoveryReason, completeRecovery, completeRecoveryChecks, nodeRecoveryScope, recordRecovery, recoveryHold, refundRecoveryReservation, reserveRecovery } from "./recovery.ts";
 import { requireReachable, requireEndpoint, type EndpointProbe, type EndpointLookup } from "./endpoint.ts";
 import { acquireGeneration } from "./node-ownership.ts";
 import { checkpointNode, confirmPreservedProgress, nodeCheckpoint, preserveNodeProgress, progressRemote, reconcileNodeProgress, ProgressConflict } from "./node-progress.ts";
@@ -49,7 +49,7 @@ import {
  type Reviewer,
  workerRunFor,
 } from "./implement.ts";
-import { FencedError, type Journal } from "./journal.ts";
+import { FencedError, type Journal, type WorkerPatch } from "./journal.ts";
 import { assembleResearchPrompt } from "./prompt.ts";
 import { IMPLEMENT_KINDS } from "./route.ts";
 import {
@@ -73,9 +73,10 @@ import { saveWorkerLog } from "./worker-log.ts";
 import { BudgetDeferral } from "./budget.ts";
 import { findNodePr, finishClosedElsewhere } from "./closed-elsewhere.ts";
 import type { ForgePort } from "./forge.ts";
-import { BuildQuotaWait, HostLoadPark, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
+import { BuildQuotaWait, HostLoadPark, parkCause, ParkSignal, ReviewRateLimitWait } from "./signals.ts";
 import { implementLane } from "./lanes.ts";
 import { journalOutcome, policyBlockedOutcome } from "./outcomes.ts";
+import { heldPark, journalPark, OTHER, plainPark, recoveryPark, type Park, type ParkCause, type StatedPark } from "./park-reason.ts";
 import { assertResearchFindingsOnly, researchCi, type ResearchCiTiming } from "./research-ci.ts";
 import { refreshCloseProbeRefs } from "./close-probes.ts";
 import { proposalMarker } from "./ratify.ts";
@@ -469,7 +470,7 @@ function countFailure(config: RangerConfig, journal: Journal, repo: string): voi
  * kept. Any other failure counts and ends the row as failed.
  */
 function failNode(config: RangerConfig, journal: Journal, args: {
- nodeId: string; repo: string; detail: string; outcome?: OperationOutcome; now?: Date;
+ nodeId: string; repo: string; detail: string; reason?: ParkCause; outcome?: OperationOutcome; now?: Date;
 }): void {
  const { nodeId, repo, detail, now = new Date() } = args;
  let outcome = args.outcome ?? { kind: "code" as const, operation: "worker-result", evidence: detail, action: "repair the failure and resume" };
@@ -478,30 +479,26 @@ function failNode(config: RangerConfig, journal: Journal, args: {
   const generation = journal.getWorker(nodeId, repo)?.generation;
   if (generation === undefined) throw new Error("recovery needs an owner");
   const state = recordRecovery(journal, nodeRecoveryScope(repo, nodeId), { ...outcome, evidence: detail }, { now: now, owner: { nodeId, repo, generation } });
-  const reason = recoveryReason(state);
-  journal.recordEvent(outcome.kind === "infrastructure" || outcome.kind === "dependency" ? "transient" : "parked", { nodeId, repo, detail: reason });
-  finish(journal, nodeId, repo, "parked", reason);
+  const park = recoveryPark(state);
+  journal.recordEvent(outcome.kind === "infrastructure" || outcome.kind === "dependency" ? "transient" : "parked", { nodeId, repo, detail: park.sentence });
+  stop(journal, nodeId, repo, "parked", park);
   return;
  }
- finish(journal, nodeId, repo, "failed", detail);
+ stop(journal, nodeId, repo, "failed", { sentence: detail, reason: args.reason ?? OTHER });
  countFailure(config, journal, repo);
 }
 
 /** Mark the row terminal: the supervisor PID is released only here (F1). */
-function finish(
- journal: Journal,
- nodeId: string,
- repo: string,
- status: "success" | "released" | "failed" | "parked",
- outcome: string,
-): void {
- journal.updateWorker(nodeId, repo, {
-  status,
-  pid: null,
-  workerPgid: null,
-  finishedAt: new Date().toISOString(),
-  outcome: journalOutcome(outcome),
- });
+function release(journal: Journal, nodeId: string, repo: string, ended: WorkerPatch): void {
+ journal.updateWorker(nodeId, repo, { ...ended, pid: null, workerPgid: null, finishedAt: new Date().toISOString() });
+}
+
+function stop(journal: Journal, nodeId: string, repo: string, status: "failed" | "parked", park: Park): void {
+ release(journal, nodeId, repo, { status, park: journalPark(park) });
+}
+
+function finish(journal: Journal, nodeId: string, repo: string, status: "success" | "released", outcome: string): void {
+ release(journal, nodeId, repo, { status, outcome: journalOutcome(outcome) });
  if (status === "success") completeRecovery(journal, nodeRecoveryScope(repo, nodeId));
 }
 
@@ -559,12 +556,13 @@ export async function runNode(
  const recoveryScope = nodeRecoveryScope(repo, nodeId);
  const held = ctx.generation !== undefined && activeRecovery(journal, recoveryScope)?.status === "reserved" ? null : recoveryHold(journal, recoveryScope, ctx.now?.() ?? new Date());
  if (held !== null) {
-  finish(journal, nodeId, repo, "parked", held);
+  stop(journal, nodeId, repo, "parked", heldPark(journal, recoveryScope, row));
   return { ...base, status: "parked", detail: held };
  }
  if (ctx.generation === undefined && !reserveRecovery(journal, recoveryScope, { now: ctx.now?.() ?? new Date(), owner: { nodeId, repo, generation } })) {
-  const detail = activeRecoveryReason(journal, recoveryScope);
-  finish(journal, nodeId, repo, "parked", detail);
+  const park = heldPark(journal, recoveryScope, row);
+  const detail = park.sentence;
+  stop(journal, nodeId, repo, "parked", park);
   return { ...base, status: "parked", detail };
  }
  let observedNode: NodeResult | undefined;
@@ -621,7 +619,7 @@ export async function runNode(
   }
   const detail = `node #${nodeId} is kind '${node.node.kind}' — ranger walks research and task/build nodes only (design §3).`;
   journal.recordEvent("refused", { nodeId, repo, detail });
-  finish(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, detail));
+  stop(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, plainPark(detail)));
   return { ...base, status: "refused", detail };
  } catch (caught) {
   let error = caught;
@@ -635,7 +633,7 @@ export async function runNode(
   if (observedNode?.node.kind === "research" && !(error instanceof FencedError) && !(error instanceof ProgressConflict) && !(error instanceof OperationFailure)) {
    try {
     const failure = await preserveResearchProgress(ctx, observedNode, generation, error instanceof GitSafetyError ? error.message : undefined);
-    if (failure !== null) error = new ParkSignal(`${error instanceof Error ? error.message : String(error)}\n${failure}`);
+    if (failure !== null) error = new ParkSignal(`${error instanceof Error ? error.message : String(error)}\n${failure}`, parkCause(error));
    } catch (preservationError) { error = preservationError; }
   }
   const detail = error instanceof Error ? error.message : String(error);
@@ -647,7 +645,7 @@ export async function runNode(
   if (error instanceof BudgetDeferral) {
    journal.assertGeneration(nodeId, repo, generation, "record a budget deferral");
    journal.recordEvent("transient", { nodeId, repo, detail: detail.slice(0, 400) });
-   finish(journal, nodeId, repo, "failed", detail);
+   stop(journal, nodeId, repo, "failed", plainPark(detail));
    return { ...base, status: "failed", detail };
   }
   journal.recordEvent("refused", {
@@ -660,8 +658,7 @@ export async function runNode(
    return { ...base, status: error.outcome.kind === "code" ? "failed" : "parked", detail: journal.getWorker(nodeId, repo)?.outcome ?? detail };
   }
   if (error instanceof ParkSignal) {
-   const reason = humanRecovery(journal, nodeId, repo, detail);
-   finish(journal, nodeId, repo, "parked", reason);
+   stop(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, { sentence: detail, reason: error.reason }));
    return { ...base, status: "parked", detail };
   }
   failNode(config, journal, { nodeId: nodeId, repo: repo, detail: detail, outcome: failureOutcome(error), now: ctx.now?.() ?? new Date() });
@@ -780,7 +777,7 @@ async function runImplementNode(
  const ratify = ratifyFor(node, map, botIdentity, principalLoginForRepo(config, repo));
  if (ratify !== "auto" && ratify !== "merge") {
   journal.recordEvent("refused", { nodeId, repo, detail: ratify });
-  finish(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, ratify));
+  stop(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, plainPark(ratify)));
   return { ...base, status: "refused", detail: ratify };
  }
  const readOnlyToken = sageAppInstallation(config, repo) === undefined ? ctx.readOnlyToken ?? resolveReadOnlyToken(config, repo).token : undefined;
@@ -853,7 +850,7 @@ async function runImplementNode(
    if (error instanceof HostLoadPark) return hostLoadParkRun(ctx, nodeId, node.node.title, error.message);
    if (error instanceof ReviewRateLimitWait || error instanceof BuildQuotaWait) return queuedWaitRun(ctx, nodeId, generation, error.message);
    if (error instanceof ParkSignal || error instanceof GitSafetyError) {
-    return parkRun(ctx, nodeId, node.node.title, error.message);
+    return parkRun(ctx, nodeId, node.node.title, { sentence: error.message, reason: parkCause(error) });
    }
    throw error;
   }
@@ -878,14 +875,14 @@ async function runImplementNode(
   case "parked":
   case "refused":
    journal.recordEvent("refused", { nodeId, repo, detail: outcome.detail.slice(0, 400) });
-   finish(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, outcome.detail));
+   stop(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, { sentence: outcome.detail, reason: outcome.reason ?? OTHER }));
    break;
   default:
    journal.recordEvent("refused", { nodeId, repo, detail: outcome.detail.slice(0, 400) });
    // Backstop: a capped failure never counts (node #45), even if it ends the
    // run; a transient GitHub error is left for the sweep (failNode).
-   if (outcome.substrateCapped !== undefined) finish(journal, nodeId, repo, "failed", outcome.detail);
-   else failNode(config, journal, { nodeId: nodeId, repo: repo, detail: outcome.detail, outcome: outcome.failureOutcome, now: ctx.now?.() ?? new Date() });
+   if (outcome.substrateCapped !== undefined) stop(journal, nodeId, repo, "failed", { sentence: outcome.detail, reason: { kind: "substrate-capped" } });
+   else failNode(config, journal, { nodeId: nodeId, repo: repo, detail: outcome.detail, reason: outcome.reason, outcome: outcome.failureOutcome, now: ctx.now?.() ?? new Date() });
  }
  const recovering = outcome.substrateCapped === undefined && outcome.failureOutcome !== undefined && outcome.failureOutcome.kind !== "code";
  return {
@@ -899,23 +896,24 @@ async function runImplementNode(
 }
 
 /** Park the run: the event, the terminal row, the card. The claim stays. */
-function humanRecovery(journal: Journal, nodeId: string, repo: string, detail: string): string {
+function humanRecovery(journal: Journal, nodeId: string, repo: string, park: StatedPark): Park {
  const scope = nodeRecoveryScope(repo, nodeId);
  const state = activeRecovery(journal, scope);
- if (state === null || state.status === "complete") return detail;
- return recoveryReason(recordRecovery(journal, scope, { kind: "human", operation: "human-decision", evidence: detail,
-  action: "resolve the human decision, then resume-node --reset-recovery" }));
+ if (state === null || state.status === "complete") return park;
+ return recoveryPark(recordRecovery(journal, scope, { kind: "human", operation: "human-decision", evidence: park.sentence,
+  action: "resolve the human decision, then resume-node --reset-recovery" }), park.reason);
 }
 
 async function parkRun(
  ctx: RunNodeContext,
  nodeId: string,
  title: string,
- detail: string,
+ park: StatedPark,
 ): Promise<RunNodeOutcome> {
  const repo = ctx.map.repo;
+ const detail = park.sentence;
  ctx.journal.recordEvent("parked", { nodeId, repo, detail: journalOutcome(detail) });
- finish(ctx.journal, nodeId, repo, "parked", humanRecovery(ctx.journal, nodeId, repo, detail));
+ stop(ctx.journal, nodeId, repo, "parked", humanRecovery(ctx.journal, nodeId, repo, park));
  await parkCard(ctx.map, nodeId, title, detail);
  return { nodeId, repo, status: "parked", detail, workerExit: null };
 }
@@ -937,7 +935,7 @@ async function hostLoadParkRun(
  const { journal, map } = ctx;
  const repo = map.repo;
  journal.recordEvent("parked", { nodeId, repo, detail: detail.slice(0, 400) });
- finish(journal, nodeId, repo, "failed", detail);
+ stop(journal, nodeId, repo, "failed", { sentence: detail, reason: { kind: "host-load" } });
  journal.enqueueResume({ nodeId, repo, root: map.root, lane: implementLane(map), reason: "host-load" });
  await parkCard(map, nodeId, title, detail, HOST_LOAD_FOOTER);
  return { nodeId, repo, status: "failed", detail, workerExit: null };
@@ -950,7 +948,7 @@ function queuedWaitRun(ctx: RunNodeContext, nodeId: string, generation: number, 
  journal.recoveryTransaction(owner, () => {
   journal.recordEvent("transient", { nodeId, repo, detail: journalOutcome(detail) });
   refundRecoveryReservation(journal, nodeRecoveryScope(repo, nodeId), { owner });
-  finish(journal, nodeId, repo, "failed", detail);
+  stop(journal, nodeId, repo, "failed", plainPark(detail));
   journal.enqueueResume({ nodeId, repo, root: map.root, lane: implementLane(map) }, ctx.now?.() ?? new Date());
  });
  return { nodeId, repo, status: "failed", detail, workerExit: null };
@@ -982,7 +980,7 @@ async function trustedStart(
    return await read();
   } catch (error) {
    if (!(error instanceof GitSafetyError)) throw error;
-   return { parked: await parkRun(ctx, nodeId, title, error.message) };
+   return { parked: await parkRun(ctx, nodeId, title, plainPark(error.message)) };
   }
  };
  const cloned = await bootstrapCanonical(canonical, map.repo, gitCredential(map.repo, token));
@@ -990,7 +988,7 @@ async function trustedStart(
   cloned ? trustFreshClone(journal, canonical) : checkKnownGood(journal, canonical, { repo: map.repo, nodeId }),
  );
  if ("parked" in trust) return trust;
- if (isRefusal(trust)) return { parked: await parkRun(ctx, nodeId, title, tamperOutcome(trust, canonical, mapKey(map))) };
+ if (isRefusal(trust)) return { parked: await parkRun(ctx, nodeId, title, plainPark(tamperOutcome(trust, canonical, mapKey(map)))) };
  const worktree = await addWorktree();
  const recorded = await vetting(() => recordIfUnchanged(journal, canonical, trust.state, "worktree created"));
  if (recorded !== undefined) return recorded;
@@ -1062,7 +1060,7 @@ async function runResearch(
  const ratify = researchRatifyFor(node, rootNode, ctx);
  if (ratify !== "auto" && ratify !== "propose") {
   journal.recordEvent("refused", { nodeId, repo, detail: ratify });
-  finish(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, ratify));
+  stop(journal, nodeId, repo, "parked", humanRecovery(journal, nodeId, repo, plainPark(ratify)));
   return { ...base, status: "refused", detail: ratify };
  }
 
@@ -1201,7 +1199,7 @@ async function runResearch(
   const log = saveWorkerLog(journal.path, repo, nodeId, generation, "research pass", workerResult);
   const stopped = hookStopReason(workerResult.stdout);
   if (stopped !== null) {
-   throw new ParkSignal(policyBlockedOutcome({ pass: "research pass", reason: stopped, log }));
+   throw new ParkSignal(policyBlockedOutcome({ pass: "research pass", reason: stopped, log }), { kind: "policy-blocked" });
   }
 
   if (workerResult.code !== 0) {
@@ -1391,7 +1389,7 @@ function parkResearchClose(ctx: RunNodeContext, nodeId: string, close: CloseResu
  const status = close.timedOut === true ? "parked" : "refused";
  journal.recordEvent(status, { nodeId, repo, detail: close.detail.slice(0, 400) });
  if (status === "refused") countFailure(config, journal, repo);
- finish(journal, nodeId, repo, "parked", close.detail);
+ stop(journal, nodeId, repo, "parked", plainPark(close.detail));
  return { nodeId, repo, status, detail: close.detail, workerExit, close };
 }
 
@@ -1551,7 +1549,7 @@ async function proposeResearch(
  if (!proposal.posted) {
   journal.recordEvent("refused", { nodeId, repo, detail: proposal.detail.slice(0, 400) });
   countFailure(config, journal, repo);
-  finish(journal, nodeId, repo, "parked", proposal.detail);
+  stop(journal, nodeId, repo, "parked", plainPark(proposal.detail));
   return { ...args.base, status: "refused", detail: proposal.detail, proposal };
  }
  const url = proposal.commentId === null

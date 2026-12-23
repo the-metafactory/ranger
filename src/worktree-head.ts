@@ -1,6 +1,6 @@
 import { hasCommit, headSha, isAncestor } from "./git-ops.ts";
 import type { Journal, WorkerRow } from "./journal.ts";
-import { parseHeadPark } from "./outcomes.ts";
+import { parkReason } from "./park-reason.ts";
 
 export async function recordedRebaseFrom(opts: {
  worktree: string;
@@ -16,11 +16,11 @@ export async function recordedRebaseFrom(opts: {
 }
 
 export async function unchangedHeadPark(row: WorkerRow, prHead: string, journal: Journal): Promise<boolean> {
- if (row.status !== "parked" || row.worktree === null || row.outcome === null) return false;
- const parked = parseHeadPark(row.outcome);
- if (parked === null || !prHead.startsWith(parked.prHead)) return false;
+ if (row.status !== "parked" || row.worktree === null) return false;
+ const parked = parkReason(row);
+ if (parked.kind !== "head-mismatch" || !prHead.startsWith(parked.prHead)) return false;
  const here = await headSha(row.worktree);
  if (!here.startsWith(parked.here)) return false;
- if (parked.kind === "conflict") return true;
+ if (parked.how === "conflict") return true;
  return await recordedRebaseFrom({ worktree: row.worktree, here, prHead, rebases: journal.listRebases(row.repo, row.nodeId) }) === null;
 }

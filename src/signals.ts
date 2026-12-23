@@ -1,7 +1,14 @@
+import { OTHER, type ParkCause } from "./park-reason.ts";
+
 /** A failure that parks a node instead of counting toward the dead-man. */
 export class ParkSignal extends Error {
  override readonly name = "ParkSignal";
+ constructor(message: string, readonly reason: ParkCause = OTHER) {
+  super(message);
+ }
 }
+
+export const parkCause = (error: unknown): ParkCause => error instanceof ParkSignal ? error.reason : OTHER;
 
 /**
  * The supervisor's tests failed, and their one busy-host retry ran on a busy
@@ -12,7 +19,7 @@ export class ParkSignal extends Error {
  */
 export class HostLoadPark extends ParkSignal {
  constructor(message: string, readonly host: { load: number; cores: number }) {
-  super(message);
+  super(message, { kind: "host-load" });
  }
 }
 

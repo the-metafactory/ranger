@@ -1,6 +1,8 @@
 import { workerPreflight, type DispatchDeps } from "./node-dependency.ts";
-import { RECOVERY_LIMIT, nodeRecoveryScope, recordRecovery, recoveryReason, recoveryHold, recoverablePending } from "./recovery.ts";
-import { startOwnedWorker, FRESH_START_FAILURE } from "./node-ownership.ts";
+import { RECOVERY_LIMIT, nodeRecoveryScope, recordRecovery, recoveryHold, recoverablePending } from "./recovery.ts";
+import { startOwnedWorker } from "./node-ownership.ts";
+import { FRESH_START_FAILURE } from "./outcomes.ts";
+import { recoveryPark, type Park } from "./park-reason.ts";
 import { isActiveStatus, reservationPending } from "./liveness.ts";
 import { WRITE_TOKEN_SOURCE } from "./github-usage.ts";
 import { recordImplementStart } from "./maps.ts";
@@ -133,9 +135,11 @@ export async function sweepMap(ctx: SweepContext): Promise<SweepMapResult> {
    evidence: [worker.pid === null ? "abandoned worker reservation without a supervisor PID" : `worker supervisor ${worker.pid} died without an outcome`, worker.outcome].filter(Boolean).join("; previous outcome: "),
    action: `inspect the worker log and restore supervision; resume-node ${worker.nodeId} --map ${repo}#${worker.root} --reset-recovery after intervention`,
   }, { now: ctx.now?.() ?? new Date(), attemptLimit: Math.min(RECOVERY_LIMIT, config.workers.maxAttempts + 1) });
-  const detail = recoveryReason(state);
+  const crashed = recoveryPark(state);
+  const detail = crashed.sentence;
+  const park: Park = worker.pid === null ? { ...crashed, sentence: `${detail}\n${FRESH_START_FAILURE}abandoned reservation`, freshStart: true } : crashed;
   scoped.updateWorker(worker.nodeId, repo, { status: "parked", pid: null, workerPgid: null,
-   outcome: worker.pid === null ? `${detail}\n${FRESH_START_FAILURE}abandoned reservation` : detail, finishedAt: (ctx.now?.() ?? new Date()).toISOString() });
+   park, finishedAt: (ctx.now?.() ?? new Date()).toISOString() });
   result.parked.push(worker.nodeId);
   journal.recordEvent("parked", { nodeId: worker.nodeId, repo, detail });
  }

@@ -5,12 +5,17 @@ import type { RangerConfig, RangerMapConfig } from "./config.ts";
 import type { Journal, WorkerRow } from "./journal.ts";
 import { implementLane, type ImplementLane } from "./lanes.ts";
 import { recordImplementStart } from "./maps.ts";
-import { infrastructureProbeHead } from "./outcomes.ts";
+import { parkReason } from "./park-reason.ts";
 import type { OwnedCheck } from "./lock.ts";
 import { pidAlive } from "./exec.ts";
 
 const budgetKey = (row: Pick<WorkerRow, "repo" | "nodeId">, head: string) =>
  `probe-requeue:${row.repo}#${row.nodeId}@${head}`;
+
+function infrastructureHead(row: WorkerRow): string | null {
+ const reason = parkReason(row);
+ return reason.kind === "probes-failed" ? reason.infrastructureHead : null;
+}
 
 function attempts(journal: Journal, row: WorkerRow, head: string): number {
  const keys = head.length === 40 ? [budgetKey(row, head), budgetKey(row, head.slice(0, 8))] : [budgetKey(row, head)];
@@ -32,7 +37,7 @@ export function probeRequeueCandidates(journal: Journal, maps: readonly RangerMa
    conflictResume(journal.getResume(row.repo, row.nodeId) ?? {}) ||
    journal.hasVeto(row.nodeId, row.repo) || row.status !== "parked" || row.lane !== "implement" ||
    row.phase !== "review" || row.prNumber === null) return false;
-  const head = infrastructureProbeHead(row.outcome ?? "");
+  const head = infrastructureHead(row);
   return head !== null && attempts(journal, row, head) < limit;
  }).sort((a, b) => (a.finishedAt ?? "").localeCompare(b.finishedAt ?? "") ||
   a.repo.localeCompare(b.repo) || a.nodeId.localeCompare(b.nodeId));
@@ -73,7 +78,7 @@ export async function requeueProbes(args: DispatchDeps & {
    continue;
   }
   attempted.add(lane);
-  const head = infrastructureProbeHead(row.outcome as string) as string;
+  const head = infrastructureHead(row) as string;
   const used = attempts(journal, row, head);
   // Reserve before spawning: the child must see a claimed row, and another
   // scheduler must see the lane occupied. The retry count also survives a crash.

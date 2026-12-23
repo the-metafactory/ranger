@@ -535,7 +535,7 @@ describe("resume-queue-starts-when-lane-frees", () => {
    await expect(resumeNode("40", undefined, { ...r, now: () => NOW,
     spawnRunNode: async () => { throw new Error("spawn failed"); } }, { whenFree: true }))
     .rejects.toThrow("spawn failed");
-   expect(r.journal.getWorker("40", REPO)).toMatchObject({ ...before, generation: (before?.generation ?? 0) + 1, workerPgid: null, outcome: expect.stringContaining("spawn failed") });
+   expect(r.journal.getWorker("40", REPO)).toMatchObject({ ...before, generation: (before?.generation ?? 0) + 1, workerPgid: null, outcome: expect.stringContaining("spawn failed"), parkReason: expect.stringContaining('"kind":"other"') });
    expect(r.journal.spawnsToday(NOW)).toBe(0);
   });
  });
@@ -870,7 +870,7 @@ describe("resume-queue-starts-when-lane-frees", () => {
     expect(result.maps.flatMap(m => m.claimed)).toEqual(["21"]);
     expect(activeRecovery(r.journal, nodeRecoveryScope(REPO, "40"))?.evidence).toContain("spawn failed");
     expect(r.journal.listResumeQueue()).toEqual([{ ...entry, failedStarts: 0 }]);
-    expect(r.journal.getWorker("40", REPO)).toMatchObject({ ...before, generation: expect.any(Number), workerPgid: null, outcome: expect.stringContaining("worker start failed") });
+    expect(r.journal.getWorker("40", REPO)).toMatchObject({ ...before, generation: expect.any(Number), workerPgid: null, outcome: expect.stringContaining("worker start failed"), parkReason: expect.stringContaining('"kind":"other"') });
    });
   });
  }

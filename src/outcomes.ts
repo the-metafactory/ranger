@@ -348,7 +348,7 @@ export const POLICY_BLOCKED_OUTCOME = /^policy-blocked: /;
  * dead-man; a resume once the condition holds runs a fresh worker.
  */
 export function blockedOutcome(r: { pass: string; reason: string; resume: string; log?: string }): string {
- const resume = r.resume.length > 0 ? r.resume : "none given, read the worker log";
+ const resume = r.resume.length > 0 ? r.resume : NO_RESUME_CONDITION;
  return `blocked: ${r.reason}${RESUME_MARK}${resume} (${r.pass}${r.log === undefined ? "" : `; worker log: ${r.log}`})`;
 }
 
@@ -358,6 +358,7 @@ export const BLOCKED_OUTCOME = /^blocked: /;
 export const BLOCKED_REPORT_FILE = ".ranger-blocked.md";
 
 const RESUME_MARK = " — resume condition: ";
+export const NO_RESUME_CONDITION = "none given, read the worker log";
 
 /**
  * A blocked outcome's reason and resume condition, as blockedOutcome wrote
@@ -436,6 +437,15 @@ export const CRASH_PARK_OUTCOME = /^parked after \d+ crash\(es\); release /;
 /** The sweep's event when it respawns a crashed worker: a new attempt begins. */
 export function respawnedEvent(attempt: number): string {
  return `respawned (attempt ${attempt})`;
+}
+
+const START_FAILURE = "[worker-start] ";
+export const FRESH_START_FAILURE = `${START_FAILURE}fresh claim: `;
+
+export function startFailureOutcome(previous: string | null, detail: string, fresh = false): string {
+ const retained = (previous ?? "").split(START_FAILURE)[0].trimEnd();
+ const latest = `${fresh ? FRESH_START_FAILURE : START_FAILURE}${detail.replace(/\s+/g, " ").slice(0, 400)}`;
+ return [retained, latest].filter(Boolean).join("\n");
 }
 
 export const RESPAWNED_EVENT = /^respawned \(attempt \d+\)$/;

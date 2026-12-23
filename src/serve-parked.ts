@@ -10,7 +10,7 @@ import type { MergeState } from "./forge.ts";
  * open a session, open the PR.
  *
  * **The reason class is ranger's own reading, never tracker text.** It comes
- * from the row's outcome, written by the builders in `outcomes.ts`, and from
+ * from the row's park reason (`park-reason.ts`), and from
  * the node's journal events since the row was last put in motion.
  *
  * **Actions stay out of process.** Nothing here writes the journal or the
@@ -34,19 +34,11 @@ import { whenFreeQueues } from "./resume-gates.ts";
 import { childEnv, rexArgv, sessionLabel, shellQuote, sessionCommand, sessionSubstrate } from "./launch.ts";
 import type { SubstrateName } from "./store/schema.ts";
 import {
- CRASH_PARK_OUTCOME,
- HOST_LOAD_OUTCOME,
  NEEDS_EYE_LABEL,
- parseBlockedOutcome,
- parkedProbeNames,
  PROBE_FILE,
- POLICY_BLOCKED_OUTCOME,
- PROBES_FAILED_OUTCOME,
- REVIEW_CAP_HEAD_MOVED_OUTCOME,
  RESPAWNED_EVENT,
- REVIEW_CAP_OUTCOME,
- SUBSTRATE_CAPPED_OUTCOME,
 } from "./outcomes.ts";
+import { parkReason, probesFailed, substrateCapped, type ParkCause, type ParkedRow, type ParkReason } from "./park-reason.ts";
 
 const ID_PATTERN = /^\d+$/;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -141,6 +133,21 @@ function lastAttempt(recent: EventRow[]): EventRow[] {
 
 const firstLine = (text: string): string => text.split("\n")[0].trim();
 
+const CAUSE_CLASS: Partial<Record<ParkCause["kind"], ReasonClass>> = {
+ "review-cap": "review cap",
+ "policy-blocked": "policy blocked",
+ "blocked": "blocked",
+ "substrate-capped": "substrate capped",
+};
+
+function recoveryClass(reason: ParkReason, kind: RecoveryState["kind"]): ReasonClass {
+ if (kind === "dependency") return "blocked";
+ if (kind === "infrastructure") return "transient";
+ const cause = reason.kind === "recovery" && reason.recovery === kind ? reason.cause : null;
+ if (cause === null) return "other";
+ return probesFailed(cause) ? "probes failed" : CAUSE_CLASS[cause.kind] ?? "other";
+}
+
 /**
  * Why a row needs the principal, by ranger's rules, in this order: the review
  * cap, failed probes, a policy-hook stop, a worker's blocked report, a substrate limit, a busy-host test park, a GitHub-side transient error, then
@@ -148,7 +155,7 @@ const firstLine = (text: string): string => text.split("\n")[0].trim();
  * first line.
  */
 export function classifyReason(
- row: Pick<WorkerRow, "status" | "outcome" | "reviewRound">,
+ row: Pick<WorkerRow, "status" | "reviewRound"> & ParkedRow,
  events: EventRow[],
  labels: string[] | null,
  reviewRounds: number,
@@ -157,14 +164,14 @@ export function classifyReason(
  if (row.status === "awaiting-merge" && labels?.includes(NEEDS_EYE_LABEL) === true) {
   return { class: "needs-eye", detail: `labelled ${NEEDS_EYE_LABEL}: your eye is the check, and the merge is yours` };
  }
- if (recoveryState !== undefined && recoveryState !== null && recoveryState.status !== "complete") return {
-  class: recoveryState.kind === "dependency" ? "blocked" : recoveryState.kind === "infrastructure" ? "transient" : "other", detail: recoveryReason(recoveryState).slice(0, 400),
- };
+ const parked = parkReason(row);
+ if (recoveryState !== undefined && recoveryState !== null && recoveryState.status !== "complete") {
+  return { class: recoveryClass(parked, recoveryState.kind), detail: recoveryReason(recoveryState).slice(0, 400) };
+ }
  const outcome = row.outcome ?? "";
- const recovery = /^(infrastructure|dependency|human|unknown) recovery /.exec(outcome);
- if (recovery !== null) return { class: recovery[1] === "dependency" ? "blocked" : recovery[1] === "infrastructure" ? "transient" : "other", detail: outcome.slice(0, 400) };
+ if (parked.kind === "recovery") return { class: recoveryClass(parked, parked.recovery), detail: outcome.slice(0, 400) };
  const recent = sinceMotion(events);
- if (REVIEW_CAP_HEAD_MOVED_OUTCOME.test(outcome)) {
+ if (parked.kind === "review-cap" && parked.headMoved) {
   // The counts of the last round belong to the head before the move: the
   // stop is that the current head has no review at all.
   const sage = lastSageRound(recent) ?? lastSageRound(events);
@@ -177,7 +184,7 @@ export function classifyReason(
      : `the current head is unreviewed (round ${sage.round} read the earlier head ${sage.sha.slice(0, 8)})`),
   };
  }
- if (REVIEW_CAP_OUTCOME.test(outcome)) {
+ if (parked.kind === "review-cap") {
   const sage = lastSageRound(recent) ?? lastSageRound(events);
   const round = sage?.round ?? row.reviewRound;
   return {
@@ -188,8 +195,8 @@ export function classifyReason(
      : `${sage.majors} major(s) and ${sage.blockers} blocker(s) still open after ${round} sage round(s) (cap ${reviewRounds})`,
   };
  }
- if (PROBES_FAILED_OUTCOME.test(outcome) || /^merge gate failed \(probes\)/.test(outcome)) {
-  const probes = parkedProbeNames(outcome);
+ if (probesFailed(parked)) {
+  const probes = parked.kind === "probes-failed" ? parked.probes : [];
   if (probes.length > 0) return { class: "probes failed", detail: `failed: ${probes.join(", ")}`, probes };
   // The outcome named none (a cut or a timed-out retry): the first run's
   // failures are what the retry selected, not proof of how the retry ended.
@@ -206,28 +213,27 @@ export function classifyReason(
    probes: first,
   };
  }
- if (POLICY_BLOCKED_OUTCOME.test(outcome)) {
+ if (parked.kind === "policy-blocked") {
   return { class: "policy blocked", detail: firstLine(outcome).slice(0, 200) };
  }
- const blocked = parseBlockedOutcome(outcome);
- if (blocked !== null) {
+ if (parked.kind === "blocked") {
   // The resume condition is what the principal acts on: it leads, and the
   // worker's reason (worker-written, capped by the builder) follows.
-  const { reason, resume } = blocked;
+  const { reason, resume } = parked;
   return { class: "blocked", detail: (resume ? `resume once: ${resume} — ${reason}` : reason).slice(0, 300) };
  }
- if (SUBSTRATE_CAPPED_OUTCOME.test(outcome)) {
+ if (substrateCapped(row)) {
   return { class: "substrate capped", detail: firstLine(outcome).slice(0, 200) };
  }
  // Supervisor tests that failed twice on a busy host (node #297): the wait
  // reason leads the outcome, and a queued resume starts once the host quiets.
- if (HOST_LOAD_OUTCOME.test(outcome)) {
+ if (parked.kind === "host-load") {
   return { class: "host load", detail: firstLine(outcome).slice(0, 300) };
  }
  // An outcome that names its own failure is that failure. Only a crash park,
  // which names none, takes its cause from the last attempt's events.
  if (
-  (CRASH_PARK_OUTCOME.test(outcome) && lastAttempt(recent).some((e) => e.kind === "transient"))
+  (parked.kind === "crash" && lastAttempt(recent).some((e) => e.kind === "transient"))
  ) {
   // A text match (timeouts, 5xx, connection resets), not a provenance check:
   // it cannot say the error came from GitHub or that the node did nothing

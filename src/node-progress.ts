@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { principalLoginForRepo } from "./config.ts";
-import { isGateFailedOutcome, parseHeadPark } from "./outcomes.ts";
+import { gateFailed, parkReason } from "./park-reason.ts";
 import { lanePort } from "./forge-lanes.ts";
 import type { ImplementContext } from "./implement.ts";
 import type { ChangeRequest } from "./forge.ts";
@@ -57,10 +57,8 @@ export const replayDispatchKey = (repo: string, nodeId: string) => `replay-dispa
 
 export function parkedReplayRange(journal: Journal, row: WorkerRow, pr: ChangeRequest): string | null {
  if (row.status !== "parked" || row.phase !== "review" || pr.state !== "open") return null;
- const detail = row.outcome ?? "";
- if (!/^worktree [0-9a-f]{40} diverges from checkpoint /.test(detail) &&
-  !isGateFailedOutcome(detail) && parseHeadPark(detail)?.kind !== "foreign" &&
-  !/^origin\/\S+ contains the verified replay plus /.test(detail) && !detail.startsWith("checkpoint replay needs operator:") && !detail.startsWith("queued checkpoint replay")) return null;
+ const reason = parkReason(row);
+ if (reason.kind !== "checkpoint-replay" && !gateFailed(reason) && !(reason.kind === "head-mismatch" && reason.how === "foreign")) return null;
  const raw = journal.nodeProgress(row.repo, row.nodeId);
  const parsed = checkpointSchema.safeParse(raw === null ? null : JSON.parse(raw));
  if (!parsed.success) return null;
@@ -173,7 +171,7 @@ async function containsCheckpointReplay(ctx: ReplayContext, checkpoint: NodeChec
   const refusal = await operatorPushRefusal(ctx, checkpoint.sha, remote);
   if (refusal === null) return true;
   ctx.journal.setHealth(replayQueueKey(ctx.map.repo, ctx.node.ref.id), `${checkpoint.sha}..${remote}`);
-  throw new ProgressConflict(`checkpoint replay needs operator: ${refusal}. origin/${ctx.branch} contains the verified replay plus ${rewritten.length - original.length} additional commit(s) starting at ${firstExtra}; inspect the additional work, then resume-node ${ctx.node.ref.id} --map ${mapKey(ctx.map)} --attest-replay ${checkpoint.sha}..${remote}`);
+  throw new ProgressConflict(`checkpoint replay needs operator: ${refusal}. origin/${ctx.branch} contains the verified replay plus ${rewritten.length - original.length} additional commit(s) starting at ${firstExtra}; inspect the additional work, then resume-node ${ctx.node.ref.id} --map ${mapKey(ctx.map)} --attest-replay ${checkpoint.sha}..${remote}`, { kind: "checkpoint-replay" });
  }
  return true;
 }
@@ -203,16 +201,16 @@ export async function reconcileNodeProgress(ctx: ReplayContext, remote: string |
  const saved = previous?.sha;
  const pin = ctx.journal.getHealth(replayDispatchKey(ctx.map.repo, ctx.node.ref.id));
  const queued = pin?.startsWith(`${ctx.generation}:`) === true;
- if (queued && pin !== `${ctx.generation}:${saved}..${remote}`) throw new ProgressConflict("queued checkpoint replay changed before verification; checking the current head on the next tick");
+ if (queued && pin !== `${ctx.generation}:${saved}..${remote}`) throw new ProgressConflict("queued checkpoint replay changed before verification; checking the current head on the next tick", { kind: "checkpoint-replay" });
  if (previous !== null && remote !== null && previous.preservedSha === previous.sha &&
   await adoptExternalReplay(ctx, previous, here, remote)) return;
  if (queued) {
   if (saved === undefined || remote === null || !(await isAncestor(ctx.worktree, saved, remote)) ||
    !(await isAncestor(ctx.worktree, here, remote)) || (await changesBesideReport(ctx.worktree)).length > 0) {
-   throw new ProgressConflict(`queued checkpoint replay could not reproduce saved work ${saved} in a clean tree at ${remote}; inspect both histories`);
+   throw new ProgressConflict(`queued checkpoint replay could not reproduce saved work ${saved} in a clean tree at ${remote}; inspect both histories`, { kind: "checkpoint-replay" });
   }
   const refusal = await operatorPushRefusal(ctx, saved, remote);
-  if (refusal !== null) throw new ProgressConflict(`checkpoint replay needs operator: ${refusal}`);
+  if (refusal !== null) throw new ProgressConflict(`checkpoint replay needs operator: ${refusal}`, { kind: "checkpoint-replay" });
  }
  if (saved !== undefined && saved !== here) {
   if (!(await hasCommit(ctx.worktree, saved))) throw new ProgressConflict(`saved checkpoint ${saved} is unavailable; recover ${previous?.worktree} before resuming ${ctx.worktree}`);
@@ -220,7 +218,7 @@ export async function reconcileNodeProgress(ctx: ReplayContext, remote: string |
    await align(saved);
    here = await headSha(ctx.worktree);
   } else if (!(await isAncestor(ctx.worktree, saved, here)) && !recordedProgressRebase(ctx, saved, here)) {
-   throw new ProgressConflict(`worktree ${here} diverges from checkpoint ${saved}; reconcile both before resuming`);
+   throw new ProgressConflict(`worktree ${here} diverges from checkpoint ${saved}; reconcile both before resuming`, { kind: "checkpoint-replay" });
   }
  }
  if (remote !== null && remote !== here) {
