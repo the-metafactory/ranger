@@ -80,10 +80,13 @@ maps:
     #   # before = detached merge-base build; after + after2 = final head + noise control.
     #   # {out} is outside the worktree, under the journal directory, per repo/node/SHA.
     #   # Templates accept only these ranger-owned placeholders; leave them unquoted.
-    #   # Captures have a 30-minute timeout each; servers stop by process group.
+    #   # Captures have a 90-minute timeout each; servers stop by process group.
     #   # commands.install also installs the detached build's dependencies.
-    #   views: PROBE_ORIGIN={origin} npm run views -- --label {label} --out {out}
-    #   viewsServe: npx vite --port {port} --strictPort
+    #   views: SEELITE_PROBE_RENDERER=hardware PROBE_ORIGIN={origin} npm run views -- --label {label} --boot-timeout-ms 120000 --out {out}
+    #   # The capture server must not watch files: macOS can replay a fresh checkout's
+    #   # writes to the watcher, and vite then restarts while the page boots.
+    #   viewsServe: >-
+    #     node -e "import('vite').then(v => v.createServer(Object.fromEntries([['server', Object.fromEntries([['port', Number({port})], ['strictPort', true], ['watch', Object.fromEntries([['ignored', '**']])]])]]))).then(s => s.listen())"
     #   viewsDiff: node scripts/diff-view-set.mjs {out} {a} {b}
     #   # viewsDiff prints one Seelite-style row per PNG:
     #   # hull moved >24/255: 1.23% any change: 4.56%
@@ -91,6 +94,10 @@ maps:
     #   # within 10 MiB/file and a 24 MiB total upload budget. Omitted views are named.
     #   # The PR comment records the diff table and local {out}/index.html path.
     #   # Capture/refusal/timeout is reported on the card; it never parks the node.
+    #   # The sheet never gates a merge: what holds auto-merge is the
+    #   # ranger:needs-eye label, with a sheet, a failed one or none.
+    #   # A change wholly under these path prefixes renders nothing: no view set.
+    #   viewsIgnore: [scripts/, tests/, docs/]
     # Optional allowlist: walk only these node ids (a first live run).
     # nodes: [550]
     # Optional skip list: never walk these ids (the map is otherwise walked in full).
