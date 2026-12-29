@@ -168,7 +168,7 @@ describe("node #301 — scheduled jobs", () => {
   expect(pass.waiting[0].reason).toContain("taken this tick");
  });
 
- test("paused, drained or out of spawn budget: the job waits", async () => {
+ test("paused or out of spawn budget: the job waits", async () => {
   const capped = rig([SHORT], { workers: { spawnCapPerDay: 1 } });
   capped.journal.recordSpawn();
   runJobEnqueue("daily-short", capped.configPath);
@@ -177,9 +177,20 @@ describe("node #301 — scheduled jobs", () => {
 
   const r = rig();
   runJobEnqueue("daily-short", r.configPath);
-  r.journal.setVisualLaneDrained(true);
+  r.journal.setPaused(true);
   pass = await jobPass({ config: r.config, configPath: r.configPath, journal: r.journal, spawnJob: spawner().spawnJob });
-  expect(pass.waiting[0].reason).toBe("visual lane drained");
+  expect(pass.waiting[0].reason).toBe("dead-man paused");
+ });
+
+ test("a drained visual lane still starts its queued job", async () => {
+  const r = rig();
+  runJobEnqueue("daily-short", r.configPath);
+  r.journal.setVisualLaneDrained(true);
+  const s = spawner();
+  const pass = await jobPass({ config: r.config, configPath: r.configPath, journal: r.journal, spawnJob: s.spawnJob });
+  expect(pass.waiting).toEqual([]);
+  expect(pass.started).toEqual([{ runId: 1, name: "daily-short", lane: "visual", pid: 4242 }]);
+  expect(s.calls).toHaveLength(1);
  });
 
  test("a free lane: the tick spawns the job's supervisor and counts the spawn", async () => {
