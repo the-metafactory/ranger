@@ -18,7 +18,7 @@ Within a lane, maps take turns. The journal keeps the map of the last implement 
 - `ranger drain --map owner/name#root` drains one headless map, which then claims nothing new. A visual map has no drain of its own.
 - `--off` lifts either drain.
 
-Sweeps, merge desks and their send-backs, and queued resumes keep running under a drain. The walk reads the drain while it holds the claim lock, and the dashboard shows the drain from the same check.
+Sweeps, merge desks and their send-backs, queued resumes, and scheduled jobs keep running under a drain. The walk reads the drain while it holds the claim lock, and the dashboard shows the drain from the same check.
 
 ## Host load
 

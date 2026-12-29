@@ -371,7 +371,7 @@ describe("node #166 — the action handlers run the CLI verbs, and refuse with n
   test("Drain asks, then drains the visual lane", async () => {
    const { page, argvs } = await open({ state: visualOnly });
    await page.click("Drain", "next");
-   expect(page.confirms).toEqual(["Drain the visual lane: no new implement claims on any visual map?\n\nRuns ranger drain --lane visual. Sweeps, the merge desk and queued resumes keep running either way."]);
+   expect(page.confirms).toEqual(["Drain the visual lane: no new implement claims on any visual map?\n\nRuns ranger drain --lane visual. Sweeps, the merge desk, queued resumes and jobs keep running either way."]);
    expect(page.actions).toEqual(sent("/api/drain", { lane: "visual", off: false }));
    expect(argvs()).toEqual([[BIN, "drain", "--lane", "visual", "-c", CONFIG]]);
    expect(page.text("msg")).toBe("ranger drain --lane visual ran.");

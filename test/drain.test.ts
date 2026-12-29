@@ -17,7 +17,7 @@ import { fakeDiscord, fixturesBin, runCli } from "./support.ts";
 /**
  * Node #165 — the visual lane drains as one machine-wide switch; a headless
  * map drains on its own. Only fresh claims stop: sweeps, the merge desk
- * (and its send-backs) and queued resumes keep running.
+ * (and its send-backs), queued resumes and jobs keep running.
  */
 
 const GAME = "acme/seelite";

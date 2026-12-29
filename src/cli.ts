@@ -1410,7 +1410,7 @@ program
 program
  .command("drain")
  .description(
-  "Operator verb (node #165): stop new implement claims on every visual-lane map (--lane visual, one machine-wide switch), or every new claim on one headless map (--map); --off lifts it. Sweeps, the merge desk and queued resumes keep running",
+  "Operator verb (node #165): stop new implement claims on every visual-lane map (--lane visual, one machine-wide switch), or every new claim on one headless map (--map); --off lifts it. Sweeps, the merge desk, queued resumes and jobs keep running",
  )
  .option("--lane <lane>", "drain the visual lane (the only lane drained as one switch)")
  .option("-m, --map <owner/name#root>", "drain one headless-lane map")
