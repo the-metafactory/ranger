@@ -36,10 +36,14 @@ export function recoveryReason(state: RecoveryState): string {
  return `${state.kind} recovery ${state.attempts}/${state.limit}${state.status === "exhausted" ? " exhausted" : state.nextEligibleAt === null ? "" : `; next retry ${state.nextEligibleAt}`}; ${state.action}; evidence: ${state.evidence}`;
 }
 
+/** Whether only an operator can clear this recovery: no retry is coming on its own. */
+export const recoveryNeedsOperator = (state: RecoveryState): boolean =>
+ state.status !== "complete" && (state.status === "exhausted" || state.kind === "human" || state.kind === "unknown");
+
 export function recoveryHold(journal: Journal, scope: string, now = new Date()): string | null {
  const state = activeRecovery(journal, scope);
  if (state === null || state.status === "complete") return null;
- if (state.status === "exhausted" || state.kind === "human" || state.kind === "unknown" ||
+ if (recoveryNeedsOperator(state) ||
   (state.nextEligibleAt !== null && Date.parse(state.nextEligibleAt) > now.getTime())) return recoveryReason(state);
  return null;
 }

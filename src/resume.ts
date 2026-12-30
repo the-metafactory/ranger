@@ -1,7 +1,7 @@
 import { attestCheckpointReplay, parkedReplayRange, replayDispatchKey, replayQueueKey } from "./node-progress.ts";
 import { hasMergeConflict } from "./forge.ts";
 import { conflictResume } from "./resume-priority.ts";
-import { quietHostGate, queuedResumeStale, queueSpawnGate, whenFreeQueues, queueEntryGate, queueHoldReason } from "./resume-gates.ts";
+import { quietHostGate, queuedResumeStale, queueSpawnGate, whenFreeQueues, queueEntryGate, queueHold } from "./resume-gates.ts";
 export { quietHostGate, queuedResumeStale, queueSpawnGate, whenFreeQueues, queueEntryGate, type QueueEntryGate } from "./resume-gates.ts";
 import { resolveNodeSelector, workerPreflight, type DispatchDeps } from "./node-dependency.ts";
 import { OperationFailure } from "./operation-outcome.ts";
@@ -256,13 +256,13 @@ export async function processResumeQueue(
    defer(state === undefined ? "map state is unavailable" : "map or worker row is unavailable");
    continue;
   }
-  const hold = queueHoldReason(journal, config, entry, ctx.now?.() ?? new Date());
+  const hold = queueHold(journal, config, entry, ctx.now?.() ?? new Date());
   if (hold !== null) {
    owned();
-   waiting.add(entry.lane);
-   const takesLane = startsImplementSession(row);
+   const takesLane = hold.keepsLane && startsImplementSession(row);
+   if (hold.keepsLane) waiting.add(entry.lane);
    if (takesLane) reservations.add(entry.lane);
-   journal.noteResumeHold(entry, hold, takesLane);
+   journal.noteResumeHold(entry, hold.reason, takesLane);
    continue;
   }
   owned();
