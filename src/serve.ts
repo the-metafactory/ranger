@@ -1254,7 +1254,7 @@ async function pageVerb(path, body, label) {
 function drainButton(drained, body, what) {
  const cmd = "ranger drain " + (body.lane ? "--lane visual" : "--map " + body.key) + (drained ? " --off" : "");
  return actionButton(drained ? "Undrain" : "Drain", cmd, true, async () => {
-  if (!confirm((drained ? "Lift the drain on " : "Drain ") + what + "?\\n\\nRuns " + cmd + ". Sweeps, the merge desk and queued resumes keep running either way.")) return;
+  if (!confirm((drained ? "Lift the drain on " : "Drain ") + what + "?\\n\\nRuns " + cmd + ". Sweeps, the merge desk, queued resumes and jobs keep running either way.")) return;
   await pageVerb("/api/drain", Object.assign({}, body, { off: drained }), cmd);
  });
 }

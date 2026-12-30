@@ -229,8 +229,7 @@ export async function sweepJobs(ctx: JobPassContext, result: JobPassResult): Pro
 
 /**
  * Start each queued run whose lane is free, FIFO. A run waits while the
- * dead-man switch is paused, its lane is drained, the day's spawn cap is
- * spent, or its lane is held (job slots full, a visual implement session, or a visual
+ * dead-man switch is paused, the day's spawn cap is spent, or its lane is held (job slots full, a visual implement session, or a visual
  * claim earlier in this tick; headless claims never take a job slot). Call under the claim lock, before fresh claims.
  */
 export async function jobPass(ctx: JobPassContext): Promise<JobPassResult> {
@@ -255,7 +254,6 @@ export async function jobPass(ctx: JobPassContext): Promise<JobPassResult> {
    result.waiting.push({ runId: run.id, name: run.name, reason });
   };
   if (journal.isPaused()) { wait("dead-man paused"); continue; }
-  if (lane === "visual" && journal.isVisualLaneDrained()) { wait("visual lane drained"); continue; }
   if (journal.spawnsToday(now) >= config.workers.spawnCapPerDay) { wait("daily spawn cap reached"); continue; }
   if (lane === "visual" && taken.has(lane)) { wait("the visual lane was taken this tick"); continue; }
   const holder = lane === "none" ? null : journal.laneHolder(lane, undefined, undefined, "job");
