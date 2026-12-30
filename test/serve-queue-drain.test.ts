@@ -89,7 +89,7 @@ const PAGE_URL = `http://127.0.0.1:${PORT}/`;
 describe("node #166 — the resume queue on the dashboard, and its head ahead of any claim", () => {
  test("the lane heading names the held resume and its reason while the independent lane stays free", async () => {
   const reason = "review throttled until 2026-10-09T11:00:00.000Z: GitHub rate limit";
-  const state = assembleState(inputs({ resumeQueue: [queued(GAME, "40", "visual")], resumeHold: () => reason }));
+  const state = assembleState(inputs({ resumeQueue: [queued(GAME, "40", "visual")], resumeHold: () => ({ reason, keepsLane: true }) }));
   expect(state.resumeQueue.visual.head).toMatchObject({ nodeId: "40", starts: false, holdsLane: true, reason });
   expect(state.maps[0].next).toMatchObject({ waiting: true, reason: expect.stringContaining("held by queued resume #40") });
   expect(state.maps[1].next).toMatchObject({ nodeId: "20", waiting: false });

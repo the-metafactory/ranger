@@ -70,7 +70,7 @@ import { Journal, vetoApplies, type LaneHolder, type ResumeQueueRow, type Substr
 import { ForeignMigrationError } from "./journal-guard.ts";
 import { IMPLEMENT_LANES, implementLane, startsImplementSession, workerLane, type ImplementLane } from "./lanes.ts";
 import { activeCooldown, cooldownScope, readGraphqlBudget } from "./budget.ts";
-import { queueEntryGate, queueSpawnGate, quietHostGate, queueHoldReason } from "./resume-gates.ts";
+import { queueEntryGate, queueSpawnGate, quietHostGate, queueHold, type QueueHold } from "./resume-gates.ts";
 import { busyLoadFor, realHostLoad, type HostLoad, type HostLoadReading } from "./host-load.ts";
 import { cachedFrontier } from "./frontier-cache.ts";
 import { cachedRootAuthor } from "./root-author.ts";
@@ -228,7 +228,7 @@ export interface StateInputs {
  awaitingMerge?: NeedsYouEntry[];
  /** The journal's resume queue, every lane, FIFO (node #166); absent means empty. */
  resumeQueue?: ResumeQueueRow[];
- resumeHold?: (entry: ResumeQueueRow) => string | null;
+ resumeHold?: (entry: ResumeQueueRow) => QueueHold | null;
  /** This host's load now: a queued resume waits while it is busy (node #297); absent never waits. */
  hostLoad?: HostLoadReading;
  /** `workers.busyLoad`: the load the host counts as busy at; absent means the core count. */
@@ -439,11 +439,15 @@ function planQueueHeads(
    continue;
   }
   const hold = gate === null ? inputs.resumeHold?.(entry) ?? null : null;
+  if (hold !== null && !hold.keepsLane) {
+   lane.waits.push({ ...at, reason: hold.reason });
+   continue;
+  }
   if (hold !== null) {
    const holdsLane = row !== null && startsImplementSession(row);
-   lane.head = { ...at, starts: false, reason: hold, holdsLane };
+   lane.head = { ...at, starts: false, reason: hold.reason, holdsLane };
    if (holdsLane) {
-    tick.holders[entry.lane] ??= { repo: key, nodeId: entry.nodeId, thisTick: true, holdReason: hold };
+    tick.holders[entry.lane] ??= { repo: key, nodeId: entry.nodeId, thisTick: true, holdReason: hold.reason };
    }
    continue;
   }
@@ -2177,7 +2181,7 @@ export function stateFromJournal(
    laneOccupancy,
    resumeQueue,
    paused: journal?.isPaused() ?? false,
-   resumeHold: entry => journal === null ? null : queueHoldReason(journal, config, entry, now),
+   resumeHold: entry => journal === null ? null : queueHold(journal, config, entry, now),
    drains: journal === null ? undefined : readDrains(journal, config.maps),
    spawnsToday: journal?.spawnsToday(now) ?? 0,
    spawnCap: config.workers.spawnCapPerDay,

@@ -141,6 +141,37 @@ describe("queued resume holds its lane (node #538)", () => {
   });
  });
 
+ test.each(["unknown", "human"] as const)("a %s hold that needs a reset frees the lane for later resumes and fresh claims", async kind => {
+  await withRig(async r => {
+   r.config.maps[0].lane = "visual";
+   for (const id of ["40", "41"]) {
+    r.worker(id);
+    r.journal.enqueueResume({ nodeId: id, repo: REPO, root: 1, lane: "visual" }, NOW);
+   }
+   recordRecovery(r.journal, nodeRecoveryScope(REPO, "40"), {
+    kind, operation: "supervisor", evidence: "database is locked", action: "inspect the unknown result before resuming",
+   }, { now: NOW });
+   const maps = servedMaps(r.config);
+   const { visual } = stateFromJournal(r.config, maps, new ServeReader(r.config, maps, r.config.state.journalPath), NOW).resumeQueue;
+   expect(visual.head).toMatchObject({ nodeId: "41", starts: true });
+   expect(visual.waits).toEqual([{ repo: REPO, nodeId: "40", reason: expect.stringContaining("database is locked") }]);
+   const spawned: string[] = [];
+   const tick = () => walk({ ...r, now: () => NOW, spawnRunNode: async ({ nodeId }: SpawnRunNodeArgs) => {
+    spawned.push(nodeId);
+    r.journal.updateWorker(nodeId, REPO, { status: "success" });
+    return process.pid;
+   } });
+   await tick();
+   expect(spawned).toEqual(["41"]);
+   r.frontier(1, ["50"]);
+   await tick();
+   expect(spawned).toEqual(["41", "50"]);
+   expect(r.journal.listResumeQueue().map(q => q.nodeId)).toEqual(["40"]);
+   const notes = r.journal.listNodeEvents(REPO, "40").filter(e => e.detail?.includes("database is locked"));
+   expect(notes.map(e => e.detail)).toEqual([expect.stringMatching(/^queued resume #40 waits: /)]);
+  });
+ });
+
  test.each(["cancel", "drop"] as const)("%s removes a waiting resume's hold bookkeeping", async removal => {
   await withRig(async r => {
    r.queue("40");

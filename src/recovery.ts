@@ -36,12 +36,17 @@ export function recoveryReason(state: RecoveryState): string {
  return `${state.kind} recovery ${state.attempts}/${state.limit}${state.status === "exhausted" ? " exhausted" : state.nextEligibleAt === null ? "" : `; next retry ${state.nextEligibleAt}`}; ${state.action}; evidence: ${state.evidence}`;
 }
 
-export function recoveryHold(journal: Journal, scope: string, now = new Date()): string | null {
+/** What holds a scope now, and whether only an operator can clear it: no retry is coming on its own. */
+export function recoveryHoldState(journal: Journal, scope: string, now = new Date()): { reason: string; needsOperator: boolean } | null {
  const state = activeRecovery(journal, scope);
  if (state === null || state.status === "complete") return null;
- if (state.status === "exhausted" || state.kind === "human" || state.kind === "unknown" ||
-  (state.nextEligibleAt !== null && Date.parse(state.nextEligibleAt) > now.getTime())) return recoveryReason(state);
- return null;
+ const needsOperator = state.status === "exhausted" || state.kind === "human" || state.kind === "unknown";
+ const retryLater = state.nextEligibleAt !== null && Date.parse(state.nextEligibleAt) > now.getTime();
+ return needsOperator || retryLater ? { reason: recoveryReason(state), needsOperator } : null;
+}
+
+export function recoveryHold(journal: Journal, scope: string, now = new Date()): string | null {
+ return recoveryHoldState(journal, scope, now)?.reason ?? null;
 }
 
 function nextEligibleAt(now: Date, attemptsSpent: number): string {
