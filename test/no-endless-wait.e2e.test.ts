@@ -152,7 +152,7 @@ describe("a node stuck on a failure that never clears goes quiet within a bounde
   journal.close();
   const snapshots = await soak(h);
   expect(stillWaking(snapshots)).toEqual({});
-  const holds = snapshots.at(-1)?.get("40")?.filter(e => e.includes("holds the headless implement lane"));
+  const holds = snapshots.at(-1)?.get("40")?.filter(e => e.includes(`queued resume #40 ${hold === "throttled" ? "holds the headless implement lane" : "waits"}: `));
   expect(holds).toHaveLength(1);
   expect(holds?.[0]).toContain(hold === "throttled" ? "GitHub rate limit" : "inspect review");
   const after = h.journal();
