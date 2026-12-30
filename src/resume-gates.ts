@@ -1,7 +1,7 @@
 import type { RangerConfig, RangerMapConfig } from "./config.ts";
 import type { Journal, ResumeQueueRow, WorkerRow, WorkerStatus } from "./journal.ts";
 import { reviewThrottle } from "./budget.ts";
-import { activeRecovery, nodeRecoveryScope, recoveryHold, recoveryNeedsOperator } from "./recovery.ts";
+import { nodeRecoveryScope, recoveryHoldState } from "./recovery.ts";
 import { startsImplementSession, type ImplementLane } from "./lanes.ts";
 import { isQuiet, type HostLoadReading } from "./host-load.ts";
 import { waitingForQuietHost } from "./outcomes.ts";
@@ -12,12 +12,8 @@ export interface QueueHold { reason: string; keepsLane: boolean }
 
 export function queueHold(journal: Journal, config: Pick<RangerConfig, "auth">,
  entry: Pick<ResumeQueueRow, "repo" | "nodeId">, now: Date): QueueHold | null {
- const scope = nodeRecoveryScope(entry.repo, entry.nodeId);
- const recovery = recoveryHold(journal, scope, now);
- if (recovery !== null) {
-  const state = activeRecovery(journal, scope);
-  return { reason: recovery, keepsLane: state === null || !recoveryNeedsOperator(state) };
- }
+ const recovery = recoveryHoldState(journal, nodeRecoveryScope(entry.repo, entry.nodeId), now);
+ if (recovery !== null) return { reason: recovery.reason, keepsLane: !recovery.needsOperator };
  const cooling = reviewThrottle(journal, config, entry.repo, now);
  return cooling === null ? null : { reason: `review throttled until ${cooling.until.toISOString()}: ${cooling.reason}`, keepsLane: true };
 }
