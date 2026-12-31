@@ -140,6 +140,7 @@ const MapSchema = z.object({
    viewsServe: z.string().min(1).optional(),
    /** Compare captured runs; {out}, {a}, {b}. */
    viewsDiff: z.string().min(1).optional(),
+   viewsIgnore: z.array(z.string().min(1)).min(1).optional(),
    deploy: z.string().min(1).optional(),
    deployTimeoutMin: z.number().int().positive().default(15),
    release: z.string().min(1).optional(),

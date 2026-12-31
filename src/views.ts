@@ -11,7 +11,7 @@ import { readFile } from "node:fs/promises";
 
 const VIEW_NAME = /^[\w-]+$/;
 const SHA = /^[a-f0-9]{40,64}$/;
-const TIMEOUT_MS = 30 * 60_000;
+const TIMEOUT_MS = 90 * 60_000;
 
 /** Values are ranger-owned, shell-quoted arguments. Templates must leave placeholders unquoted. */
 export function fillViewsTemplate(template: string, values: Record<string, string | number>): string {
@@ -25,6 +25,7 @@ export interface ViewDiff { view: string; change: number; noise: number }
 const byMostChanged = (a: ViewDiff, b: ViewDiff): number => b.change - a.change || a.view.localeCompare(b.view);
 export type ViewsRecord =
  | { sha: string; status: "ok"; rows: ViewDiff[] }
+ | { sha: string; status: "skipped"; reason: string }
  | { sha: string; status: "failed"; reason: string; output?: typeof VIEWS_FAILURE_LOG };
 
 /** A failed step's full stdout and stderr, redacted, beside the record (node #195). */
@@ -119,6 +120,7 @@ export function failureLogPath(record: ViewsRecord, out: string): string | undef
 }
 
 export function viewsComment(record: ViewsRecord, out: string): string {
+ if (record.status === "skipped") return [`<!-- ranger:views sha=${record.sha} -->`, "## Visual evidence", `No view set: ${record.reason}`].join("\n\n");
  const log = failureLogPath(record, out);
  return [
   `<!-- ranger:views sha=${record.sha} -->`,
@@ -140,6 +142,8 @@ export function loadViewsRecord(out: string, sha: string): ViewsRecord | undefin
  try {
   const record = JSON.parse(readFileSync(join(out, "ranger-views.json"), "utf8"));
   if (record.sha !== sha) return undefined;
+  const { status, reason } = record as { status?: unknown; reason?: unknown };
+  if (status === "skipped") return typeof reason === "string" ? { sha, status, reason } : undefined;
   if (record.status === "failed" && typeof record.reason === "string") {
    return record.output === undefined || record.output === VIEWS_FAILURE_LOG ? record : undefined;
   }
@@ -171,6 +175,7 @@ function verifyCaptureSet(out: string, rows: readonly ViewDiff[]): void {
 export async function viewsCard(out: string, sha: string): Promise<{ summary: string; files: DiscordFile[] }> {
  const record = loadViewsRecord(out, sha);
  if (record === undefined) return { summary: "Sheet could not be made: no capture record for this head.", files: [] };
+ if (record.status === "skipped") return { summary: `No view set: ${record.reason}`, files: [] };
  if (record.status === "failed") {
   const log = failureLogPath(record, out);
   const output = log !== undefined ? `\nFull output of the failed step: ${log}` : "";
@@ -387,14 +392,33 @@ export async function captureViews(ctx: CaptureViewsContext): Promise<ViewsRecor
  let scratch: string | undefined;
  let before: string | undefined;
  let record: ViewsRecord;
+ const keep = (made: ViewsRecord): ViewsRecord => {
+  try { saveViewsRecord(out, made); } catch { /* evidence storage failure must not block ready */ }
+  return made;
+ };
+ const mergeBase = async (): Promise<string> => {
+  const base = await checkedGit(["merge-base", sha, `origin/${map.base}`]);
+  if (!SHA.test(base)) throw new Error("invalid merge base");
+  return base;
+ };
+ const unrendered = async (): Promise<string | undefined> => {
+  const ignored = map.commands.viewsIgnore;
+  if (!ignored) return undefined;
+  const changed = (await checkedGit(["diff", "--name-only", "--no-renames", "-z", await mergeBase(), sha])).split("\0").filter(Boolean);
+  if (changed.length === 0 || !changed.every(file => ignored.some(prefix => file.startsWith(prefix)))) return undefined;
+  return `no rendered code changed (every changed file is under ${ignored.join(", ")}).`;
+ };
  try {
+  const skip = await unrendered();
+  if (skip !== undefined) {
+   return keep({ sha, status: "skipped", reason: skip });
+  }
   if (!ctx.probePassed) throw new Error("no passing probe tier on the final head");
   if (!map.commands.views || !map.commands.viewsServe || !map.commands.viewsDiff) throw new Error("views, viewsServe and viewsDiff are not all configured");
   const { views, viewsServe, viewsDiff } = map.commands;
   if (out.startsWith(resolve(ctx.worktree) + sep)) throw new Error("views output must be outside the worktree");
   if (await checkedGit(["rev-parse", "HEAD"]) !== sha) throw new Error("worktree differs from final PR head");
-  const base = await checkedGit(["merge-base", sha, `origin/${map.base}`]);
-  if (!SHA.test(base)) throw new Error("invalid merge base");
+  const base = await mergeBase();
   mkdirSync(out, { recursive: true });
   // A retry must not inherit partial frames from a prior crashed capture.
   for (const label of ["before", "after", "after2", "index.html", VIEWS_FAILURE_LOG]) rmSync(join(out, label), { recursive: true, force: true });
@@ -435,6 +459,5 @@ export async function captureViews(ctx: CaptureViewsContext): Promise<ViewsRecor
    try { await checkedGit(["worktree", "prune"]); } catch { /* cleanup must not turn evidence into a gate */ }
   }
  }
- try { saveViewsRecord(out, record); } catch { /* evidence storage failure must not block ready */ }
- return record;
+ return keep(record);
 }

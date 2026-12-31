@@ -42,7 +42,7 @@ function rig() {
   run: async (bin, args, opts) => {
    expect(bin).toBe("/bin/sh");
    expect(opts?.processGroup).toBe(true);
-   expect(opts?.timeoutMs).toBe(30 * 60_000);
+   expect(opts?.timeoutMs).toBe(90 * 60_000);
    calls.push(args[1]);
    if (args[1].startsWith("capture")) {
     const label = args[1].match(/capture '(before|after|after2)'/)![1];
@@ -459,5 +459,35 @@ describe("dev server lifecycle (no browser)", () => {
   const r = rig();
   const port = await freeViewsPort();
   await expect(startViewsServer("echo server-refused >&2; exit 1", tmpdir(), {}, `http://localhost:${port}`)).rejects.toThrow("server-refused");
+ });
+});
+
+describe("unrendered changes", () => {
+ const changing = (r: ReturnType<typeof rig>, ...files: string[]) => {
+  const git = r.ctx.dependencies!.git!;
+  r.ctx.dependencies!.git = async (args, opts) => args[0] === "diff"
+   ? { code: 0, stdout: files.map(file => `${file}\0`).join(""), stderr: "" }
+   : git(args, opts);
+  r.ctx.map.commands.viewsIgnore = ["scripts/", "tests/"];
+ };
+ test("a scripts-and-tests change makes no view set and says why", async () => {
+  const r = rig();
+  changing(r, "scripts/lib/probe-catalog.mjs", "tests/probe-impact.test.ts");
+  r.ctx.probePassed = false;
+  const record = await captureViews(r.ctx);
+  expect(record).toMatchObject({ status: "skipped" });
+  expect(r.servers).toEqual([]);
+  expect(r.calls.filter(c => c === "install" || c.startsWith("git worktree"))).toEqual([]);
+  expect(loadViewsRecord(r.out, SHA)).toEqual(record);
+  expect(viewsComment(record!, r.out)).toContain("No view set: no rendered code changed");
+  const card = await viewsCard(r.out, SHA);
+  expect(card.summary).toStartWith("No view set: no rendered code changed");
+  expect(card.files).toEqual([]);
+ });
+ test("one rendered file among them still captures", async () => {
+  const r = rig();
+  changing(r, "scripts/probe.mjs", "src/main.ts");
+  expect(await captureViews(r.ctx)).toMatchObject({ status: "ok" });
+  expect(r.servers).toHaveLength(2);
  });
 });
